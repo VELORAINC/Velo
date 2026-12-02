@@ -1,0 +1,17 @@
+fn main() {
+    const greeting: String = "Hello, Velora"
+    var x: Int = 10
+    var y: Int = 20
+
+    show(greeting)
+
+    if x < y {
+        y = y + x
+        show(y)
+    }
+
+    while y > 0 {
+        y = y - 10
+        show(y)
+    }
+}
