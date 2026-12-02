@@ -81,7 +81,7 @@ fn run_cli() -> Result<(), CliError> {
         }
         Commands::Run { input } => {
             let ir = compile_to_ir(&input)?;
-            let tmp = PathBuf::from("/tmp/opencode").join(format!("velo-run-{}", std::process::id()));
+            let tmp = temp_dir().join(format!("velo-run-{}", std::process::id()));
             build_binary(&ir, &tmp)?;
             let status = Command::new(&tmp).status().map_err(|e| cli_err(format!("failed to run binary: {e}")))?;
             let _ = fs::remove_file(&tmp);
@@ -112,8 +112,12 @@ fn compile_to_ir(input: &Path) -> Result<String, CliError> {
     Ok(ir)
 }
 
+fn temp_dir() -> PathBuf {
+    std::env::temp_dir().join("velo")
+}
+
 fn build_binary(ir: &str, out: &Path) -> Result<(), CliError> {
-    let tmp_dir = PathBuf::from("/tmp/opencode");
+    let tmp_dir = temp_dir();
     fs::create_dir_all(&tmp_dir).map_err(|e| cli_err(format!("failed to create temp dir: {e}")))?;
     let ir_path = tmp_dir.join(format!("velo-{}.ll", std::process::id()));
     fs::write(&ir_path, ir).map_err(|e| cli_err(format!("failed to write temp IR: {e}")))?;
