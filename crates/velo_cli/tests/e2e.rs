@@ -39,6 +39,21 @@ fn run_vl(file: &Path) -> std::process::Output {
         .expect("run veloc")
 }
 
+fn check_vl(file: &Path) -> std::process::Output {
+    Command::new(veloc())
+        .arg("check")
+        .arg(file)
+        .env("VELO_RUNTIME", runtime_path())
+        .output()
+        .expect("check veloc")
+}
+
+fn compile_error(file: &Path) -> String {
+    let out = check_vl(file);
+    assert!(!out.status.success());
+    String::from_utf8_lossy(&out.stderr).to_string()
+}
+
 #[test]
 fn runs_hello_example() {
     let dir = tmp_dir("hello");
@@ -133,9 +148,225 @@ fn main() {
 }
 "#,
     );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("type mismatch"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3003]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn main_can_return_exit_code() {
+    let dir = tmp_dir("exit");
+    let file = write_vl(
+        &dir,
+        "exit.vl",
+        r#"
+fn main() -> Int {
+    return 7
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn division_by_zero_aborts() {
+    let dir = tmp_dir("divzero");
+    let file = write_vl(
+        &dir,
+        "divzero.vl",
+        r#"
+fn main() {
+    var x: Int = 10 / 0
+    show(x)
+}
+"#,
+    );
     let out = run_vl(&file);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("type mismatch"), "stderr: {stderr}");
+    assert!(stderr.contains("division by zero"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_strings_and_escapes() {
+    let dir = tmp_dir("strings");
+    let file = write_vl(
+        &dir,
+        "strings.vl",
+        r#"
+fn main() {
+    show("a" == "a")
+    show("a" != "b")
+    show("line\nbreak")
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "true\ntrue\nline\nbreak\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_function_return_in_expression() {
+    let dir = tmp_dir("fnret");
+    let file = write_vl(
+        &dir,
+        "fnret.vl",
+        r#"
+fn add(a: Int, b: Int) -> Int {
+    return a + b
+}
+
+fn main() {
+    var x: Int = add(2, 3)
+    show(x)
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "5\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_else_if() {
+    let dir = tmp_dir("elseif");
+    let file = write_vl(
+        &dir,
+        "elseif.vl",
+        r#"
+fn main() {
+    var n: Int = 2
+    if n == 1 {
+        show(1)
+    } else if n == 2 {
+        show(2)
+    } else {
+        show(3)
+    }
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "2\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_out_of_scope_variable() {
+    let dir = tmp_dir("scope");
+    let file = write_vl(
+        &dir,
+        "scope.vl",
+        r#"
+fn main() {
+    if true {
+        var hidden: Int = 1
+        show(hidden)
+    }
+    show(hidden)
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("undefined variable 'hidden'"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3002]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_shadowing() {
+    let dir = tmp_dir("shadow");
+    let file = write_vl(
+        &dir,
+        "shadow.vl",
+        r#"
+fn main() {
+    var x: Int = 1
+    if true {
+        var x: Int = 2
+        show(x)
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("duplicate declaration 'x'"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3008]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_missing_return() {
+    let dir = tmp_dir("missingret");
+    let file = write_vl(
+        &dir,
+        "missingret.vl",
+        r#"
+fn value() -> Int {
+    var x: Int = 1
+}
+
+fn main() {
+    show(value())
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("must return a value"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3009]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_integer_overflow_literal() {
+    let dir = tmp_dir("overflow");
+    let file = write_vl(
+        &dir,
+        "overflow.vl",
+        r#"
+fn main() {
+    var x: Int = 999999999999999999999999999
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("out of range"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E2001]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_comments_and_precedence() {
+    let dir = tmp_dir("precedence");
+    let file = write_vl(
+        &dir,
+        "precedence.vl",
+        r#"
+// arithmetic and comparison precedence
+fn main() {
+    var x: Int = 2 + 3 * 4
+    show(x)
+    show((2 + 3) * 4)
+    if 1 + 1 == 2 {
+        show("ok")
+    }
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "14\n20\nok\n");
     let _ = fs::remove_dir_all(dir);
 }
