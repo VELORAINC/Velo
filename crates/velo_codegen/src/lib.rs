@@ -92,8 +92,8 @@ impl Codegen {
         let params: Vec<String> = f.params.iter().map(|p| format!("{} %{}", llvm_type(p.ty), p.name)).collect();
 
         let fn_name = if is_main { "main" } else { &f.name };
-        // For Velo main returning Void, we emit i32 @main
-        let sig_ret = if is_main && f.return_type == Type::Void { "i32" } else { llvm_ret };
+        // The C ABI always uses i32 for main's exit status.
+        let sig_ret = if is_main { "i32" } else { llvm_ret };
         writeln!(out, "define {} @{}({}) {{", sig_ret, fn_name, params.join(", ")).unwrap();
         writeln!(out, "entry:").unwrap();
 
