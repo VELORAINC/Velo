@@ -1,0 +1,6 @@
+/target
+/tmp
+**/*.ll
+**/*.o
+/main
+/hello
