@@ -222,7 +222,12 @@ impl Parser {
         let tok = self.advance().clone();
         match tok.kind {
             TokenKind::Int => {
-                let val: i64 = tok.lexeme.parse().map_err(|_| self.err_at(&tok, "invalid integer literal"))?;
+                let val: i64 = tok.lexeme.parse().map_err(|e: std::num::ParseIntError| match e.kind() {
+                    std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
+                        self.err_at(&tok, "integer literal out of range for Int")
+                    }
+                    _ => self.err_at(&tok, "invalid integer literal"),
+                })?;
                 Ok(Expr::Int(val, span_of(&tok)))
             }
             TokenKind::True => Ok(Expr::Bool(true, span_of(&tok))),

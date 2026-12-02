@@ -3,8 +3,9 @@ use thiserror::Error;
 use velo_ast::*;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
-#[error("[line {line}, col {col}] {message}")]
+#[error("[{code}] [line {line}, col {col}] {message}")]
 pub struct SemaError {
+    pub code: &'static str,
     pub message: String,
     pub line: usize,
     pub col: usize,
@@ -48,9 +49,14 @@ impl Analyzer {
         if !has_main {
             // find main for better error
             if let Some(f) = program.functions.iter().find(|f| f.name == "main") {
-                return Err(err(f.span, "main must be declared as 'fn main()' or 'fn main() -> Int'".into()));
+                return Err(err_code(f.span, "main must be declared as 'fn main()' or 'fn main() -> Int'", "E3005"));
             }
-            return Err(SemaError { message: "missing 'fn main()' entry point".into(), line: 1, col: 1 });
+            return Err(SemaError {
+                code: "E3005",
+                message: "missing 'fn main()' entry point".into(),
+                line: 1,
+                col: 1,
+            });
         }
 
         for f in &program.functions {
@@ -66,6 +72,13 @@ impl Analyzer {
             self.declare(&p.name, Symbol { ty: p.ty, mutable: false }, p.span)?;
         }
         self.check_block(&f.body)?;
+        if f.return_type != Type::Void && !block_always_returns(&f.body) {
+            return Err(err_code(
+                f.span,
+                format!("function '{}' must return a value of type '{}' on every path", f.name, f.return_type),
+                "E3009",
+            ));
+        }
         self.pop_scope();
         Ok(())
     }
@@ -92,9 +105,11 @@ impl Analyzer {
                 self.declare(name, Symbol { ty: *ty, mutable: false }, *span)?;
             }
             Stmt::Assign { name, value, span } => {
-                let sym = self.lookup(name).ok_or_else(|| err(*span, format!("undefined variable '{}'", name)))?.clone();
+                let sym = self.lookup(name)
+                    .ok_or_else(|| err_code(*span, format!("undefined variable '{}'", name), "E3002"))?
+                    .clone();
                 if !sym.mutable {
-                    return Err(err(*span, format!("cannot assign to const '{}'", name)));
+                    return Err(err_code(*span, format!("cannot assign to const '{}'", name), "E3004"));
                 }
                 let vt = self.check_expr(value)?;
                 expect_type(sym.ty, vt, *span, "assignment type mismatch")?;
@@ -138,7 +153,9 @@ impl Analyzer {
             Expr::Bool(_, _) => Ok(Type::Bool),
             Expr::String(_, _) => Ok(Type::String),
             Expr::Ident(name, span) => {
-                self.lookup(name).map(|s| s.ty).ok_or_else(|| err(*span, format!("undefined variable '{}'", name)))
+                self.lookup(name)
+                    .map(|s| s.ty)
+                    .ok_or_else(|| err_code(*span, format!("undefined variable '{}'", name), "E3002"))
             }
             Expr::Group(inner, _) => self.check_expr(inner),
             Expr::Unary { op, expr, span } => {
@@ -171,9 +188,15 @@ impl Analyzer {
                 }
             }
             Expr::Call { callee, args, span } => {
-                let sig = self.functions.get(callee).ok_or_else(|| err(*span, format!("undefined function '{}'", callee)))?.clone();
+                let sig = self.functions.get(callee)
+                    .ok_or_else(|| err_code(*span, format!("undefined function '{}'", callee), "E3006"))?
+                    .clone();
                 if sig.params.len() != args.len() {
-                    return Err(err(*span, format!("function '{}' expects {} args, got {}", callee, sig.params.len(), args.len())));
+                    return Err(err_code(
+                        *span,
+                        format!("function '{}' expects {} args, got {}", callee, sig.params.len(), args.len()),
+                        "E3007",
+                    ));
                 }
                 for (i, arg) in args.iter().enumerate() {
                     let at = self.check_expr(arg)?;
@@ -188,11 +211,10 @@ impl Analyzer {
     fn pop_scope(&mut self) { self.scopes.pop(); }
 
     fn declare(&mut self, name: &str, sym: Symbol, span: Span) -> Result<(), SemaError> {
-        let scope = self.scopes.last_mut().unwrap();
-        if scope.contains_key(name) {
-            return Err(err(span, format!("duplicate declaration '{}'", name)));
+        if self.lookup(name).is_some() {
+            return Err(err_code(span, format!("duplicate declaration '{}'", name), "E3008"));
         }
-        scope.insert(name.to_string(), sym);
+        self.scopes.last_mut().unwrap().insert(name.to_string(), sym);
         Ok(())
     }
 
@@ -206,10 +228,32 @@ impl Analyzer {
 
 impl Default for Analyzer { fn default() -> Self { Self::new() } }
 
+fn block_always_returns(block: &Block) -> bool {
+    match block.statements.last() {
+        Some(Stmt::Return { .. }) => true,
+        Some(Stmt::If { then_block, else_block: Some(else_block), .. }) => {
+            block_always_returns(then_block) && block_always_returns(else_block)
+        }
+        _ => false,
+    }
+}
+
 fn expect_type(expected: Type, got: Type, span: Span, msg: &str) -> Result<(), SemaError> {
-    if expected == got { Ok(()) } else { Err(err(span, format!("{msg}: expected '{}', found '{}'", expected, got))) }
+    if expected == got {
+        Ok(())
+    } else {
+        Err(err_code(
+            span,
+            format!("{msg}: expected '{}', found '{}'", expected, got),
+            "E3003",
+        ))
+    }
 }
 
 fn err(span: Span, message: String) -> SemaError {
-    SemaError { message, line: span.line, col: span.col }
+    err_code(span, message, "E3001")
+}
+
+fn err_code(span: Span, message: impl Into<String>, code: &'static str) -> SemaError {
+    SemaError { code, message: message.into(), line: span.line, col: span.col }
 }

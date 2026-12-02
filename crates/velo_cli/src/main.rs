@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use miette::{Context, IntoDiagnostic, miette};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,6 +9,21 @@ use std::process::Command;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Debug)]
+struct CliError(String);
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for CliError {}
+
+fn cli_err(msg: impl Into<String>) -> CliError {
+    CliError(msg.into())
 }
 
 #[derive(Subcommand)]
@@ -33,7 +48,14 @@ enum Commands {
     },
 }
 
-fn main() -> miette::Result<()> {
+fn main() {
+    if let Err(e) = run_cli() {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+
+fn run_cli() -> Result<(), CliError> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Check { input } => {
@@ -43,7 +65,7 @@ fn main() -> miette::Result<()> {
         Commands::EmitIr { input, out } => {
             let ir = compile_to_ir(&input)?;
             let out = out.unwrap_or_else(|| input.with_extension("ll"));
-            fs::write(&out, ir).into_diagnostic().wrap_err("failed to write IR")?;
+            fs::write(&out, ir).map_err(|e| cli_err(format!("failed to write IR '{}': {e}", out.display())))?;
             println!("wrote {}", out.display());
         }
         Commands::Build { input, out, emit_ir } => {
@@ -52,7 +74,7 @@ fn main() -> miette::Result<()> {
             let out = if out.as_os_str().is_empty() { PathBuf::from("a.out") } else { out };
             if emit_ir {
                 let ir_path = out.with_extension("ll");
-                fs::write(&ir_path, &ir).into_diagnostic()?;
+                fs::write(&ir_path, &ir).map_err(|e| cli_err(format!("failed to write IR '{}': {e}", ir_path.display())))?;
             }
             build_binary(&ir, &out)?;
             println!("built {}", out.display());
@@ -61,7 +83,7 @@ fn main() -> miette::Result<()> {
             let ir = compile_to_ir(&input)?;
             let tmp = PathBuf::from("/tmp/opencode").join(format!("velo-run-{}", std::process::id()));
             build_binary(&ir, &tmp)?;
-            let status = Command::new(&tmp).status().into_diagnostic().wrap_err("failed to run binary")?;
+            let status = Command::new(&tmp).status().map_err(|e| cli_err(format!("failed to run binary: {e}")))?;
             let _ = fs::remove_file(&tmp);
             if !status.success() {
                 std::process::exit(status.code().unwrap_or(1));
@@ -71,47 +93,66 @@ fn main() -> miette::Result<()> {
     Ok(())
 }
 
-fn compile_to_ir(input: &Path) -> miette::Result<String> {
-    let src = fs::read_to_string(input).into_diagnostic().wrap_err_with(|| format!("failed to read {}", input.display()))?;
-    let tokens = velo_lexer::Lexer::new(&src).tokenize().map_err(|e| miette!("{}: {}", input.display(), e))?;
-    let program = velo_parser::Parser::new(tokens).parse_program().map_err(|e| miette!("{}: {}", input.display(), e))?;
+fn compile_to_ir(input: &Path) -> Result<String, CliError> {
+    let src = fs::read_to_string(input)
+        .map_err(|e| cli_err(format!("failed to read '{}': {e}", input.display())))?;
+    let tokens = velo_lexer::Lexer::new(&src)
+        .tokenize()
+        .map_err(|e| cli_err(render_source_error(&input.display().to_string(), &src, e.line, e.col, &e.message, "E1001")))?;
+    let program = velo_parser::Parser::new(tokens)
+        .parse_program()
+        .map_err(|e| cli_err(render_source_error(&input.display().to_string(), &src, e.line, e.col, &e.message, "E2001")))?;
     let mut analyzer = velo_sema::Analyzer::new();
-    analyzer.analyze(&program).map_err(|e| miette!("{}: {}", input.display(), e))?;
-    let ir = velo_codegen::Codegen::new().generate(&program).map_err(|e| miette!("{}: {}", input.display(), e))?;
+    analyzer
+        .analyze(&program)
+        .map_err(|e| cli_err(render_source_error(&input.display().to_string(), &src, e.line, e.col, &e.message, e.code)))?;
+    let ir = velo_codegen::Codegen::new()
+        .generate(&program)
+        .map_err(|e| cli_err(format!("{}: {}", input.display(), e)))?;
     Ok(ir)
 }
 
-fn build_binary(ir: &str, out: &Path) -> miette::Result<()> {
+fn build_binary(ir: &str, out: &Path) -> Result<(), CliError> {
     let tmp_dir = PathBuf::from("/tmp/opencode");
-    fs::create_dir_all(&tmp_dir).into_diagnostic()?;
+    fs::create_dir_all(&tmp_dir).map_err(|e| cli_err(format!("failed to create temp dir: {e}")))?;
     let ir_path = tmp_dir.join(format!("velo-{}.ll", std::process::id()));
-    fs::write(&ir_path, ir).into_diagnostic().wrap_err("failed to write temp IR")?;
+    fs::write(&ir_path, ir).map_err(|e| cli_err(format!("failed to write temp IR: {e}")))?;
 
     let runtime = find_runtime()?;
-    let status = Command::new("clang")
+    let output = Command::new("clang")
         .arg("-O0")
         .arg("-Wno-override-module")
         .arg(&ir_path)
         .arg(&runtime)
         .arg("-o")
         .arg(out)
-        .status()
-        .into_diagnostic()
-        .wrap_err("failed to invoke clang")?;
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                cli_err("clang not found; install clang to build Velo programs")
+            } else {
+                cli_err(format!("failed to invoke clang: {e}"))
+            }
+        })?;
 
     let _ = fs::remove_file(&ir_path);
-    if !status.success() {
-        return Err(miette!("clang failed while building {}", out.display()));
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(cli_err(format!("clang failed while building '{}':\n{}", out.display(), stderr.trim())));
     }
     Ok(())
 }
 
-fn find_runtime() -> miette::Result<PathBuf> {
+fn find_runtime() -> Result<PathBuf, CliError> {
     if let Some(rt) = std::env::var_os("VELO_RUNTIME") {
         let p = PathBuf::from(rt);
         if p.is_file() {
-            return Ok(p.canonicalize().into_diagnostic()?);
+            return p.canonicalize().map_err(|e| cli_err(format!("invalid VELO_RUNTIME: {e}")));
         }
+        return Err(cli_err(format!(
+            "VELO_RUNTIME points to a missing file: {}",
+            p.display()
+        )));
     }
 
     let mut candidates: Vec<PathBuf> = vec![PathBuf::from("runtime/velo_runtime.c")];
@@ -135,10 +176,20 @@ fn find_runtime() -> miette::Result<PathBuf> {
 
     for c in candidates {
         if c.is_file() {
-            return Ok(c.canonicalize().into_diagnostic()?);
+            return c.canonicalize().map_err(|e| cli_err(format!("invalid runtime path: {e}")));
         }
     }
-    Err(miette!(
-        "could not find runtime/velo_runtime.c; set VELO_RUNTIME or install Velo runtime"
+    Err(cli_err(
+        "could not find runtime/velo_runtime.c; set VELO_RUNTIME or install the Velo runtime",
     ))
+}
+
+fn render_source_error(file: &str, src: &str, line: usize, col: usize, message: &str, code: &str) -> String {
+    let line_text = src.lines().nth(line.saturating_sub(1)).unwrap_or("");
+    let line_no = line.to_string();
+    let gutter = " ".repeat(line_no.len());
+    let caret_pad = " ".repeat(col.saturating_sub(1));
+    format!(
+        "error[{code}]: {message}\n{gutter}--> {file}:{line}:{col}\n{gutter} |\n{line_no} | {line_text}\n{gutter} | {caret_pad}^"
+    )
 }
