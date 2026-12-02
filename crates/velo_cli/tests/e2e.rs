@@ -434,6 +434,58 @@ function value() -> Integer {
 }
 
 #[test]
+fn rejects_old_function_keyword() {
+    let dir = tmp_dir("oldfn");
+    let file = write_vl(
+        &dir,
+        "oldfn.vl",
+        r#"
+fn main() {
+    show("old");
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("use 'function' instead of 'fn'"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E2001]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_old_variable_keyword() {
+    let dir = tmp_dir("oldvar");
+    let file = write_vl(
+        &dir,
+        "oldvar.vl",
+        r#"
+function main() {
+    var x: Integer = 1;
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("use 'mutable' instead of 'var'"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_old_type_names() {
+    let dir = tmp_dir("oldtype");
+    let file = write_vl(
+        &dir,
+        "oldtype.vl",
+        r#"
+function main() {
+    mutable x: Int = 1;
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("use 'Integer' instead of 'Int'"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn supports_comments_and_precedence() {
     let dir = tmp_dir("precedence");
     let file = write_vl(

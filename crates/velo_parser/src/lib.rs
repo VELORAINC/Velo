@@ -26,6 +26,9 @@ impl Parser {
             if self.match_kind(&TokenKind::Semicolon) {
                 continue;
             }
+            if self.check(&TokenKind::Ident) && self.peek().lexeme == "fn" {
+                return Err(self.err_here("use 'function' instead of 'fn'"));
+            }
             functions.push(self.parse_function()?);
         }
         Ok(Program { functions })
@@ -61,6 +64,15 @@ impl Parser {
             TokenKind::IntegerType => Ok(Type::Int),
             TokenKind::BooleanType => Ok(Type::Bool),
             TokenKind::TextType => Ok(Type::String),
+            TokenKind::Ident if tok.lexeme == "Int" => {
+                Err(self.err_at(&tok, "use 'Integer' instead of 'Int'"))
+            }
+            TokenKind::Ident if tok.lexeme == "Bool" => {
+                Err(self.err_at(&tok, "use 'Boolean' instead of 'Bool'"))
+            }
+            TokenKind::Ident if tok.lexeme == "String" => {
+                Err(self.err_at(&tok, "use 'Text' instead of 'String'"))
+            }
             _ => Err(self.err_at(&tok, "expected type (Integer, Boolean, or Text)")),
         }
     }
@@ -79,6 +91,16 @@ impl Parser {
     }
 
     fn parse_statement(&mut self) -> Result<Stmt, ParseError> {
+        if self.check(&TokenKind::Ident) && self.check_next(&TokenKind::Ident) {
+            let hint = match self.peek().lexeme.as_str() {
+                "var" => Some("use 'mutable' instead of 'var'"),
+                "const" => Some("use 'constant' instead of 'const'"),
+                _ => None,
+            };
+            if let Some(hint) = hint {
+                return Err(self.err_here(hint));
+            }
+        }
         if self.check(&TokenKind::Mutable) { return self.parse_var_decl(); }
         if self.check(&TokenKind::Constant) { return self.parse_const_decl(); }
         if self.check(&TokenKind::If) { return self.parse_if(); }
