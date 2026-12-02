@@ -1,0 +1,9 @@
+[package]
+name = "velo_sema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+velo_ast = { path = "../velo_ast" }

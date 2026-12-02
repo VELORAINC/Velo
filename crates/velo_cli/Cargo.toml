@@ -1,0 +1,17 @@
+[package]
+name = "velo_cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "veloc"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+thiserror.workspace = true
+velo_lexer = { path = "../velo_lexer" }
+velo_parser = { path = "../velo_parser" }
+velo_sema = { path = "../velo_sema" }
+velo_codegen = { path = "../velo_codegen" }

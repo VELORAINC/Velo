@@ -1,0 +1,20 @@
+[workspace]
+members = [
+  "crates/velo_ast",
+  "crates/velo_lexer",
+  "crates/velo_parser",
+  "crates/velo_sema",
+  "crates/velo_ir",
+  "crates/velo_codegen",
+  "crates/velo_cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+clap = { version = "4.5", features = ["derive"] }
+thiserror = "2.0"
