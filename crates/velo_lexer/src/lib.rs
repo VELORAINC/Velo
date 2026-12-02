@@ -14,9 +14,9 @@ pub struct Token {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
     // keywords
-    Var,
-    Const,
-    Fn,
+    Mutable,
+    Constant,
+    Function,
     If,
     Else,
     While,
@@ -24,9 +24,9 @@ pub enum TokenKind {
     Show,
     True,
     False,
-    IntType,
-    BoolType,
-    StringType,
+    IntegerType,
+    BooleanType,
+    TextType,
 
     // literals / identifiers
     Ident,
@@ -40,7 +40,8 @@ pub enum TokenKind {
     RBrace,
     Comma,
     Colon,
-    Arrow,
+    Semicolon,
+    FatArrow,
     Eq,
     EqEq,
     BangEq,
@@ -113,14 +114,28 @@ impl<'a> Lexer<'a> {
             b'}' => TokenKind::RBrace,
             b',' => TokenKind::Comma,
             b':' => TokenKind::Colon,
+            b';' => TokenKind::Semicolon,
             b'+' => TokenKind::Plus,
             b'*' => TokenKind::Star,
             b'%' => TokenKind::Percent,
             b'-' => {
-                if self.match_byte(b'>') { TokenKind::Arrow } else { TokenKind::Minus }
+                if self.match_byte(b'>') {
+                    return Err(LexError {
+                        message: "use '=>' instead of '->' for return types".into(),
+                        line,
+                        col,
+                    });
+                }
+                TokenKind::Minus
             }
             b'=' => {
-                if self.match_byte(b'=') { TokenKind::EqEq } else { TokenKind::Eq }
+                if self.match_byte(b'=') {
+                    TokenKind::EqEq
+                } else if self.match_byte(b'>') {
+                    TokenKind::FatArrow
+                } else {
+                    TokenKind::Eq
+                }
             }
             b'!' => {
                 if self.match_byte(b'=') { TokenKind::BangEq } else { TokenKind::Bang }
@@ -170,7 +185,8 @@ impl<'a> Lexer<'a> {
     }
 
     fn string(&mut self, line: usize, col: usize, start: usize) -> Result<Token, LexError> {
-        let mut value = String::new();
+        // Keep the literal as bytes so non-ASCII UTF-8 content is preserved.
+        let mut value = Vec::new();
         while let Some(&c) = self.peek() {
             if c == b'"' {
                 break;
@@ -187,10 +203,10 @@ impl<'a> Lexer<'a> {
                 })?;
                 self.advance();
                 match esc {
-                    b'n' => value.push('\n'),
-                    b't' => value.push('\t'),
-                    b'"' => value.push('"'),
-                    b'\\' => value.push('\\'),
+                    b'n' => value.push(b'\n'),
+                    b't' => value.push(b'\t'),
+                    b'"' => value.push(b'"'),
+                    b'\\' => value.push(b'\\'),
                     _ => {
                         return Err(LexError {
                             message: format!("invalid escape '\\{}'", esc as char),
@@ -200,7 +216,7 @@ impl<'a> Lexer<'a> {
                     }
                 }
             } else {
-                value.push(ch as char);
+                value.push(ch);
             }
         }
         if self.peek() != Some(&b'"') {
@@ -208,6 +224,11 @@ impl<'a> Lexer<'a> {
         }
         self.advance(); // closing quote
         let end = self.i;
+        let value = String::from_utf8(value).map_err(|_| LexError {
+            message: "string literal is not valid UTF-8".into(),
+            line,
+            col,
+        })?;
         Ok(Token {
             kind: TokenKind::String,
             lexeme: value,
@@ -234,9 +255,9 @@ impl<'a> Lexer<'a> {
         let end = self.i;
         let lexeme = self.slice(start, end);
         let kind = match lexeme.as_str() {
-            "var" => TokenKind::Var,
-            "const" => TokenKind::Const,
-            "fn" => TokenKind::Fn,
+            "mutable" => TokenKind::Mutable,
+            "constant" => TokenKind::Constant,
+            "function" => TokenKind::Function,
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
             "while" => TokenKind::While,
@@ -244,9 +265,9 @@ impl<'a> Lexer<'a> {
             "show" => TokenKind::Show,
             "true" => TokenKind::True,
             "false" => TokenKind::False,
-            "Int" => TokenKind::IntType,
-            "Bool" => TokenKind::BoolType,
-            "String" => TokenKind::StringType,
+            "Integer" => TokenKind::IntegerType,
+            "Boolean" => TokenKind::BooleanType,
+            "Text" => TokenKind::TextType,
             _ => TokenKind::Ident,
         };
         Ok(self.make_token(kind, &lexeme, line, col, start, end))

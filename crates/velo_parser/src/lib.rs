@@ -23,13 +23,16 @@ impl Parser {
     pub fn parse_program(mut self) -> Result<Program, ParseError> {
         let mut functions = Vec::new();
         while !self.check(&TokenKind::Eof) {
+            if self.match_kind(&TokenKind::Semicolon) {
+                continue;
+            }
             functions.push(self.parse_function()?);
         }
         Ok(Program { functions })
     }
 
     fn parse_function(&mut self) -> Result<Function, ParseError> {
-        let fn_tok = self.consume(&TokenKind::Fn, "expected 'fn'")?;
+        let fn_tok = self.consume(&TokenKind::Function, "expected 'function'")?;
         let name_tok = self.consume_ident("expected function name")?;
         self.consume(&TokenKind::LParen, "expected '(' after function name")?;
         let mut params = Vec::new();
@@ -43,7 +46,7 @@ impl Parser {
             }
         }
         self.consume(&TokenKind::RParen, "expected ')' after parameters")?;
-        let return_type = if self.match_kind(&TokenKind::Arrow) {
+        let return_type = if self.match_kind(&TokenKind::FatArrow) {
             self.parse_type()?
         } else {
             Type::Void
@@ -55,10 +58,10 @@ impl Parser {
     fn parse_type(&mut self) -> Result<Type, ParseError> {
         let tok = self.advance().clone();
         match tok.kind {
-            TokenKind::IntType => Ok(Type::Int),
-            TokenKind::BoolType => Ok(Type::Bool),
-            TokenKind::StringType => Ok(Type::String),
-            _ => Err(self.err_at(&tok, "expected type (Int, Bool, or String)")),
+            TokenKind::IntegerType => Ok(Type::Int),
+            TokenKind::BooleanType => Ok(Type::Bool),
+            TokenKind::TextType => Ok(Type::String),
+            _ => Err(self.err_at(&tok, "expected type (Integer, Boolean, or Text)")),
         }
     }
 
@@ -66,6 +69,9 @@ impl Parser {
         let brace = self.consume(&TokenKind::LBrace, "expected '{'")?;
         let mut statements = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            if self.match_kind(&TokenKind::Semicolon) {
+                continue;
+            }
             statements.push(self.parse_statement()?);
         }
         self.consume(&TokenKind::RBrace, "expected '}'")?;
@@ -73,8 +79,8 @@ impl Parser {
     }
 
     fn parse_statement(&mut self) -> Result<Stmt, ParseError> {
-        if self.check(&TokenKind::Var) { return self.parse_var_decl(); }
-        if self.check(&TokenKind::Const) { return self.parse_const_decl(); }
+        if self.check(&TokenKind::Mutable) { return self.parse_var_decl(); }
+        if self.check(&TokenKind::Constant) { return self.parse_const_decl(); }
         if self.check(&TokenKind::If) { return self.parse_if(); }
         if self.check(&TokenKind::While) { return self.parse_while(); }
         if self.check(&TokenKind::Show) { return self.parse_show(); }
@@ -85,11 +91,13 @@ impl Parser {
             let name = self.consume_ident("expected identifier")?;
             self.consume(&TokenKind::Eq, "expected '='")?;
             let value = self.parse_expression()?;
+            self.consume(&TokenKind::Semicolon, "expected ';' after assignment")?;
             return Ok(Stmt::Assign { name: name.lexeme.clone(), value, span: span_of(&name) });
         }
 
         let expr = self.parse_expression()?;
         if let Expr::Call { .. } = &expr {
+            self.consume(&TokenKind::Semicolon, "expected ';' after expression statement")?;
             Ok(Stmt::Expr(expr))
         } else {
             Err(ParseError { message: "expression statements are not supported; only function calls are allowed".into(), line: expr.span().line, col: expr.span().col })
@@ -97,22 +105,24 @@ impl Parser {
     }
 
     fn parse_var_decl(&mut self) -> Result<Stmt, ParseError> {
-        let kw = self.consume(&TokenKind::Var, "expected 'var'")?;
-        let name = self.consume_ident("expected variable name")?;
+        let kw = self.consume(&TokenKind::Mutable, "expected 'mutable'")?;
+        let name = self.consume_ident("expected mutable variable name")?;
         self.consume(&TokenKind::Colon, "expected ':' after variable name")?;
         let ty = self.parse_type()?;
-        self.consume(&TokenKind::Eq, "expected '=' in variable declaration")?;
+        self.consume(&TokenKind::Eq, "expected '=' in mutable declaration")?;
         let init = self.parse_expression()?;
+        self.consume(&TokenKind::Semicolon, "expected ';' after mutable declaration")?;
         Ok(Stmt::VarDecl { name: name.lexeme.clone(), ty, init, span: span_of(&kw) })
     }
 
     fn parse_const_decl(&mut self) -> Result<Stmt, ParseError> {
-        let kw = self.consume(&TokenKind::Const, "expected 'const'")?;
+        let kw = self.consume(&TokenKind::Constant, "expected 'constant'")?;
         let name = self.consume_ident("expected constant name")?;
         self.consume(&TokenKind::Colon, "expected ':' after constant name")?;
         let ty = self.parse_type()?;
         self.consume(&TokenKind::Eq, "expected '=' in constant declaration")?;
         let init = self.parse_expression()?;
+        self.consume(&TokenKind::Semicolon, "expected ';' after constant declaration")?;
         Ok(Stmt::ConstDecl { name: name.lexeme.clone(), ty, init, span: span_of(&kw) })
     }
 
@@ -146,17 +156,23 @@ impl Parser {
         self.consume(&TokenKind::LParen, "expected '(' after 'show'")?;
         let value = self.parse_expression()?;
         self.consume(&TokenKind::RParen, "expected ')' after show argument")?;
+        self.consume(&TokenKind::Semicolon, "expected ';' after show statement")?;
         Ok(Stmt::Show { value, span: span_of(&kw) })
     }
 
     fn parse_return(&mut self) -> Result<Stmt, ParseError> {
         let kw = self.consume(&TokenKind::Return, "expected 'return'")?;
-        let value = if self.check(&TokenKind::RBrace) || self.check(&TokenKind::Eof) {
+        let value = if self.check(&TokenKind::Semicolon)
+            || self.check(&TokenKind::RBrace)
+            || self.check(&TokenKind::Eof)
+        {
             None
+        } else if self.can_start_expr() {
+            Some(self.parse_expression()?)
         } else {
-            // Only parse return value if next token can start an expression
-            if self.can_start_expr() { Some(self.parse_expression()?) } else { None }
+            None
         };
+        self.consume(&TokenKind::Semicolon, "expected ';' after return statement")?;
         Ok(Stmt::Return { value, span: span_of(&kw) })
     }
 
@@ -224,7 +240,7 @@ impl Parser {
             TokenKind::Int => {
                 let val: i64 = tok.lexeme.parse().map_err(|e: std::num::ParseIntError| match e.kind() {
                     std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-                        self.err_at(&tok, "integer literal out of range for Int")
+                        self.err_at(&tok, "integer literal out of range for Integer")
                     }
                     _ => self.err_at(&tok, "invalid integer literal"),
                 })?;

@@ -1,17 +1,20 @@
-fn main() {
-    const greeting: String = "Hello, Velo"
-    var x: Int = 10
-    var y: Int = 20
+function main() {
+    constant greeting: Text = "Hello, Velo";
+    mutable x: Integer = 10;
+    mutable y: Integer = 20;
 
-    show(greeting)
+    show(greeting);
 
     if x < y {
-        y = y + x
-        show(y)
+        y = y + x;
+        show(y);
+    } else {
+        y = y - x;
+        show(y);
     }
 
     while y > 0 {
-        y = y - 10
-        show(y)
+        y = y - 10;
+        show(y);
     }
 }

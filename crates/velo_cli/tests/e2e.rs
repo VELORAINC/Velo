@@ -61,18 +61,21 @@ fn runs_hello_example() {
         &dir,
         "hello.vl",
         r#"
-fn main() {
-    const greeting: String = "Hello, Velo"
-    var x: Int = 10
-    var y: Int = 20
-    show(greeting)
+function main() {
+    constant greeting: Text = "Hello, Velo";
+    mutable x: Integer = 10;
+    mutable y: Integer = 20;
+
+    show(greeting);
+
     if x < y {
-        y = y + x
-        show(y)
+        y = y + x;
+        show(y);
     }
+
     while y > 0 {
-        y = y - 10
-        show(y)
+        y = y - 10;
+        show(y);
     }
 }
 "#,
@@ -87,23 +90,25 @@ fn main() {
 }
 
 #[test]
-fn supports_bool_and_comparisons() {
+fn supports_boolean_and_comparisons() {
     let dir = tmp_dir("bool");
     let file = write_vl(
         &dir,
         "bool.vl",
         r#"
-fn main() {
-    var ok: Bool = true
-    var n: Int = 3
+function main() {
+    mutable ok: Boolean = true;
+    mutable n: Integer = 3;
+
     if ok {
-        show(n == 3)
-        show(n != 4)
-        show(n < 4)
-        show(n >= 3)
+        show(n == 3);
+        show(n != 4);
+        show(n < 4);
+        show(n >= 3);
     }
-    ok = !ok
-    show(ok)
+
+    ok = !ok;
+    show(ok);
 }
 "#,
     );
@@ -117,22 +122,21 @@ fn main() {
 }
 
 #[test]
-fn rejects_const_assignment() {
+fn rejects_constant_assignment() {
     let dir = tmp_dir("const");
     let file = write_vl(
         &dir,
         "const.vl",
         r#"
-fn main() {
-    const x: Int = 1
-    x = 2
+function main() {
+    constant x: Integer = 1;
+    x = 2;
 }
 "#,
     );
-    let out = run_vl(&file);
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("cannot assign to const"), "stderr: {stderr}");
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("cannot assign to constant"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3004]"), "stderr: {stderr}");
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -143,8 +147,8 @@ fn rejects_type_mismatch() {
         &dir,
         "type.vl",
         r#"
-fn main() {
-    var x: Int = "hello"
+function main() {
+    mutable x: Integer = "hello";
 }
 "#,
     );
@@ -161,8 +165,8 @@ fn main_can_return_exit_code() {
         &dir,
         "exit.vl",
         r#"
-fn main() -> Int {
-    return 7
+function main() => Integer {
+    return 7;
 }
 "#,
     );
@@ -179,9 +183,9 @@ fn division_by_zero_aborts() {
         &dir,
         "divzero.vl",
         r#"
-fn main() {
-    var x: Int = 10 / 0
-    show(x)
+function main() {
+    mutable x: Integer = 10 / 0;
+    show(x);
 }
 "#,
     );
@@ -193,16 +197,16 @@ fn main() {
 }
 
 #[test]
-fn supports_strings_and_escapes() {
+fn supports_text_and_escapes() {
     let dir = tmp_dir("strings");
     let file = write_vl(
         &dir,
         "strings.vl",
         r#"
-fn main() {
-    show("a" == "a")
-    show("a" != "b")
-    show("line\nbreak")
+function main() {
+    show("a" == "a");
+    show("a" != "b");
+    show("line\nbreak");
 }
 "#,
     );
@@ -216,19 +220,37 @@ fn main() {
 }
 
 #[test]
+fn supports_utf8_text() {
+    let dir = tmp_dir("utf8");
+    let file = write_vl(
+        &dir,
+        "utf8.vl",
+        r#"
+function main() {
+    show("hola, ñandú 🚀");
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hola, ñandú 🚀\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn supports_function_return_in_expression() {
     let dir = tmp_dir("fnret");
     let file = write_vl(
         &dir,
         "fnret.vl",
         r#"
-fn add(a: Int, b: Int) -> Int {
-    return a + b
+function add(a: Integer, b: Integer) => Integer {
+    return a + b;
 }
 
-fn main() {
-    var x: Int = add(2, 3)
-    show(x)
+function main() {
+    mutable x: Integer = add(2, 3);
+    show(x);
 }
 "#,
     );
@@ -245,17 +267,17 @@ fn supports_returns_in_all_branches() {
         &dir,
         "branches.vl",
         r#"
-fn sign(n: Int) -> Int {
+function sign(n: Integer) => Integer {
     if n < 0 {
-        return -1
+        return -1;
     } else {
-        return 1
+        return 1;
     }
 }
 
-fn main() {
-    show(sign(-4))
-    show(sign(9))
+function main() {
+    show(sign(-4));
+    show(sign(9));
 }
 "#,
     );
@@ -272,14 +294,15 @@ fn supports_else_if() {
         &dir,
         "elseif.vl",
         r#"
-fn main() {
-    var n: Int = 2
+function main() {
+    mutable n: Integer = 2;
+
     if n == 1 {
-        show(1)
+        show(1);
     } else if n == 2 {
-        show(2)
+        show(2);
     } else {
-        show(3)
+        show(3);
     }
 }
 "#,
@@ -297,12 +320,12 @@ fn rejects_out_of_scope_variable() {
         &dir,
         "scope.vl",
         r#"
-fn main() {
+function main() {
     if true {
-        var hidden: Int = 1
-        show(hidden)
+        mutable hidden: Integer = 1;
+        show(hidden);
     }
-    show(hidden)
+    show(hidden);
 }
 "#,
     );
@@ -319,11 +342,11 @@ fn rejects_shadowing() {
         &dir,
         "shadow.vl",
         r#"
-fn main() {
-    var x: Int = 1
+function main() {
+    mutable x: Integer = 1;
     if true {
-        var x: Int = 2
-        show(x)
+        mutable x: Integer = 2;
+        show(x);
     }
 }
 "#,
@@ -341,12 +364,12 @@ fn rejects_missing_return() {
         &dir,
         "missingret.vl",
         r#"
-fn value() -> Int {
-    var x: Int = 1
+function value() => Integer {
+    mutable x: Integer = 1;
 }
 
-fn main() {
-    show(value())
+function main() {
+    show(value());
 }
 "#,
     );
@@ -363,14 +386,50 @@ fn rejects_integer_overflow_literal() {
         &dir,
         "overflow.vl",
         r#"
-fn main() {
-    var x: Int = 999999999999999999999999999
+function main() {
+    mutable x: Integer = 999999999999999999999999999;
 }
 "#,
     );
     let stderr = compile_error(&file);
     assert!(stderr.contains("out of range"), "stderr: {stderr}");
     assert!(stderr.contains("error[E2001]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_missing_semicolon() {
+    let dir = tmp_dir("semicolon");
+    let file = write_vl(
+        &dir,
+        "semicolon.vl",
+        r#"
+function main() {
+    mutable x: Integer = 1
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("expected ';'"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E2001]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_old_arrow_syntax() {
+    let dir = tmp_dir("arrow");
+    let file = write_vl(
+        &dir,
+        "arrow.vl",
+        r#"
+function value() -> Integer {
+    return 1;
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("use '=>' instead of '->'"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E1001]"), "stderr: {stderr}");
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -382,12 +441,12 @@ fn supports_comments_and_precedence() {
         "precedence.vl",
         r#"
 // arithmetic and comparison precedence
-fn main() {
-    var x: Int = 2 + 3 * 4
-    show(x)
-    show((2 + 3) * 4)
+function main() {
+    mutable x: Integer = 2 + 3 * 4;
+    show(x);
+    show((2 + 3) * 4);
     if 1 + 1 == 2 {
-        show("ok")
+        show("ok");
     }
 }
 "#,

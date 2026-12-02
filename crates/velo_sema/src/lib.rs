@@ -49,11 +49,15 @@ impl Analyzer {
         if !has_main {
             // find main for better error
             if let Some(f) = program.functions.iter().find(|f| f.name == "main") {
-                return Err(err_code(f.span, "main must be declared as 'fn main()' or 'fn main() -> Int'", "E3005"));
+                return Err(err_code(
+                    f.span,
+                    "main must be declared as 'function main()' or 'function main() => Integer'",
+                    "E3005",
+                ));
             }
             return Err(SemaError {
                 code: "E3005",
-                message: "missing 'fn main()' entry point".into(),
+                message: "missing 'function main()' entry point".into(),
                 line: 1,
                 col: 1,
             });
@@ -101,7 +105,7 @@ impl Analyzer {
             }
             Stmt::ConstDecl { name, ty, init, span } => {
                 let it = self.check_expr(init)?;
-                expect_type(*ty, it, *span, "const initializer type mismatch")?;
+                expect_type(*ty, it, *span, "constant initializer type mismatch")?;
                 self.declare(name, Symbol { ty: *ty, mutable: false }, *span)?;
             }
             Stmt::Assign { name, value, span } => {
@@ -109,20 +113,20 @@ impl Analyzer {
                     .ok_or_else(|| err_code(*span, format!("undefined variable '{}'", name), "E3002"))?
                     .clone();
                 if !sym.mutable {
-                    return Err(err_code(*span, format!("cannot assign to const '{}'", name), "E3004"));
+                    return Err(err_code(*span, format!("cannot assign to constant '{}'", name), "E3004"));
                 }
                 let vt = self.check_expr(value)?;
                 expect_type(sym.ty, vt, *span, "assignment type mismatch")?;
             }
             Stmt::If { cond, then_block, else_block, span } => {
                 let ct = self.check_expr(cond)?;
-                expect_type(Type::Bool, ct, *span, "if condition must be Bool")?;
+                expect_type(Type::Bool, ct, *span, "if condition must be Boolean")?;
                 self.check_block(then_block)?;
                 if let Some(eb) = else_block { self.check_block(eb)?; }
             }
             Stmt::While { cond, body, span } => {
                 let ct = self.check_expr(cond)?;
-                expect_type(Type::Bool, ct, *span, "while condition must be Bool")?;
+                expect_type(Type::Bool, ct, *span, "while condition must be Boolean")?;
                 self.check_block(body)?;
             }
             Stmt::Show { value, span } => {
@@ -161,8 +165,8 @@ impl Analyzer {
             Expr::Unary { op, expr, span } => {
                 let t = self.check_expr(expr)?;
                 match op {
-                    UnaryOp::Not => { expect_type(Type::Bool, t, *span, "'!' requires Bool")?; Ok(Type::Bool) }
-                    UnaryOp::Neg => { expect_type(Type::Int, t, *span, "unary '-' requires Int")?; Ok(Type::Int) }
+                    UnaryOp::Not => { expect_type(Type::Bool, t, *span, "'!' requires Boolean")?; Ok(Type::Bool) }
+                    UnaryOp::Neg => { expect_type(Type::Int, t, *span, "unary '-' requires Integer")?; Ok(Type::Int) }
                 }
             }
             Expr::Binary { op, left, right, span } => {
@@ -170,13 +174,13 @@ impl Analyzer {
                 let rt = self.check_expr(right)?;
                 match op {
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                        expect_type(Type::Int, lt, *span, "arithmetic operands must be Int")?;
-                        expect_type(Type::Int, rt, *span, "arithmetic operands must be Int")?;
+                        expect_type(Type::Int, lt, *span, "arithmetic operands must be Integer")?;
+                        expect_type(Type::Int, rt, *span, "arithmetic operands must be Integer")?;
                         Ok(Type::Int)
                     }
                     BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte => {
-                        expect_type(Type::Int, lt, *span, "comparison operands must be Int")?;
-                        expect_type(Type::Int, rt, *span, "comparison operands must be Int")?;
+                        expect_type(Type::Int, lt, *span, "comparison operands must be Integer")?;
+                        expect_type(Type::Int, rt, *span, "comparison operands must be Integer")?;
                         Ok(Type::Bool)
                     }
                     BinaryOp::Eq | BinaryOp::Neq => {

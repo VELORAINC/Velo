@@ -50,9 +50,9 @@ pub enum Type {
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Type::Int => write!(f, "Int"),
-            Type::Bool => write!(f, "Bool"),
-            Type::String => write!(f, "String"),
+            Type::Int => write!(f, "Integer"),
+            Type::Bool => write!(f, "Boolean"),
+            Type::String => write!(f, "Text"),
             Type::Void => write!(f, "Void"),
         }
     }
