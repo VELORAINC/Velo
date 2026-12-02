@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use thiserror::Error;
-use velora_ast::*;
+use velo_ast::*;
 
 #[derive(Debug, Error)]
 pub enum CodegenError {
@@ -50,16 +50,16 @@ impl Codegen {
 
         // preamble
         let mut pre = String::new();
-        writeln!(pre, "; Velora v0.1 generated LLVM IR").unwrap();
+        writeln!(pre, "; Velo v0.1 generated LLVM IR").unwrap();
         writeln!(pre, "target triple = \"x86_64-pc-linux-gnu\"").unwrap();
         writeln!(pre).unwrap();
-        writeln!(pre, "%velora_string = type {{ i8*, i64 }}").unwrap();
+        writeln!(pre, "%velo_string = type {{ i8*, i64 }}").unwrap();
         writeln!(pre).unwrap();
-        writeln!(pre, "declare void @velora_show_int(i64)").unwrap();
-        writeln!(pre, "declare void @velora_show_bool(i1)").unwrap();
-        writeln!(pre, "declare void @velora_show_string(%velora_string)").unwrap();
-        writeln!(pre, "declare i1 @velora_string_eq(%velora_string, %velora_string)").unwrap();
-        writeln!(pre, "declare void @velora_panic_div_zero()").unwrap();
+        writeln!(pre, "declare void @velo_show_int(i64)").unwrap();
+        writeln!(pre, "declare void @velo_show_bool(i1)").unwrap();
+        writeln!(pre, "declare void @velo_show_string(%velo_string)").unwrap();
+        writeln!(pre, "declare i1 @velo_string_eq(%velo_string, %velo_string)").unwrap();
+        writeln!(pre, "declare void @velo_panic_div_zero()").unwrap();
         writeln!(pre).unwrap();
 
         // string constants
@@ -92,7 +92,7 @@ impl Codegen {
         let params: Vec<String> = f.params.iter().map(|p| format!("{} %{}", llvm_type(p.ty), p.name)).collect();
 
         let fn_name = if is_main { "main" } else { &f.name };
-        // For Velora main returning Void, we emit i32 @main
+        // For Velo main returning Void, we emit i32 @main
         let sig_ret = if is_main && f.return_type == Type::Void { "i32" } else { llvm_ret };
         writeln!(out, "define {} @{}({}) {{", sig_ret, fn_name, params.join(", ")).unwrap();
         writeln!(out, "entry:").unwrap();
@@ -199,9 +199,9 @@ impl Codegen {
                 let ty = expr_type(value, &self.scopes, &self.functions);
                 let val = self.emit_expr(value, out)?;
                 match ty {
-                    Type::Int => { writeln!(out, "  call void @velora_show_int(i64 {})", val).unwrap(); }
-                    Type::Bool => { writeln!(out, "  call void @velora_show_bool(i1 {})", val).unwrap(); }
-                    Type::String => { writeln!(out, "  call void @velora_show_string(%velora_string {})", val).unwrap(); }
+                    Type::Int => { writeln!(out, "  call void @velo_show_int(i64 {})", val).unwrap(); }
+                    Type::Bool => { writeln!(out, "  call void @velo_show_bool(i1 {})", val).unwrap(); }
+                    Type::String => { writeln!(out, "  call void @velo_show_string(%velo_string {})", val).unwrap(); }
                     _ => {}
                 }
                 Ok(false)
@@ -242,9 +242,9 @@ impl Codegen {
                 let ptr = self.fresh("%s");
                 writeln!(out, "  {} = getelementptr inbounds [{} x i8], [{} x i8]* @{}, i64 0, i64 0", ptr, len, len, name).unwrap();
                 let s1 = self.fresh("%sv");
-                writeln!(out, "  {} = insertvalue %velora_string undef, i8* {}, 0", s1, ptr).unwrap();
+                writeln!(out, "  {} = insertvalue %velo_string undef, i8* {}, 0", s1, ptr).unwrap();
                 let s2 = self.fresh("%sv");
-                writeln!(out, "  {} = insertvalue %velora_string {}, i64 {}, 1", s2, s1, s.as_bytes().len()).unwrap();
+                writeln!(out, "  {} = insertvalue %velo_string {}, i64 {}, 1", s2, s1, s.as_bytes().len()).unwrap();
                 Ok(s2)
             }
             Expr::Ident(name, _) => {
@@ -281,7 +281,7 @@ impl Codegen {
                         writeln!(out, "  {} = icmp eq i64 {}, 0", iszero, r).unwrap();
                         writeln!(out, "  br i1 {}, label %{}, label %{}", iszero, bad_l, ok_l).unwrap();
                         writeln!(out, "{}:", bad_l).unwrap();
-                        writeln!(out, "  call void @velora_panic_div_zero()").unwrap();
+                        writeln!(out, "  call void @velo_panic_div_zero()").unwrap();
                         writeln!(out, "  unreachable").unwrap();
                         writeln!(out, "{}:", ok_l).unwrap();
                         writeln!(out, "  {} = sdiv i64 {}, {}", dst, l, r).unwrap();
@@ -293,7 +293,7 @@ impl Codegen {
                         writeln!(out, "  {} = icmp eq i64 {}, 0", iszero, r).unwrap();
                         writeln!(out, "  br i1 {}, label %{}, label %{}", iszero, bad_l, ok_l).unwrap();
                         writeln!(out, "{}:", bad_l).unwrap();
-                        writeln!(out, "  call void @velora_panic_div_zero()").unwrap();
+                        writeln!(out, "  call void @velo_panic_div_zero()").unwrap();
                         writeln!(out, "  unreachable").unwrap();
                         writeln!(out, "{}:", ok_l).unwrap();
                         writeln!(out, "  {} = srem i64 {}, {}", dst, l, r).unwrap();
@@ -301,7 +301,7 @@ impl Codegen {
                     BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte => {
                         if lt == Type::String {
                             let eq = self.fresh("%seq");
-                            writeln!(out, "  {} = call i1 @velora_string_eq(%velora_string {}, %velora_string {})", eq, l, r).unwrap();
+                            writeln!(out, "  {} = call i1 @velo_string_eq(%velo_string {}, %velo_string {})", eq, l, r).unwrap();
                             if matches!(op, BinaryOp::Neq) {
                                 writeln!(out, "  {} = xor i1 {}, 1", dst, eq).unwrap();
                             } else {
@@ -369,7 +369,7 @@ fn llvm_type(t: Type) -> &'static str {
     match t {
         Type::Int => "i64",
         Type::Bool => "i1",
-        Type::String => "%velora_string",
+        Type::String => "%velo_string",
         Type::Void => "void",
     }
 }

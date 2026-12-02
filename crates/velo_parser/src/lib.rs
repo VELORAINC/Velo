@@ -1,6 +1,6 @@
 use thiserror::Error;
-use velora_ast::*;
-use velora_lexer::{Token, TokenKind};
+use velo_ast::*;
+use velo_lexer::{Token, TokenKind};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[error("[line {line}, col {col}] {message}")]

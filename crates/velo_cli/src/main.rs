@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Parser)]
-#[command(name = "velorac", version, about = "Velora compiler v0.1")]
+#[command(name = "veloc", version, about = "Velo compiler v0.1")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -59,7 +59,7 @@ fn main() -> miette::Result<()> {
         }
         Commands::Run { input } => {
             let ir = compile_to_ir(&input)?;
-            let tmp = PathBuf::from("/tmp/opencode").join(format!("velora-run-{}", std::process::id()));
+            let tmp = PathBuf::from("/tmp/opencode").join(format!("velo-run-{}", std::process::id()));
             build_binary(&ir, &tmp)?;
             let status = Command::new(&tmp).status().into_diagnostic().wrap_err("failed to run binary")?;
             let _ = fs::remove_file(&tmp);
@@ -73,18 +73,18 @@ fn main() -> miette::Result<()> {
 
 fn compile_to_ir(input: &Path) -> miette::Result<String> {
     let src = fs::read_to_string(input).into_diagnostic().wrap_err_with(|| format!("failed to read {}", input.display()))?;
-    let tokens = velora_lexer::Lexer::new(&src).tokenize().map_err(|e| miette!("{}: {}", input.display(), e))?;
-    let program = velora_parser::Parser::new(tokens).parse_program().map_err(|e| miette!("{}: {}", input.display(), e))?;
-    let mut analyzer = velora_sema::Analyzer::new();
+    let tokens = velo_lexer::Lexer::new(&src).tokenize().map_err(|e| miette!("{}: {}", input.display(), e))?;
+    let program = velo_parser::Parser::new(tokens).parse_program().map_err(|e| miette!("{}: {}", input.display(), e))?;
+    let mut analyzer = velo_sema::Analyzer::new();
     analyzer.analyze(&program).map_err(|e| miette!("{}: {}", input.display(), e))?;
-    let ir = velora_codegen::Codegen::new().generate(&program).map_err(|e| miette!("{}: {}", input.display(), e))?;
+    let ir = velo_codegen::Codegen::new().generate(&program).map_err(|e| miette!("{}: {}", input.display(), e))?;
     Ok(ir)
 }
 
 fn build_binary(ir: &str, out: &Path) -> miette::Result<()> {
     let tmp_dir = PathBuf::from("/tmp/opencode");
     fs::create_dir_all(&tmp_dir).into_diagnostic()?;
-    let ir_path = tmp_dir.join(format!("velora-{}.ll", std::process::id()));
+    let ir_path = tmp_dir.join(format!("velo-{}.ll", std::process::id()));
     fs::write(&ir_path, ir).into_diagnostic().wrap_err("failed to write temp IR")?;
 
     let runtime = find_runtime()?;
@@ -107,31 +107,31 @@ fn build_binary(ir: &str, out: &Path) -> miette::Result<()> {
 }
 
 fn find_runtime() -> miette::Result<PathBuf> {
-    if let Some(rt) = std::env::var_os("VELORA_RUNTIME") {
+    if let Some(rt) = std::env::var_os("VELO_RUNTIME") {
         let p = PathBuf::from(rt);
         if p.is_file() {
             return Ok(p.canonicalize().into_diagnostic()?);
         }
     }
 
-    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("runtime/velora_runtime.c")];
+    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("runtime/velo_runtime.c")];
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("runtime/velora_runtime.c"));
-            candidates.push(dir.join("../share/velora/runtime/velora_runtime.c"));
-            candidates.push(dir.join("../../runtime/velora_runtime.c"));
-            candidates.push(dir.join("../../../runtime/velora_runtime.c"));
+            candidates.push(dir.join("runtime/velo_runtime.c"));
+            candidates.push(dir.join("../share/velo/runtime/velo_runtime.c"));
+            candidates.push(dir.join("../../runtime/velo_runtime.c"));
+            candidates.push(dir.join("../../../runtime/velo_runtime.c"));
         }
     }
 
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
-        candidates.push(home.join(".local/share/velora/runtime/velora_runtime.c"));
+        candidates.push(home.join(".local/share/velo/runtime/velo_runtime.c"));
     }
 
-    candidates.push(PathBuf::from("/usr/local/share/velora/runtime/velora_runtime.c"));
-    candidates.push(PathBuf::from("/usr/share/velora/runtime/velora_runtime.c"));
+    candidates.push(PathBuf::from("/usr/local/share/velo/runtime/velo_runtime.c"));
+    candidates.push(PathBuf::from("/usr/share/velo/runtime/velo_runtime.c"));
 
     for c in candidates {
         if c.is_file() {
@@ -139,6 +139,6 @@ fn find_runtime() -> miette::Result<PathBuf> {
         }
     }
     Err(miette!(
-        "could not find runtime/velora_runtime.c; set VELORA_RUNTIME or install Velora runtime"
+        "could not find runtime/velo_runtime.c; set VELO_RUNTIME or install Velo runtime"
     ))
 }

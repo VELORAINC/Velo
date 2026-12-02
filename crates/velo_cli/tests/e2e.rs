@@ -3,13 +3,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn velorac() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_velorac"))
+fn veloc() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_veloc"))
 }
 
 fn runtime_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../runtime/velora_runtime.c")
+        .join("../../runtime/velo_runtime.c")
         .canonicalize()
         .expect("runtime path")
 }
@@ -19,7 +19,7 @@ fn tmp_dir(name: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .expect("time")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("velora-{name}-{}-{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("velo-{name}-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&dir).expect("create tmp dir");
     dir
 }
@@ -31,12 +31,12 @@ fn write_vl(dir: &Path, name: &str, src: &str) -> PathBuf {
 }
 
 fn run_vl(file: &Path) -> std::process::Output {
-    Command::new(velorac())
+    Command::new(veloc())
         .arg("run")
         .arg(file)
-        .env("VELORA_RUNTIME", runtime_path())
+        .env("VELO_RUNTIME", runtime_path())
         .output()
-        .expect("run velorac")
+        .expect("run veloc")
 }
 
 #[test]
@@ -47,7 +47,7 @@ fn runs_hello_example() {
         "hello.vl",
         r#"
 fn main() {
-    const greeting: String = "Hello, Velora"
+    const greeting: String = "Hello, Velo"
     var x: Int = 10
     var y: Int = 20
     show(greeting)
@@ -66,7 +66,7 @@ fn main() {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "Hello, Velora\n30\n20\n10\n0\n"
+        "Hello, Velo\n30\n20\n10\n0\n"
     );
     let _ = fs::remove_dir_all(dir);
 }

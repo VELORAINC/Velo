@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use thiserror::Error;
-use velora_ast::*;
+use velo_ast::*;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[error("[line {line}, col {col}] {message}")]

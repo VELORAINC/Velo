@@ -1,5 +1,5 @@
 fn main() {
-    const greeting: String = "Hello, Velora"
+    const greeting: String = "Hello, Velo"
     var x: Int = 10
     var y: Int = 20
 
