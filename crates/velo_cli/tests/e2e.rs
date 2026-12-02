@@ -239,6 +239,33 @@ fn main() {
 }
 
 #[test]
+fn supports_returns_in_all_branches() {
+    let dir = tmp_dir("branches");
+    let file = write_vl(
+        &dir,
+        "branches.vl",
+        r#"
+fn sign(n: Int) -> Int {
+    if n < 0 {
+        return -1
+    } else {
+        return 1
+    }
+}
+
+fn main() {
+    show(sign(-4))
+    show(sign(9))
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "-1\n1\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn supports_else_if() {
     let dir = tmp_dir("elseif");
     let file = write_vl(
