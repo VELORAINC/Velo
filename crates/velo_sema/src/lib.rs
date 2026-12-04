@@ -27,6 +27,7 @@ pub struct Analyzer {
     scopes: Vec<HashMap<String, Symbol>>,
     functions: HashMap<String, FuncSig>,
     current_ret: Type,
+    loop_depth: usize,
 }
 
 impl Analyzer {
@@ -35,6 +36,7 @@ impl Analyzer {
             scopes: vec![HashMap::new()],
             functions: HashMap::new(),
             current_ret: Type::Void,
+            loop_depth: 0,
         }
     }
 
@@ -293,12 +295,65 @@ impl Analyzer {
             Stmt::While { cond, body, span } => {
                 let cond = self.check_expr(cond)?;
                 expect_type(Type::Bool, cond.ty.clone(), *span, "while condition must be Bool")?;
-                let body = self.check_block(body)?;
+                self.loop_depth += 1;
+                let body = self.check_block(body);
+                self.loop_depth -= 1;
                 Ok(TypedStmt::While {
                     cond,
-                    body,
+                    body: body?,
                     span: *span,
                 })
+            }
+            Stmt::ForIn {
+                name,
+                iterable,
+                body,
+                span,
+            } => {
+                let iterable = self.check_expr(iterable)?;
+                let element_ty = match &iterable.ty {
+                    Type::Range(inner) if inner.as_ref() == &Type::Int => Type::Int,
+                    other => {
+                        return Err(err_code(
+                            *span,
+                            format!(
+                                "'for-in' requires a range of Int, found '{}'",
+                                other
+                            ),
+                            "E3015",
+                        ))
+                    }
+                };
+                self.loop_depth += 1;
+                let body = self.check_block_with_binding(
+                    body,
+                    name,
+                    Symbol {
+                        ty: element_ty.clone(),
+                        mutable: false,
+                    },
+                    *span,
+                );
+                self.loop_depth -= 1;
+                Ok(TypedStmt::ForIn {
+                    name: name.clone(),
+                    ty: element_ty,
+                    iterable,
+                    body: body?,
+                    span: *span,
+                })
+            }
+            Stmt::Break(span) => {
+                if self.loop_depth == 0 {
+                    return Err(err_code(*span, "'break' outside of a loop", "E3016"));
+                }
+                Ok(TypedStmt::Break(*span))
+            }
+            Stmt::Continue(span) => {
+                if self.loop_depth == 0 {
+                    return Err(err_code(*span, "'continue' outside of a loop", "E3016"));
+                }
+                Ok(TypedStmt::Continue(*span))
             }
             Stmt::Show { value, span } => {
                 let value = self.check_expr(value)?;
@@ -469,6 +524,26 @@ impl Analyzer {
             }
             Expr::NilCoalesce { left, right, span } => {
                 self.check_nil_coalesce(left, right, *span)
+            }
+            Expr::Range {
+                start,
+                end,
+                inclusive,
+                span,
+            } => {
+                let start = self.check_expr_expected(start, Some(&Type::Int))?;
+                let start = self.coerce_expr(start, &Type::Int)?;
+                let end = self.check_expr_expected(end, Some(&Type::Int))?;
+                let end = self.coerce_expr(end, &Type::Int)?;
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Range {
+                        start: Box::new(start),
+                        end: Box::new(end),
+                        inclusive: *inclusive,
+                    },
+                    ty: Type::Range(Box::new(Type::Int)),
+                    span: *span,
+                })
             }
             Expr::Call {
                 callee,

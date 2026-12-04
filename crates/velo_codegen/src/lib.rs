@@ -17,6 +17,7 @@ pub struct Codegen {
     if_count: usize,
     scopes: Vec<HashMap<String, VarInfo>>,
     functions: HashMap<String, TypedFunction>,
+    loop_stack: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -35,6 +36,7 @@ impl Codegen {
             if_count: 0,
             scopes: Vec::new(),
             functions: HashMap::new(),
+            loop_stack: Vec::new(),
         }
     }
 
@@ -379,12 +381,109 @@ impl Codegen {
                 )
                 .unwrap();
                 writeln!(out, "{}:", body_l).unwrap();
-                let body_term = self.emit_block(body, out, ret_ty, is_main)?;
+                self.loop_stack
+                    .push((end_l.clone(), cond_l.clone()));
+                let body_term = self.emit_block(body, out, ret_ty, is_main);
+                self.loop_stack.pop();
+                let body_term = body_term?;
                 if !body_term {
                     writeln!(out, "  br label %{}", cond_l).unwrap();
                 }
                 writeln!(out, "{}:", end_l).unwrap();
                 Ok(false)
+            }
+            TypedStmt::ForIn {
+                name,
+                ty,
+                iterable,
+                body,
+                ..
+            } => {
+                let range = self.emit_expr(iterable, out)?;
+                let range_ty = llvm_type(&iterable.ty);
+                let start = self.fresh("%range_start");
+                writeln!(out, "  {} = extractvalue {} {}, 0", start, range_ty, range)
+                    .unwrap();
+                let end = self.fresh("%range_end");
+                writeln!(out, "  {} = extractvalue {} {}, 1", end, range_ty, range)
+                    .unwrap();
+
+                let id = self.loop_count;
+                self.loop_count += 1;
+                let cond_l = format!("forcond{id}");
+                let body_l = format!("forbody{id}");
+                let inc_l = format!("forinc{id}");
+                let end_l = format!("forend{id}");
+
+                let lty = llvm_type(ty);
+                let ptr = self.fresh("%forvar");
+                writeln!(out, "  {} = alloca {}", ptr, lty).unwrap();
+                writeln!(out, "  store {} {}, {}* {}", lty, start, lty, ptr).unwrap();
+
+                self.scopes.push(HashMap::new());
+                self.declare(
+                    name.clone(),
+                    VarInfo {
+                        ptr: ptr.clone(),
+                        ty: ty.clone(),
+                    },
+                );
+
+                writeln!(out, "  br label %{}", cond_l).unwrap();
+                writeln!(out, "{}:", cond_l).unwrap();
+                let current = self.fresh("%forcur");
+                writeln!(out, "  {} = load {}, {}* {}", current, lty, lty, ptr).unwrap();
+                let in_range = self.fresh("%forin");
+                writeln!(
+                    out,
+                    "  {} = icmp slt {} {}, {}",
+                    in_range, lty, current, end
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "  br i1 {}, label %{}, label %{}",
+                    in_range, body_l, end_l
+                )
+                .unwrap();
+
+                writeln!(out, "{}:", body_l).unwrap();
+                self.loop_stack
+                    .push((end_l.clone(), inc_l.clone()));
+                let body_term = self.emit_block(body, out, ret_ty, is_main);
+                self.loop_stack.pop();
+                let body_term = body_term?;
+                if !body_term {
+                    writeln!(out, "  br label %{}", inc_l).unwrap();
+                }
+
+                writeln!(out, "{}:", inc_l).unwrap();
+                let next = self.fresh("%fornext");
+                writeln!(out, "  {} = add {} {}, 1", next, lty, current).unwrap();
+                writeln!(out, "  store {} {}, {}* {}", lty, next, lty, ptr).unwrap();
+                writeln!(out, "  br label %{}", cond_l).unwrap();
+
+                writeln!(out, "{}:", end_l).unwrap();
+                self.scopes.pop();
+                Ok(false)
+            }
+            TypedStmt::Break(_) => {
+                let target = self
+                    .loop_stack
+                    .last()
+                    .map(|(end, _)| end.clone())
+                    .ok_or_else(|| CodegenError::Message("'break' outside of a loop".into()))?;
+                writeln!(out, "  br label %{}", target).unwrap();
+                Ok(true)
+            }
+            TypedStmt::Continue(_) => {
+                let target = self
+                    .loop_stack
+                    .last()
+                    .map(|(_, cont)| cont.clone())
+                    .ok_or_else(|| CodegenError::Message("'continue' outside of a loop".into()))?;
+                writeln!(out, "  br label %{}", target).unwrap();
+                Ok(true)
             }
             TypedStmt::Show { value, .. } => {
                 let val = self.emit_expr(value, out)?;
@@ -596,6 +695,35 @@ impl Codegen {
             }
             TypedExprKind::NilCoalesce { left, right } => {
                 self.emit_nil_coalesce(left, right, &expr.ty, out)
+            }
+            TypedExprKind::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                let start_val = self.emit_expr(start, out)?;
+                let mut end_val = self.emit_expr(end, out)?;
+                if *inclusive {
+                    let next = self.fresh("%range_next");
+                    writeln!(out, "  {} = add i64 {}, 1", next, end_val).unwrap();
+                    end_val = next;
+                }
+                let range_ty = llvm_type(&expr.ty);
+                let with_start = self.fresh("%range");
+                writeln!(
+                    out,
+                    "  {} = insertvalue {} undef, i64 {}, 0",
+                    with_start, range_ty, start_val
+                )
+                .unwrap();
+                let dst = self.fresh("%range");
+                writeln!(
+                    out,
+                    "  {} = insertvalue {} {}, i64 {}, 1",
+                    dst, range_ty, with_start, end_val
+                )
+                .unwrap();
+                Ok(dst)
             }
         }
     }
@@ -937,6 +1065,7 @@ fn llvm_type(t: &Type) -> String {
         Type::String => "%velo_string".into(),
         Type::Void => "void".into(),
         Type::Optional(inner) => format!("{{ i1, {} }}", llvm_type(inner)),
+        Type::Range(inner) => format!("{{ {}, {} }}", llvm_type(inner), llvm_type(inner)),
         other => format!("; unsupported type: {other}"),
     }
 }
@@ -946,7 +1075,7 @@ fn default_value(t: &Type) -> String {
         Type::Int => "0".into(),
         Type::Double | Type::Float => "0.0".into(),
         Type::Bool => "0".into(),
-        Type::String | Type::Optional(_) => "zeroinitializer".into(),
+        Type::String | Type::Optional(_) | Type::Range(_) => "zeroinitializer".into(),
         Type::Void => String::new(),
         _ => "zeroinitializer".into(),
     }

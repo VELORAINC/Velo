@@ -62,6 +62,7 @@ pub enum Type {
     Character,
     String,
     Optional(Box<Type>),
+    Range(Box<Type>),
     Tuple(Vec<Type>),
     Array(Box<Type>),
     Dictionary(Box<Type>, Box<Type>),
@@ -99,6 +100,7 @@ impl fmt::Display for Type {
             Type::Character => write!(f, "Character"),
             Type::String => write!(f, "String"),
             Type::Optional(inner) => write!(f, "{}?", inner),
+            Type::Range(inner) => write!(f, "Range<{}>", inner),
             Type::Tuple(items) => {
                 write!(f, "(")?;
                 for (i, item) in items.iter().enumerate() {
@@ -184,6 +186,14 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    ForIn {
+        name: String,
+        iterable: Expr,
+        body: Block,
+        span: Span,
+    },
+    Break(Span),
+    Continue(Span),
     Show {
         value: Expr,
         span: Span,
@@ -226,6 +236,12 @@ pub enum Expr {
         right: Box<Expr>,
         span: Span,
     },
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        inclusive: bool,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -242,7 +258,8 @@ impl Expr {
             | Expr::Call { span: s, .. }
             | Expr::Group(_, s)
             | Expr::ForceUnwrap(_, s)
-            | Expr::NilCoalesce { span: s, .. } => *s,
+            | Expr::NilCoalesce { span: s, .. }
+            | Expr::Range { span: s, .. } => *s,
         }
     }
 }
@@ -333,6 +350,15 @@ pub enum TypedStmt {
         body: TypedBlock,
         span: Span,
     },
+    ForIn {
+        name: String,
+        ty: Type,
+        iterable: TypedExpr,
+        body: TypedBlock,
+        span: Span,
+    },
+    Break(Span),
+    Continue(Span),
     Show {
         value: TypedExpr,
         span: Span,
@@ -378,5 +404,10 @@ pub enum TypedExprKind {
     NilCoalesce {
         left: Box<TypedExpr>,
         right: Box<TypedExpr>,
+    },
+    Range {
+        start: Box<TypedExpr>,
+        end: Box<TypedExpr>,
+        inclusive: bool,
     },
 }

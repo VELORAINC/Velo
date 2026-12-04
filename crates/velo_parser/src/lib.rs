@@ -94,6 +94,9 @@ impl Parser {
         if self.check(&TokenKind::Const) { return self.parse_const_decl(); }
         if self.check(&TokenKind::If) { return self.parse_if(); }
         if self.check(&TokenKind::While) { return self.parse_while(); }
+        if self.check(&TokenKind::For) { return self.parse_for(); }
+        if self.check(&TokenKind::Break) { return self.parse_break(); }
+        if self.check(&TokenKind::Continue) { return self.parse_continue(); }
         if self.check(&TokenKind::Show) { return self.parse_show(); }
         if self.check(&TokenKind::Return) { return self.parse_return(); }
 
@@ -196,6 +199,32 @@ impl Parser {
         Ok(Stmt::While { cond, body, span: span_of(&kw) })
     }
 
+    fn parse_for(&mut self) -> Result<Stmt, ParseError> {
+        let kw = self.consume(&TokenKind::For, "expected 'for'")?;
+        let name = self.consume_ident("expected loop variable name")?;
+        self.consume(&TokenKind::In, "expected 'in' after loop variable")?;
+        let iterable = self.parse_expression()?;
+        let body = self.parse_block()?;
+        Ok(Stmt::ForIn {
+            name: name.lexeme.clone(),
+            iterable,
+            body,
+            span: span_of(&kw),
+        })
+    }
+
+    fn parse_break(&mut self) -> Result<Stmt, ParseError> {
+        let kw = self.consume(&TokenKind::Break, "expected 'break'")?;
+        self.consume(&TokenKind::Semicolon, "expected ';' after break")?;
+        Ok(Stmt::Break(span_of(&kw)))
+    }
+
+    fn parse_continue(&mut self) -> Result<Stmt, ParseError> {
+        let kw = self.consume(&TokenKind::Continue, "expected 'continue'")?;
+        self.consume(&TokenKind::Semicolon, "expected ';' after continue")?;
+        Ok(Stmt::Continue(span_of(&kw)))
+    }
+
     fn parse_show(&mut self) -> Result<Stmt, ParseError> {
         let kw = self.consume(&TokenKind::Show, "expected 'show'")?;
         self.consume(&TokenKind::LParen, "expected '(' after 'show'")?;
@@ -221,7 +250,26 @@ impl Parser {
         Ok(Stmt::Return { value, span: span_of(&kw) })
     }
 
-    fn parse_expression(&mut self) -> Result<Expr, ParseError> { self.parse_equality() }
+    fn parse_expression(&mut self) -> Result<Expr, ParseError> { self.parse_range() }
+
+    fn parse_range(&mut self) -> Result<Expr, ParseError> {
+        let start = self.parse_equality()?;
+        let inclusive = if self.match_kind(&TokenKind::DotDotLt) {
+            false
+        } else if self.match_kind(&TokenKind::DotDotDot) {
+            true
+        } else {
+            return Ok(start);
+        };
+        let end = self.parse_equality()?;
+        let span = start.span();
+        Ok(Expr::Range {
+            start: Box::new(start),
+            end: Box::new(end),
+            inclusive,
+            span,
+        })
+    }
 
     fn parse_equality(&mut self) -> Result<Expr, ParseError> {
         let mut expr = self.parse_comparison()?;

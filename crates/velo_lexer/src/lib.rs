@@ -20,6 +20,10 @@ pub enum TokenKind {
     If,
     Else,
     While,
+    For,
+    In,
+    Break,
+    Continue,
     Return,
     Show,
     True,
@@ -61,6 +65,8 @@ pub enum TokenKind {
     Bang,
     Question,
     QuestionQuestion,
+    DotDotLt,
+    DotDotDot,
 
     Eof,
 }
@@ -148,6 +154,27 @@ impl<'a> Lexer<'a> {
             }
             b'?' => {
                 if self.match_byte(b'?') { TokenKind::QuestionQuestion } else { TokenKind::Question }
+            }
+            b'.' => {
+                if self.match_byte(b'.') {
+                    if self.match_byte(b'<') {
+                        TokenKind::DotDotLt
+                    } else if self.match_byte(b'.') {
+                        TokenKind::DotDotDot
+                    } else {
+                        return Err(LexError {
+                            message: "expected '..<' or '...' after '..'".into(),
+                            line,
+                            col,
+                        });
+                    }
+                } else {
+                    return Err(LexError {
+                        message: "unexpected '.'; use '..<' or '...' for ranges".into(),
+                        line,
+                        col,
+                    });
+                }
             }
             b'<' => {
                 if self.match_byte(b'=') { TokenKind::Lte } else { TokenKind::Lt }
@@ -282,6 +309,10 @@ impl<'a> Lexer<'a> {
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
             "while" => TokenKind::While,
+            "for" => TokenKind::For,
+            "in" => TokenKind::In,
+            "break" => TokenKind::Break,
+            "continue" => TokenKind::Continue,
             "return" => TokenKind::Return,
             "show" => TokenKind::Show,
             "true" => TokenKind::True,

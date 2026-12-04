@@ -668,3 +668,85 @@ fn main() {
     assert!(stderr.contains("error[E3003]"), "stderr: {stderr}");
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn supports_for_in_ranges_and_loop_control() {
+    let dir = tmp_dir("for-in");
+    let file = write_vl(
+        &dir,
+        "for.vl",
+        r#"
+fn main() {
+    var sum = 0;
+    for i in 0..<5 {
+        sum = sum + i;
+    }
+    show(sum);
+
+    for i in 1...3 {
+        show(i);
+    }
+
+    for i in 0..<10 {
+        if i == 2 {
+            continue;
+        }
+        if i == 5 {
+            break;
+        }
+        show(i);
+    }
+
+    const r = 2..<4;
+    for i in r {
+        show(i * 10);
+    }
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "10\n1\n2\n3\n0\n1\n3\n4\n20\n30\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_break_outside_loop() {
+    let dir = tmp_dir("break-outside");
+    let file = write_vl(
+        &dir,
+        "break.vl",
+        r#"
+fn main() {
+    break;
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("'break' outside of a loop"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3016]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_for_in_over_non_range() {
+    let dir = tmp_dir("for-non-range");
+    let file = write_vl(
+        &dir,
+        "for.vl",
+        r#"
+fn main() {
+    for i in 5 {
+        show(i);
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("requires a range of Int"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3015]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
