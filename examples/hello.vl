@@ -1,7 +1,7 @@
-function main() {
-    constant greeting: Text = "Hello, Velo";
-    mutable x: Integer = 10;
-    mutable y: Integer = 20;
+fn main() {
+    const greeting: String = "Hello, Velo";
+    var x: Int = 10;
+    var y: Int = 20;
 
     show(greeting);
 

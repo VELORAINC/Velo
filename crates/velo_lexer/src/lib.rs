@@ -14,9 +14,9 @@ pub struct Token {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
     // keywords
-    Mutable,
-    Constant,
-    Function,
+    Var,
+    Const,
+    Fn,
     If,
     Else,
     While,
@@ -24,9 +24,9 @@ pub enum TokenKind {
     Show,
     True,
     False,
-    IntegerType,
-    BooleanType,
-    TextType,
+    IntType,
+    BoolType,
+    StringType,
 
     // literals / identifiers
     Ident,
@@ -255,9 +255,9 @@ impl<'a> Lexer<'a> {
         let end = self.i;
         let lexeme = self.slice(start, end);
         let kind = match lexeme.as_str() {
-            "mutable" => TokenKind::Mutable,
-            "constant" => TokenKind::Constant,
-            "function" => TokenKind::Function,
+            "var" => TokenKind::Var,
+            "const" => TokenKind::Const,
+            "fn" => TokenKind::Fn,
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
             "while" => TokenKind::While,
@@ -265,9 +265,9 @@ impl<'a> Lexer<'a> {
             "show" => TokenKind::Show,
             "true" => TokenKind::True,
             "false" => TokenKind::False,
-            "Integer" => TokenKind::IntegerType,
-            "Boolean" => TokenKind::BooleanType,
-            "Text" => TokenKind::TextType,
+            "Int" => TokenKind::IntType,
+            "Bool" => TokenKind::BoolType,
+            "String" => TokenKind::StringType,
             _ => TokenKind::Ident,
         };
         Ok(self.make_token(kind, &lexeme, line, col, start, end))

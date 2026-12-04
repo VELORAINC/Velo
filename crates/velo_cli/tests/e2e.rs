@@ -61,10 +61,10 @@ fn runs_hello_example() {
         &dir,
         "hello.vl",
         r#"
-function main() {
-    constant greeting: Text = "Hello, Velo";
-    mutable x: Integer = 10;
-    mutable y: Integer = 20;
+fn main() {
+    const greeting: String = "Hello, Velo";
+    var x: Int = 10;
+    var y: Int = 20;
 
     show(greeting);
 
@@ -90,15 +90,15 @@ function main() {
 }
 
 #[test]
-fn supports_boolean_and_comparisons() {
+fn supports_bool_and_comparisons() {
     let dir = tmp_dir("bool");
     let file = write_vl(
         &dir,
         "bool.vl",
         r#"
-function main() {
-    mutable ok: Boolean = true;
-    mutable n: Integer = 3;
+fn main() {
+    var ok: Bool = true;
+    var n: Int = 3;
 
     if ok {
         show(n == 3);
@@ -122,20 +122,20 @@ function main() {
 }
 
 #[test]
-fn rejects_constant_assignment() {
+fn rejects_const_assignment() {
     let dir = tmp_dir("const");
     let file = write_vl(
         &dir,
         "const.vl",
         r#"
-function main() {
-    constant x: Integer = 1;
+fn main() {
+    const x: Int = 1;
     x = 2;
 }
 "#,
     );
     let stderr = compile_error(&file);
-    assert!(stderr.contains("cannot assign to constant"), "stderr: {stderr}");
+    assert!(stderr.contains("cannot assign to const"), "stderr: {stderr}");
     assert!(stderr.contains("error[E3004]"), "stderr: {stderr}");
     let _ = fs::remove_dir_all(dir);
 }
@@ -147,8 +147,8 @@ fn rejects_type_mismatch() {
         &dir,
         "type.vl",
         r#"
-function main() {
-    mutable x: Integer = "hello";
+fn main() {
+    var x: Int = "hello";
 }
 "#,
     );
@@ -165,7 +165,7 @@ fn main_can_return_exit_code() {
         &dir,
         "exit.vl",
         r#"
-function main() => Integer {
+fn main() => Int {
     return 7;
 }
 "#,
@@ -183,8 +183,8 @@ fn division_by_zero_aborts() {
         &dir,
         "divzero.vl",
         r#"
-function main() {
-    mutable x: Integer = 10 / 0;
+fn main() {
+    var x: Int = 10 / 0;
     show(x);
 }
 "#,
@@ -197,13 +197,13 @@ function main() {
 }
 
 #[test]
-fn supports_text_and_escapes() {
+fn supports_strings_and_escapes() {
     let dir = tmp_dir("strings");
     let file = write_vl(
         &dir,
         "strings.vl",
         r#"
-function main() {
+fn main() {
     show("a" == "a");
     show("a" != "b");
     show("line\nbreak");
@@ -226,7 +226,7 @@ fn supports_utf8_text() {
         &dir,
         "utf8.vl",
         r#"
-function main() {
+fn main() {
     show("hola, ñandú 🚀");
 }
 "#,
@@ -244,12 +244,12 @@ fn supports_function_return_in_expression() {
         &dir,
         "fnret.vl",
         r#"
-function add(a: Integer, b: Integer) => Integer {
+fn add(a: Int, b: Int) => Int {
     return a + b;
 }
 
-function main() {
-    mutable x: Integer = add(2, 3);
+fn main() {
+    var x: Int = add(2, 3);
     show(x);
 }
 "#,
@@ -267,7 +267,7 @@ fn supports_returns_in_all_branches() {
         &dir,
         "branches.vl",
         r#"
-function sign(n: Integer) => Integer {
+fn sign(n: Int) => Int {
     if n < 0 {
         return -1;
     } else {
@@ -275,7 +275,7 @@ function sign(n: Integer) => Integer {
     }
 }
 
-function main() {
+fn main() {
     show(sign(-4));
     show(sign(9));
 }
@@ -294,8 +294,8 @@ fn supports_else_if() {
         &dir,
         "elseif.vl",
         r#"
-function main() {
-    mutable n: Integer = 2;
+fn main() {
+    var n: Int = 2;
 
     if n == 1 {
         show(1);
@@ -320,9 +320,9 @@ fn rejects_out_of_scope_variable() {
         &dir,
         "scope.vl",
         r#"
-function main() {
+fn main() {
     if true {
-        mutable hidden: Integer = 1;
+        var hidden: Int = 1;
         show(hidden);
     }
     show(hidden);
@@ -342,10 +342,10 @@ fn rejects_shadowing() {
         &dir,
         "shadow.vl",
         r#"
-function main() {
-    mutable x: Integer = 1;
+fn main() {
+    var x: Int = 1;
     if true {
-        mutable x: Integer = 2;
+        var x: Int = 2;
         show(x);
     }
 }
@@ -364,11 +364,11 @@ fn rejects_missing_return() {
         &dir,
         "missingret.vl",
         r#"
-function value() => Integer {
-    mutable x: Integer = 1;
+fn value() => Int {
+    var x: Int = 1;
 }
 
-function main() {
+fn main() {
     show(value());
 }
 "#,
@@ -386,8 +386,8 @@ fn rejects_integer_overflow_literal() {
         &dir,
         "overflow.vl",
         r#"
-function main() {
-    mutable x: Integer = 999999999999999999999999999;
+fn main() {
+    var x: Int = 999999999999999999999999999;
 }
 "#,
     );
@@ -404,8 +404,8 @@ fn rejects_missing_semicolon() {
         &dir,
         "semicolon.vl",
         r#"
-function main() {
-    mutable x: Integer = 1
+fn main() {
+    var x: Int = 1
 }
 "#,
     );
@@ -422,7 +422,7 @@ fn rejects_old_arrow_syntax() {
         &dir,
         "arrow.vl",
         r#"
-function value() -> Integer {
+fn value() -> Int {
     return 1;
 }
 "#,
@@ -434,58 +434,6 @@ function value() -> Integer {
 }
 
 #[test]
-fn rejects_old_function_keyword() {
-    let dir = tmp_dir("oldfn");
-    let file = write_vl(
-        &dir,
-        "oldfn.vl",
-        r#"
-fn main() {
-    show("old");
-}
-"#,
-    );
-    let stderr = compile_error(&file);
-    assert!(stderr.contains("use 'function' instead of 'fn'"), "stderr: {stderr}");
-    assert!(stderr.contains("error[E2001]"), "stderr: {stderr}");
-    let _ = fs::remove_dir_all(dir);
-}
-
-#[test]
-fn rejects_old_variable_keyword() {
-    let dir = tmp_dir("oldvar");
-    let file = write_vl(
-        &dir,
-        "oldvar.vl",
-        r#"
-function main() {
-    var x: Integer = 1;
-}
-"#,
-    );
-    let stderr = compile_error(&file);
-    assert!(stderr.contains("use 'mutable' instead of 'var'"), "stderr: {stderr}");
-    let _ = fs::remove_dir_all(dir);
-}
-
-#[test]
-fn rejects_old_type_names() {
-    let dir = tmp_dir("oldtype");
-    let file = write_vl(
-        &dir,
-        "oldtype.vl",
-        r#"
-function main() {
-    mutable x: Int = 1;
-}
-"#,
-    );
-    let stderr = compile_error(&file);
-    assert!(stderr.contains("use 'Integer' instead of 'Int'"), "stderr: {stderr}");
-    let _ = fs::remove_dir_all(dir);
-}
-
-#[test]
 fn supports_comments_and_precedence() {
     let dir = tmp_dir("precedence");
     let file = write_vl(
@@ -493,8 +441,8 @@ fn supports_comments_and_precedence() {
         "precedence.vl",
         r#"
 // arithmetic and comparison precedence
-function main() {
-    mutable x: Integer = 2 + 3 * 4;
+fn main() {
+    var x: Int = 2 + 3 * 4;
     show(x);
     show((2 + 3) * 4);
     if 1 + 1 == 2 {

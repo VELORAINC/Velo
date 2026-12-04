@@ -26,16 +26,13 @@ impl Parser {
             if self.match_kind(&TokenKind::Semicolon) {
                 continue;
             }
-            if self.check(&TokenKind::Ident) && self.peek().lexeme == "fn" {
-                return Err(self.err_here("use 'function' instead of 'fn'"));
-            }
             functions.push(self.parse_function()?);
         }
         Ok(Program { functions })
     }
 
     fn parse_function(&mut self) -> Result<Function, ParseError> {
-        let fn_tok = self.consume(&TokenKind::Function, "expected 'function'")?;
+        let fn_tok = self.consume(&TokenKind::Fn, "expected 'fn'")?;
         let name_tok = self.consume_ident("expected function name")?;
         self.consume(&TokenKind::LParen, "expected '(' after function name")?;
         let mut params = Vec::new();
@@ -61,19 +58,10 @@ impl Parser {
     fn parse_type(&mut self) -> Result<Type, ParseError> {
         let tok = self.advance().clone();
         match tok.kind {
-            TokenKind::IntegerType => Ok(Type::Int),
-            TokenKind::BooleanType => Ok(Type::Bool),
-            TokenKind::TextType => Ok(Type::String),
-            TokenKind::Ident if tok.lexeme == "Int" => {
-                Err(self.err_at(&tok, "use 'Integer' instead of 'Int'"))
-            }
-            TokenKind::Ident if tok.lexeme == "Bool" => {
-                Err(self.err_at(&tok, "use 'Boolean' instead of 'Bool'"))
-            }
-            TokenKind::Ident if tok.lexeme == "String" => {
-                Err(self.err_at(&tok, "use 'Text' instead of 'String'"))
-            }
-            _ => Err(self.err_at(&tok, "expected type (Integer, Boolean, or Text)")),
+            TokenKind::IntType => Ok(Type::Int),
+            TokenKind::BoolType => Ok(Type::Bool),
+            TokenKind::StringType => Ok(Type::String),
+            _ => Err(self.err_at(&tok, "expected type (Int, Bool, or String)")),
         }
     }
 
@@ -91,18 +79,8 @@ impl Parser {
     }
 
     fn parse_statement(&mut self) -> Result<Stmt, ParseError> {
-        if self.check(&TokenKind::Ident) && self.check_next(&TokenKind::Ident) {
-            let hint = match self.peek().lexeme.as_str() {
-                "var" => Some("use 'mutable' instead of 'var'"),
-                "const" => Some("use 'constant' instead of 'const'"),
-                _ => None,
-            };
-            if let Some(hint) = hint {
-                return Err(self.err_here(hint));
-            }
-        }
-        if self.check(&TokenKind::Mutable) { return self.parse_var_decl(); }
-        if self.check(&TokenKind::Constant) { return self.parse_const_decl(); }
+        if self.check(&TokenKind::Var) { return self.parse_var_decl(); }
+        if self.check(&TokenKind::Const) { return self.parse_const_decl(); }
         if self.check(&TokenKind::If) { return self.parse_if(); }
         if self.check(&TokenKind::While) { return self.parse_while(); }
         if self.check(&TokenKind::Show) { return self.parse_show(); }
@@ -127,24 +105,24 @@ impl Parser {
     }
 
     fn parse_var_decl(&mut self) -> Result<Stmt, ParseError> {
-        let kw = self.consume(&TokenKind::Mutable, "expected 'mutable'")?;
-        let name = self.consume_ident("expected mutable variable name")?;
+        let kw = self.consume(&TokenKind::Var, "expected 'var'")?;
+        let name = self.consume_ident("expected variable name")?;
         self.consume(&TokenKind::Colon, "expected ':' after variable name")?;
         let ty = self.parse_type()?;
-        self.consume(&TokenKind::Eq, "expected '=' in mutable declaration")?;
+        self.consume(&TokenKind::Eq, "expected '=' in variable declaration")?;
         let init = self.parse_expression()?;
-        self.consume(&TokenKind::Semicolon, "expected ';' after mutable declaration")?;
+        self.consume(&TokenKind::Semicolon, "expected ';' after variable declaration")?;
         Ok(Stmt::VarDecl { name: name.lexeme.clone(), ty, init, span: span_of(&kw) })
     }
 
     fn parse_const_decl(&mut self) -> Result<Stmt, ParseError> {
-        let kw = self.consume(&TokenKind::Constant, "expected 'constant'")?;
-        let name = self.consume_ident("expected constant name")?;
-        self.consume(&TokenKind::Colon, "expected ':' after constant name")?;
+        let kw = self.consume(&TokenKind::Const, "expected 'const'")?;
+        let name = self.consume_ident("expected const name")?;
+        self.consume(&TokenKind::Colon, "expected ':' after const name")?;
         let ty = self.parse_type()?;
-        self.consume(&TokenKind::Eq, "expected '=' in constant declaration")?;
+        self.consume(&TokenKind::Eq, "expected '=' in const declaration")?;
         let init = self.parse_expression()?;
-        self.consume(&TokenKind::Semicolon, "expected ';' after constant declaration")?;
+        self.consume(&TokenKind::Semicolon, "expected ';' after const declaration")?;
         Ok(Stmt::ConstDecl { name: name.lexeme.clone(), ty, init, span: span_of(&kw) })
     }
 
@@ -262,7 +240,7 @@ impl Parser {
             TokenKind::Int => {
                 let val: i64 = tok.lexeme.parse().map_err(|e: std::num::ParseIntError| match e.kind() {
                     std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-                        self.err_at(&tok, "integer literal out of range for Integer")
+                        self.err_at(&tok, "integer literal out of range for Int")
                     }
                     _ => self.err_at(&tok, "invalid integer literal"),
                 })?;
