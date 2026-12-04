@@ -23,7 +23,7 @@ cp "$root/runtime/velo_runtime.h" "$stage/runtime/velo_runtime.h"
 
 asset="$dist/velo-linux-$arch.tar.gz"
 tar -C "$stage" -czf "$asset" .
-sha256sum "$asset" > "$asset.sha256"
+(cd "$dist" && sha256sum "$(basename "$asset")" > "$(basename "$asset").sha256")
 
 printf 'Package: %s\n' "$asset"
 printf 'Version: %s\n' "$version"

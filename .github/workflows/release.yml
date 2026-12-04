@@ -16,6 +16,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Test
+        run: cargo test --workspace --locked
+
       - name: Build release asset
         run: ./scripts/package-linux.sh "${GITHUB_REF_NAME#v}"
 
