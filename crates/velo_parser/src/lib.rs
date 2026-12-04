@@ -57,12 +57,23 @@ impl Parser {
 
     fn parse_type(&mut self) -> Result<Type, ParseError> {
         let tok = self.advance().clone();
-        match tok.kind {
-            TokenKind::IntType => Ok(Type::Int),
-            TokenKind::BoolType => Ok(Type::Bool),
-            TokenKind::StringType => Ok(Type::String),
-            _ => Err(self.err_at(&tok, "expected type (Int, Bool, or String)")),
+        let mut ty = match tok.kind {
+            TokenKind::IntType => Type::Int,
+            TokenKind::DoubleType => Type::Double,
+            TokenKind::FloatType => Type::Float,
+            TokenKind::BoolType => Type::Bool,
+            TokenKind::StringType => Type::String,
+            _ => {
+                return Err(self.err_at(
+                    &tok,
+                    "expected type (Int, Double, Float, Bool, or String)",
+                ))
+            }
+        };
+        while self.match_kind(&TokenKind::Question) {
+            ty = Type::Optional(Box::new(ty));
         }
+        Ok(ty)
     }
 
     fn parse_block(&mut self) -> Result<Block, ParseError> {
@@ -107,8 +118,11 @@ impl Parser {
     fn parse_var_decl(&mut self) -> Result<Stmt, ParseError> {
         let kw = self.consume(&TokenKind::Var, "expected 'var'")?;
         let name = self.consume_ident("expected variable name")?;
-        self.consume(&TokenKind::Colon, "expected ':' after variable name")?;
-        let ty = self.parse_type()?;
+        let ty = if self.match_kind(&TokenKind::Colon) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
         self.consume(&TokenKind::Eq, "expected '=' in variable declaration")?;
         let init = self.parse_expression()?;
         self.consume(&TokenKind::Semicolon, "expected ';' after variable declaration")?;
@@ -118,8 +132,11 @@ impl Parser {
     fn parse_const_decl(&mut self) -> Result<Stmt, ParseError> {
         let kw = self.consume(&TokenKind::Const, "expected 'const'")?;
         let name = self.consume_ident("expected const name")?;
-        self.consume(&TokenKind::Colon, "expected ':' after const name")?;
-        let ty = self.parse_type()?;
+        let ty = if self.match_kind(&TokenKind::Colon) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
         self.consume(&TokenKind::Eq, "expected '=' in const declaration")?;
         let init = self.parse_expression()?;
         self.consume(&TokenKind::Semicolon, "expected ';' after const declaration")?;
@@ -128,20 +145,48 @@ impl Parser {
 
     fn parse_if(&mut self) -> Result<Stmt, ParseError> {
         let kw = self.consume(&TokenKind::If, "expected 'if'")?;
+
+        if self.check(&TokenKind::Const) || self.check(&TokenKind::Var) {
+            let mutable = self.match_kind(&TokenKind::Var);
+            if !mutable {
+                self.consume(&TokenKind::Const, "expected 'const' or 'var' after 'if'")?;
+            }
+            let name = self.consume_ident("expected optional binding name")?;
+            self.consume(&TokenKind::Eq, "expected '=' in optional binding")?;
+            let value = self.parse_expression()?;
+            let then_block = self.parse_block()?;
+            let else_block = self.parse_else_block(&kw)?;
+            return Ok(Stmt::IfLet {
+                name: name.lexeme.clone(),
+                mutable,
+                value,
+                then_block,
+                else_block,
+                span: span_of(&kw),
+            });
+        }
+
         let cond = self.parse_expression()?;
         let then_block = self.parse_block()?;
-        let else_block = if self.match_kind(&TokenKind::Else) {
-            if self.check(&TokenKind::If) {
-                let if_stmt = self.parse_if()?;
-                let span = if let Stmt::If { span, .. } = &if_stmt { *span } else { span_of(&kw) };
-                Some(Block { statements: vec![if_stmt], span })
-            } else {
-                Some(self.parse_block()?)
-            }
-        } else {
-            None
-        };
+        let else_block = self.parse_else_block(&kw)?;
         Ok(Stmt::If { cond, then_block, else_block, span: span_of(&kw) })
+    }
+
+    fn parse_else_block(&mut self, kw: &Token) -> Result<Option<Block>, ParseError> {
+        if !self.match_kind(&TokenKind::Else) {
+            return Ok(None);
+        }
+        if self.check(&TokenKind::If) {
+            let if_stmt = self.parse_if()?;
+            let span = if let Stmt::If { span, .. } | Stmt::IfLet { span, .. } = &if_stmt {
+                *span
+            } else {
+                span_of(kw)
+            };
+            Ok(Some(Block { statements: vec![if_stmt], span }))
+        } else {
+            Ok(Some(self.parse_block()?))
+        }
     }
 
     fn parse_while(&mut self) -> Result<Stmt, ParseError> {
@@ -189,13 +234,27 @@ impl Parser {
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, ParseError> {
-        let mut expr = self.parse_term()?;
+        let mut expr = self.parse_nil_coalesce()?;
         while let Some(op) = self.match_binary(&[TokenKind::Lt, TokenKind::Lte, TokenKind::Gt, TokenKind::Gte]) {
-            let right = self.parse_term()?;
+            let right = self.parse_nil_coalesce()?;
             let span = expr.span();
             expr = Expr::Binary { op, left: Box::new(expr), right: Box::new(right), span };
         }
         Ok(expr)
+    }
+
+    fn parse_nil_coalesce(&mut self) -> Result<Expr, ParseError> {
+        let left = self.parse_term()?;
+        if self.match_kind(&TokenKind::QuestionQuestion) {
+            let right = self.parse_nil_coalesce()?;
+            let span = left.span();
+            return Ok(Expr::NilCoalesce {
+                left: Box::new(left),
+                right: Box::new(right),
+                span,
+            });
+        }
+        Ok(left)
     }
 
     fn parse_term(&mut self) -> Result<Expr, ParseError> {
@@ -231,7 +290,16 @@ impl Parser {
             let span = span_of(&op_tok);
             return Ok(Expr::Unary { op: UnaryOp::Neg, expr: Box::new(expr), span });
         }
-        self.parse_primary()
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
+        let mut expr = self.parse_primary()?;
+        while self.match_kind(&TokenKind::Bang) {
+            let tok = self.previous().clone();
+            expr = Expr::ForceUnwrap(Box::new(expr), span_of(&tok));
+        }
+        Ok(expr)
     }
 
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
@@ -246,8 +314,19 @@ impl Parser {
                 })?;
                 Ok(Expr::Int(val, span_of(&tok)))
             }
+            TokenKind::Float => {
+                let val: f64 = tok
+                    .lexeme
+                    .parse()
+                    .map_err(|_| self.err_at(&tok, "invalid floating-point literal"))?;
+                if !val.is_finite() {
+                    return Err(self.err_at(&tok, "floating-point literal out of range"));
+                }
+                Ok(Expr::Float(val, span_of(&tok)))
+            }
             TokenKind::True => Ok(Expr::Bool(true, span_of(&tok))),
             TokenKind::False => Ok(Expr::Bool(false, span_of(&tok))),
+            TokenKind::Nil => Ok(Expr::Nil(span_of(&tok))),
             TokenKind::String => Ok(Expr::String(tok.lexeme.clone(), span_of(&tok))),
             TokenKind::Ident => {
                 if self.check(&TokenKind::LParen) {
@@ -300,7 +379,7 @@ impl Parser {
     fn can_start_expr(&self) -> bool {
         matches!(
             self.peek().kind,
-            TokenKind::Int | TokenKind::True | TokenKind::False | TokenKind::String |
+            TokenKind::Int | TokenKind::Float | TokenKind::True | TokenKind::False | TokenKind::Nil | TokenKind::String |
             TokenKind::Ident | TokenKind::LParen | TokenKind::Bang | TokenKind::Minus
         )
     }

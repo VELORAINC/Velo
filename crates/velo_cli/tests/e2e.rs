@@ -456,3 +456,215 @@ fn main() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "14\n20\nok\n");
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn supports_optionals_end_to_end() {
+    let dir = tmp_dir("optionals");
+    let file = write_vl(
+        &dir,
+        "optionals.vl",
+        r#"
+fn find(ok: Bool) => Int? {
+    if ok {
+        return 42;
+    }
+    return nil;
+}
+
+fn main() {
+    const a: Int? = find(true);
+    const b: Int? = find(false);
+    show(a);
+    show(b);
+    show(a!);
+    show(a ?? 0);
+    show(b ?? 7);
+    show(a == nil);
+    show(b == nil);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "42\nnil\n42\n42\n7\nfalse\ntrue\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_optional_binding_and_string_optionals() {
+    let dir = tmp_dir("iflet");
+    let file = write_vl(
+        &dir,
+        "iflet.vl",
+        r#"
+fn maybe(ok: Bool) => String? {
+    if ok {
+        return "value";
+    }
+    return nil;
+}
+
+fn main() {
+    const a: String? = maybe(true);
+    const b: String? = maybe(false);
+
+    if const x = a {
+        show(x);
+    } else {
+        show("none");
+    }
+
+    if const y = b {
+        show(y);
+    } else {
+        show("none");
+    }
+
+    show(a == b);
+    show(a ?? "fallback");
+    show(b ?? "fallback");
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "value\nnone\nfalse\nvalue\nfallback\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn force_unwrap_nil_aborts() {
+    let dir = tmp_dir("unwrap-nil");
+    let file = write_vl(
+        &dir,
+        "unwrap.vl",
+        r#"
+fn main() {
+    const x: Int? = nil;
+    show(x!);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unexpectedly found nil"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_local_type_inference() {
+    let dir = tmp_dir("inference");
+    let file = write_vl(
+        &dir,
+        "inference.vl",
+        r#"
+fn add(a: Int, b: Int) => Int {
+    return a + b;
+}
+
+fn main() {
+    var x = 10;
+    const s = "hello";
+    var ok = true;
+    const y = add(x, 32);
+
+    show(s);
+    show(ok);
+    show(y);
+    x = x + 1;
+    show(x);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hello\ntrue\n42\n11\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_nil_without_annotation() {
+    let dir = tmp_dir("nil-infer");
+    let file = write_vl(
+        &dir,
+        "nil.vl",
+        r#"
+fn main() {
+    var x = nil;
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("cannot infer the type of 'nil'"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3010]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_double_and_float() {
+    let dir = tmp_dir("floats");
+    let file = write_vl(
+        &dir,
+        "floats.vl",
+        r#"
+fn half(x: Double) => Double {
+    return x / 2.0;
+}
+
+fn main() {
+    var a: Double = 1.5;
+    const b = 2.25;
+    var f: Float = 1.5;
+
+    show(a);
+    show(b);
+    show(f);
+    show(a + b);
+    show(half(5.0));
+    show(a < b);
+    show(a == 1.5);
+    show(-a);
+
+    var o: Double? = nil;
+    show(o);
+    o = 2.5;
+    show(o);
+    show(o!);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "1.5\n2.25\n1.5\n3.75\n2.5\ntrue\ntrue\n-1.5\nnil\n2.5\n2.5\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_mixed_numeric_variables() {
+    let dir = tmp_dir("mixed-numeric");
+    let file = write_vl(
+        &dir,
+        "mixed.vl",
+        r#"
+fn main() {
+    var i: Int = 1;
+    var d: Double = 1.0;
+    show(i + d);
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("type mismatch"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3003]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}

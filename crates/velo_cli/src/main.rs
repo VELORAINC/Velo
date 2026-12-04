@@ -103,11 +103,11 @@ fn compile_to_ir(input: &Path) -> Result<String, CliError> {
         .parse_program()
         .map_err(|e| cli_err(render_source_error(&input.display().to_string(), &src, e.line, e.col, &e.message, "E2001")))?;
     let mut analyzer = velo_sema::Analyzer::new();
-    analyzer
+    let typed = analyzer
         .analyze(&program)
         .map_err(|e| cli_err(render_source_error(&input.display().to_string(), &src, e.line, e.col, &e.message, e.code)))?;
     let ir = velo_codegen::Codegen::new()
-        .generate(&program)
+        .generate(&typed)
         .map_err(|e| cli_err(format!("{}: {}", input.display(), e)))?;
     Ok(ir)
 }

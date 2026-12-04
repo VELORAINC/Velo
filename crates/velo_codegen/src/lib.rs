@@ -16,7 +16,7 @@ pub struct Codegen {
     loop_count: usize,
     if_count: usize,
     scopes: Vec<HashMap<String, VarInfo>>,
-    functions: HashMap<String, Function>,
+    functions: HashMap<String, TypedFunction>,
 }
 
 #[derive(Clone)]
@@ -38,7 +38,7 @@ impl Codegen {
         }
     }
 
-    pub fn generate(mut self, program: &Program) -> Result<String, CodegenError> {
+    pub fn generate(mut self, program: &TypedProgram) -> Result<String, CodegenError> {
         for f in &program.functions {
             self.functions.insert(f.name.clone(), f.clone());
         }
@@ -48,7 +48,6 @@ impl Codegen {
             self.emit_function(f, &mut body)?;
         }
 
-        // preamble
         let mut pre = String::new();
         writeln!(pre, "; Velo v0.1 generated LLVM IR").unwrap();
         writeln!(pre, "target triple = \"x86_64-pc-linux-gnu\"").unwrap();
@@ -56,13 +55,40 @@ impl Codegen {
         writeln!(pre, "%velo_string = type {{ i8*, i64 }}").unwrap();
         writeln!(pre).unwrap();
         writeln!(pre, "declare void @velo_show_int(i64)").unwrap();
+        writeln!(pre, "declare void @velo_show_double(double)").unwrap();
+        writeln!(pre, "declare void @velo_show_float(float)").unwrap();
         writeln!(pre, "declare void @velo_show_bool(i1)").unwrap();
         writeln!(pre, "declare void @velo_show_string(%velo_string)").unwrap();
+        writeln!(
+            pre,
+            "declare void @velo_show_optional_int(i1, i64)"
+        )
+        .unwrap();
+        writeln!(
+            pre,
+            "declare void @velo_show_optional_double(i1, double)"
+        )
+        .unwrap();
+        writeln!(
+            pre,
+            "declare void @velo_show_optional_float(i1, float)"
+        )
+        .unwrap();
+        writeln!(
+            pre,
+            "declare void @velo_show_optional_bool(i1, i1)"
+        )
+        .unwrap();
+        writeln!(
+            pre,
+            "declare void @velo_show_optional_string(i1, %velo_string)"
+        )
+        .unwrap();
         writeln!(pre, "declare i1 @velo_string_eq(%velo_string, %velo_string)").unwrap();
         writeln!(pre, "declare void @velo_panic_div_zero()").unwrap();
+        writeln!(pre, "declare void @velo_panic_nil_unwrap()").unwrap();
         writeln!(pre).unwrap();
 
-        // string constants
         for (name, value) in &self.str_consts {
             let bytes = value.as_bytes();
             let mut esc = String::new();
@@ -74,104 +100,191 @@ impl Codegen {
                 }
             }
             write!(esc, "\\00").unwrap();
-            writeln!(pre, "@{} = private unnamed_addr constant [{} x i8] c\"{}\"", name, bytes.len() + 1, esc).unwrap();
+            writeln!(
+                pre,
+                "@{} = private unnamed_addr constant [{} x i8] c\"{}\"",
+                name,
+                bytes.len() + 1,
+                esc
+            )
+            .unwrap();
         }
-        if !self.str_consts.is_empty() { writeln!(pre).unwrap(); }
+        if !self.str_consts.is_empty() {
+            writeln!(pre).unwrap();
+        }
 
         pre.push_str(&body);
         Ok(pre)
     }
 
-    fn emit_function(&mut self, f: &Function, out: &mut String) -> Result<(), CodegenError> {
+    fn emit_function(
+        &mut self,
+        f: &TypedFunction,
+        out: &mut String,
+    ) -> Result<(), CodegenError> {
         self.scopes.clear();
         self.scopes.push(HashMap::new());
         self.tmp = 0;
 
         let is_main = f.name == "main";
-        let llvm_ret = llvm_type(f.return_type);
-        let params: Vec<String> = f.params.iter().map(|p| format!("{} %{}", llvm_type(p.ty), p.name)).collect();
+        let llvm_ret = llvm_type(&f.return_type);
+        let params: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| format!("{} %{}", llvm_type(&p.ty), p.name))
+            .collect();
 
         let fn_name = if is_main { "main" } else { &f.name };
-        // The C ABI always uses i32 for main's exit status.
-        let sig_ret = if is_main { "i32" } else { llvm_ret };
+        let sig_ret = if is_main && f.return_type == Type::Int {
+            "i32".to_string()
+        } else if is_main && f.return_type == Type::Void {
+            "i32".to_string()
+        } else {
+            llvm_ret.clone()
+        };
         writeln!(out, "define {} @{}({}) {{", sig_ret, fn_name, params.join(", ")).unwrap();
         writeln!(out, "entry:").unwrap();
 
-        // allocate params
         for p in &f.params {
             let ptr = self.fresh("%p");
-            writeln!(out, "  {} = alloca {}", ptr, llvm_type(p.ty)).unwrap();
-            writeln!(out, "  store {} %{}, {}* {}", llvm_type(p.ty), p.name, llvm_type(p.ty), ptr).unwrap();
-            self.declare(p.name.clone(), VarInfo { ptr, ty: p.ty });
+            writeln!(out, "  {} = alloca {}", ptr, llvm_type(&p.ty)).unwrap();
+            writeln!(
+                out,
+                "  store {} %{}, {}* {}",
+                llvm_type(&p.ty),
+                p.name,
+                llvm_type(&p.ty),
+                ptr
+            )
+            .unwrap();
+            self.declare(p.name.clone(), VarInfo { ptr, ty: p.ty.clone() });
         }
 
-        let mut terminated = self.emit_block(&f.body, out, f.return_type, is_main)?;
+        let terminated = self.emit_block(&f.body, out, &f.return_type, is_main)?;
         if !terminated {
-            if is_main && f.return_type == Type::Void {
+            if is_main {
                 writeln!(out, "  ret i32 0").unwrap();
             } else if f.return_type == Type::Void {
                 writeln!(out, "  ret void").unwrap();
             } else {
-                // should be caught by sema; emit undef-like default
-                writeln!(out, "  ret {} {}", llvm_type(f.return_type), default_value(f.return_type)).unwrap();
+                writeln!(
+                    out,
+                    "  ret {} {}",
+                    llvm_type(&f.return_type),
+                    default_value(&f.return_type)
+                )
+                .unwrap();
             }
-            terminated = true;
         }
-        let _ = terminated;
         writeln!(out, "}}").unwrap();
         writeln!(out).unwrap();
         Ok(())
     }
 
-    fn emit_block(&mut self, block: &Block, out: &mut String, ret_ty: Type, is_main: bool) -> Result<bool, CodegenError> {
+    fn emit_block(
+        &mut self,
+        block: &TypedBlock,
+        out: &mut String,
+        ret_ty: &Type,
+        is_main: bool,
+    ) -> Result<bool, CodegenError> {
         self.scopes.push(HashMap::new());
+        let result = self.emit_block_stmts(block, out, ret_ty, is_main);
+        self.scopes.pop();
+        result
+    }
+
+    fn emit_block_stmts(
+        &mut self,
+        block: &TypedBlock,
+        out: &mut String,
+        ret_ty: &Type,
+        is_main: bool,
+    ) -> Result<bool, CodegenError> {
         let mut terminated = false;
         for s in &block.statements {
-            if terminated { break; }
+            if terminated {
+                break;
+            }
             terminated = self.emit_stmt(s, out, ret_ty, is_main)?;
         }
-        self.scopes.pop();
         Ok(terminated)
     }
 
-    fn emit_stmt(&mut self, stmt: &Stmt, out: &mut String, ret_ty: Type, is_main: bool) -> Result<bool, CodegenError> {
+    fn emit_stmt(
+        &mut self,
+        stmt: &TypedStmt,
+        out: &mut String,
+        ret_ty: &Type,
+        is_main: bool,
+    ) -> Result<bool, CodegenError> {
         match stmt {
-            Stmt::VarDecl { name, ty, init, .. } | Stmt::ConstDecl { name, ty, init, .. } => {
+            TypedStmt::VarDecl {
+                name, ty, init, ..
+            } => {
                 let val = self.emit_expr(init, out)?;
+                let lty = llvm_type(ty);
                 let ptr = self.fresh("%p");
-                writeln!(out, "  {} = alloca {}", ptr, llvm_type(*ty)).unwrap();
-                writeln!(out, "  store {} {}, {}* {}", llvm_type(*ty), val, llvm_type(*ty), ptr).unwrap();
-                self.declare(name.clone(), VarInfo { ptr, ty: *ty });
+                writeln!(out, "  {} = alloca {}", ptr, lty).unwrap();
+                writeln!(out, "  store {} {}, {}* {}", lty, val, lty, ptr).unwrap();
+                self.declare(
+                    name.clone(),
+                    VarInfo {
+                        ptr,
+                        ty: ty.clone(),
+                    },
+                );
                 Ok(false)
             }
-            Stmt::Assign { name, value, .. } => {
+            TypedStmt::Assign { name, value, .. } => {
                 let val = self.emit_expr(value, out)?;
-                let var = self.lookup(name).ok_or_else(|| CodegenError::Message(format!("unknown var {name}")))?;
-                let ty = var.ty;
-                let ptr = var.ptr.clone();
-                writeln!(out, "  store {} {}, {}* {}", llvm_type(ty), val, llvm_type(ty), ptr).unwrap();
+                let var = self
+                    .lookup(name)
+                    .ok_or_else(|| CodegenError::Message(format!("unknown var {name}")))?;
+                let lty = llvm_type(&var.ty);
+                writeln!(out, "  store {} {}, {}* {}", lty, val, lty, var.ptr).unwrap();
                 Ok(false)
             }
-            Stmt::If { cond, then_block, else_block, .. } => {
+            TypedStmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
                 let cond_val = self.emit_expr(cond, out)?;
-                let id = self.if_count; self.if_count += 1;
+                let id = self.if_count;
+                self.if_count += 1;
                 let then_l = format!("then{id}");
                 let else_l = format!("else{id}");
                 let end_l = format!("ifend{id}");
-                let has_else = else_block.is_some();
-                let else_target = if has_else { &else_l } else { &end_l };
-                writeln!(out, "  br i1 {}, label %{}, label %{}", cond_val, then_l, else_target).unwrap();
+                let else_target = if else_block.is_some() {
+                    &else_l
+                } else {
+                    &end_l
+                };
+                writeln!(
+                    out,
+                    "  br i1 {}, label %{}, label %{}",
+                    cond_val, then_l, else_target
+                )
+                .unwrap();
 
                 writeln!(out, "{}:", then_l).unwrap();
                 let then_term = self.emit_block(then_block, out, ret_ty, is_main)?;
-                if !then_term { writeln!(out, "  br label %{}", end_l).unwrap(); }
+                if !then_term {
+                    writeln!(out, "  br label %{}", end_l).unwrap();
+                }
 
                 let else_term = if let Some(eb) = else_block {
                     writeln!(out, "{}:", else_l).unwrap();
                     let t = self.emit_block(eb, out, ret_ty, is_main)?;
-                    if !t { writeln!(out, "  br label %{}", end_l).unwrap(); }
+                    if !t {
+                        writeln!(out, "  br label %{}", end_l).unwrap();
+                    }
                     t
-                } else { false };
+                } else {
+                    false
+                };
 
                 if !(then_term && else_term) {
                     writeln!(out, "{}:", end_l).unwrap();
@@ -180,36 +293,108 @@ impl Codegen {
                     Ok(true)
                 }
             }
-            Stmt::While { cond, body, .. } => {
-                let id = self.loop_count; self.loop_count += 1;
+            TypedStmt::IfLet {
+                name,
+                ty,
+                value,
+                then_block,
+                else_block,
+                ..
+            } => {
+                let opt = self.emit_expr(value, out)?;
+                let opt_ty = llvm_type(&value.ty);
+                let has = self.fresh("%has");
+                writeln!(out, "  {} = extractvalue {} {}, 0", has, opt_ty, opt).unwrap();
+
+                let id = self.if_count;
+                self.if_count += 1;
+                let some_l = format!("some{id}");
+                let none_l = format!("none{id}");
+                let end_l = format!("ifletend{id}");
+                let none_target = if else_block.is_some() {
+                    &none_l
+                } else {
+                    &end_l
+                };
+                writeln!(
+                    out,
+                    "  br i1 {}, label %{}, label %{}",
+                    has, some_l, none_target
+                )
+                .unwrap();
+
+                writeln!(out, "{}:", some_l).unwrap();
+                let payload = self.fresh("%some");
+                writeln!(out, "  {} = extractvalue {} {}, 1", payload, opt_ty, opt).unwrap();
+                let lty = llvm_type(ty);
+                let ptr = self.fresh("%p");
+                writeln!(out, "  {} = alloca {}", ptr, lty).unwrap();
+                writeln!(out, "  store {} {}, {}* {}", lty, payload, lty, ptr).unwrap();
+
+                self.scopes.push(HashMap::new());
+                self.declare(
+                    name.clone(),
+                    VarInfo {
+                        ptr,
+                        ty: ty.clone(),
+                    },
+                );
+                let then_term = self.emit_block_stmts(then_block, out, ret_ty, is_main)?;
+                self.scopes.pop();
+                if !then_term {
+                    writeln!(out, "  br label %{}", end_l).unwrap();
+                }
+
+                let else_term = if let Some(eb) = else_block {
+                    writeln!(out, "{}:", none_l).unwrap();
+                    let t = self.emit_block(eb, out, ret_ty, is_main)?;
+                    if !t {
+                        writeln!(out, "  br label %{}", end_l).unwrap();
+                    }
+                    t
+                } else {
+                    false
+                };
+
+                if !(then_term && else_term) {
+                    writeln!(out, "{}:", end_l).unwrap();
+                    Ok(false)
+                } else {
+                    Ok(true)
+                }
+            }
+            TypedStmt::While { cond, body, .. } => {
+                let id = self.loop_count;
+                self.loop_count += 1;
                 let cond_l = format!("loopcond{id}");
                 let body_l = format!("loopbody{id}");
                 let end_l = format!("loopend{id}");
                 writeln!(out, "  br label %{}", cond_l).unwrap();
                 writeln!(out, "{}:", cond_l).unwrap();
                 let cond_val = self.emit_expr(cond, out)?;
-                writeln!(out, "  br i1 {}, label %{}, label %{}", cond_val, body_l, end_l).unwrap();
+                writeln!(
+                    out,
+                    "  br i1 {}, label %{}, label %{}",
+                    cond_val, body_l, end_l
+                )
+                .unwrap();
                 writeln!(out, "{}:", body_l).unwrap();
                 let body_term = self.emit_block(body, out, ret_ty, is_main)?;
-                if !body_term { writeln!(out, "  br label %{}", cond_l).unwrap(); }
+                if !body_term {
+                    writeln!(out, "  br label %{}", cond_l).unwrap();
+                }
                 writeln!(out, "{}:", end_l).unwrap();
                 Ok(false)
             }
-            Stmt::Show { value, .. } => {
-                let ty = expr_type(value, &self.scopes, &self.functions);
+            TypedStmt::Show { value, .. } => {
                 let val = self.emit_expr(value, out)?;
-                match ty {
-                    Type::Int => { writeln!(out, "  call void @velo_show_int(i64 {})", val).unwrap(); }
-                    Type::Bool => { writeln!(out, "  call void @velo_show_bool(i1 {})", val).unwrap(); }
-                    Type::String => { writeln!(out, "  call void @velo_show_string(%velo_string {})", val).unwrap(); }
-                    _ => {}
-                }
+                self.emit_show(&value.ty, &val, out)?;
                 Ok(false)
             }
-            Stmt::Return { value, .. } => {
+            TypedStmt::Return { value, .. } => {
                 if let Some(v) = value {
                     let val = self.emit_expr(v, out)?;
-                    if is_main && ret_ty == Type::Int {
+                    if is_main && ret_ty == &Type::Int {
                         let trunc = self.fresh("%r");
                         writeln!(out, "  {} = trunc i64 {} to i32", trunc, val).unwrap();
                         writeln!(out, "  ret i32 {}", trunc).unwrap();
@@ -223,131 +408,503 @@ impl Codegen {
                 }
                 Ok(true)
             }
-            Stmt::Expr(e) => {
+            TypedStmt::Expr(e) => {
                 self.emit_expr(e, out)?;
                 Ok(false)
             }
         }
     }
 
-    fn emit_expr(&mut self, expr: &Expr, out: &mut String) -> Result<String, CodegenError> {
-        match expr {
-            Expr::Int(v, _) => Ok(v.to_string()),
-            Expr::Bool(v, _) => Ok(if *v { "1".into() } else { "0".into() }),
-            Expr::String(s, _) => {
-                let name = format!(".str{}", self.str_count);
-                self.str_count += 1;
-                self.str_consts.push((name.clone(), s.clone()));
-                let len = s.as_bytes().len() + 1;
-                let ptr = self.fresh("%s");
-                writeln!(out, "  {} = getelementptr inbounds [{} x i8], [{} x i8]* @{}, i64 0, i64 0", ptr, len, len, name).unwrap();
-                let s1 = self.fresh("%sv");
-                writeln!(out, "  {} = insertvalue %velo_string undef, i8* {}, 0", s1, ptr).unwrap();
-                let s2 = self.fresh("%sv");
-                writeln!(out, "  {} = insertvalue %velo_string {}, i64 {}, 1", s2, s1, s.as_bytes().len()).unwrap();
-                Ok(s2)
+    fn emit_show(&mut self, ty: &Type, val: &str, out: &mut String) -> Result<(), CodegenError> {
+        match ty {
+            Type::Int => {
+                writeln!(out, "  call void @velo_show_int(i64 {})", val).unwrap();
             }
-            Expr::Ident(name, _) => {
-                let var = self.lookup(name).ok_or_else(|| CodegenError::Message(format!("unknown var {name}")))?;
-                let ty = var.ty;
-                let ptr = var.ptr.clone();
+            Type::Double => {
+                writeln!(out, "  call void @velo_show_double(double {})", val).unwrap();
+            }
+            Type::Float => {
+                writeln!(out, "  call void @velo_show_float(float {})", val).unwrap();
+            }
+            Type::Bool => {
+                writeln!(out, "  call void @velo_show_bool(i1 {})", val).unwrap();
+            }
+            Type::String => {
+                writeln!(out, "  call void @velo_show_string(%velo_string {})", val).unwrap();
+            }
+            Type::Optional(_) => {
+                let lty = llvm_type(ty);
+                let has = self.fresh("%has");
+                writeln!(out, "  {} = extractvalue {} {}, 0", has, lty, val).unwrap();
+                let payload = self.fresh("%val");
+                writeln!(out, "  {} = extractvalue {} {}, 1", payload, lty, val).unwrap();
+                let inner = ty.unwrapped().unwrap();
+                let fn_name = match inner {
+                    Type::Int => "velo_show_optional_int",
+                    Type::Double => "velo_show_optional_double",
+                    Type::Float => "velo_show_optional_float",
+                    Type::Bool => "velo_show_optional_bool",
+                    Type::String => "velo_show_optional_string",
+                    _ => {
+                        return Err(CodegenError::Message(format!(
+                            "show() does not support type '{}'",
+                            ty
+                        )));
+                    }
+                };
+                writeln!(
+                    out,
+                    "  call void @{}(i1 {}, {} {})",
+                    fn_name,
+                    has,
+                    llvm_type(inner),
+                    payload
+                )
+                .unwrap();
+            }
+            _ => {
+                return Err(CodegenError::Message(format!(
+                    "show() does not support type '{}'",
+                    ty
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_expr(&mut self, expr: &TypedExpr, out: &mut String) -> Result<String, CodegenError> {
+        match &expr.kind {
+            TypedExprKind::Int(v) => Ok(v.to_string()),
+            TypedExprKind::Float(v) => Ok(format_float_const(*v)),
+            TypedExprKind::Bool(v) => Ok(if *v { "1".into() } else { "0".into() }),
+            TypedExprKind::String(s) => self.emit_string_const(s, out),
+            TypedExprKind::Nil => Ok("zeroinitializer".into()),
+            TypedExprKind::Ident(name) => {
+                let var = self
+                    .lookup(name)
+                    .ok_or_else(|| CodegenError::Message(format!("unknown var {name}")))?;
+                let lty = llvm_type(&var.ty);
                 let dst = self.fresh("%v");
-                writeln!(out, "  {} = load {}, {}* {}", dst, llvm_type(ty), llvm_type(ty), ptr).unwrap();
+                writeln!(out, "  {} = load {}, {}* {}", dst, lty, lty, var.ptr).unwrap();
                 Ok(dst)
             }
-            Expr::Group(inner, _) => self.emit_expr(inner, out),
-            Expr::Unary { op, expr, .. } => {
-                let val = self.emit_expr(expr, out)?;
+            TypedExprKind::Group(inner) => self.emit_expr(inner, out),
+            TypedExprKind::Unary { op, expr: inner } => {
+                let val = self.emit_expr(inner, out)?;
                 let dst = self.fresh("%u");
                 match op {
-                    UnaryOp::Not => { writeln!(out, "  {} = xor i1 {}, 1", dst, val).unwrap(); }
-                    UnaryOp::Neg => { writeln!(out, "  {} = sub i64 0, {}", dst, val).unwrap(); }
-                }
-                Ok(dst)
-            }
-            Expr::Binary { op, left, right, .. } => {
-                let lt = expr_type(left, &self.scopes, &self.functions);
-                let l = self.emit_expr(left, out)?;
-                let r = self.emit_expr(right, out)?;
-                let dst = self.fresh("%b");
-                match op {
-                    BinaryOp::Add => { writeln!(out, "  {} = add i64 {}, {}", dst, l, r).unwrap(); }
-                    BinaryOp::Sub => { writeln!(out, "  {} = sub i64 {}, {}", dst, l, r).unwrap(); }
-                    BinaryOp::Mul => { writeln!(out, "  {} = mul i64 {}, {}", dst, l, r).unwrap(); }
-                    BinaryOp::Div => {
-                        let ok_l = format!("divok{}", self.loop_count); self.loop_count += 1;
-                        let bad_l = format!("divzero{}", self.loop_count); self.loop_count += 1;
-                        let iszero = self.fresh("%dz");
-                        writeln!(out, "  {} = icmp eq i64 {}, 0", iszero, r).unwrap();
-                        writeln!(out, "  br i1 {}, label %{}, label %{}", iszero, bad_l, ok_l).unwrap();
-                        writeln!(out, "{}:", bad_l).unwrap();
-                        writeln!(out, "  call void @velo_panic_div_zero()").unwrap();
-                        writeln!(out, "  unreachable").unwrap();
-                        writeln!(out, "{}:", ok_l).unwrap();
-                        writeln!(out, "  {} = sdiv i64 {}, {}", dst, l, r).unwrap();
+                    UnaryOp::Not => {
+                        writeln!(out, "  {} = xor i1 {}, 1", dst, val).unwrap();
                     }
-                    BinaryOp::Mod => {
-                        let ok_l = format!("modok{}", self.loop_count); self.loop_count += 1;
-                        let bad_l = format!("modzero{}", self.loop_count); self.loop_count += 1;
-                        let iszero = self.fresh("%mz");
-                        writeln!(out, "  {} = icmp eq i64 {}, 0", iszero, r).unwrap();
-                        writeln!(out, "  br i1 {}, label %{}, label %{}", iszero, bad_l, ok_l).unwrap();
-                        writeln!(out, "{}:", bad_l).unwrap();
-                        writeln!(out, "  call void @velo_panic_div_zero()").unwrap();
-                        writeln!(out, "  unreachable").unwrap();
-                        writeln!(out, "{}:", ok_l).unwrap();
-                        writeln!(out, "  {} = srem i64 {}, {}", dst, l, r).unwrap();
-                    }
-                    BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte => {
-                        if lt == Type::String {
-                            let eq = self.fresh("%seq");
-                            writeln!(out, "  {} = call i1 @velo_string_eq(%velo_string {}, %velo_string {})", eq, l, r).unwrap();
-                            if matches!(op, BinaryOp::Neq) {
-                                writeln!(out, "  {} = xor i1 {}, 1", dst, eq).unwrap();
-                            } else {
-                                return Ok(eq);
-                            }
-                        } else {
-                            let pred = match (op, lt) {
-                                (BinaryOp::Eq, _) => "eq",
-                                (BinaryOp::Neq, _) => "ne",
-                                (BinaryOp::Lt, _) => "slt",
-                                (BinaryOp::Lte, _) => "sle",
-                                (BinaryOp::Gt, _) => "sgt",
-                                (BinaryOp::Gte, _) => "sge",
-                                _ => "eq",
-                            };
-                            let ity = if lt == Type::Bool { "i1" } else { "i64" };
-                            writeln!(out, "  {} = icmp {} {} {}, {}", dst, pred, ity, l, r).unwrap();
+                    UnaryOp::Neg => match &inner.ty {
+                        Type::Int => {
+                            writeln!(out, "  {} = sub i64 0, {}", dst, val).unwrap();
                         }
-                    }
+                        Type::Double => {
+                            writeln!(out, "  {} = fneg double {}", dst, val).unwrap();
+                        }
+                        Type::Float => {
+                            writeln!(out, "  {} = fneg float {}", dst, val).unwrap();
+                        }
+                        other => {
+                            return Err(CodegenError::Message(format!(
+                                "cannot negate type '{}'",
+                                other
+                            )));
+                        }
+                    },
                 }
                 Ok(dst)
             }
-            Expr::Call { callee, args, .. } => {
+            TypedExprKind::Binary { op, left, right } => {
+                self.emit_binary(*op, left, right, &expr.ty, out)
+            }
+            TypedExprKind::Call { callee, args } => {
                 let mut vals = Vec::new();
-                for a in args { vals.push(self.emit_expr(a, out)?); }
-                let sig = self.functions.get(callee).cloned();
-                if let Some(f) = sig {
-                    let ret = f.return_type;
-                    let arg_strs: Vec<String> = vals.iter().zip(f.params.iter()).map(|(v, p)| format!("{} {}", llvm_type(p.ty), v)).collect();
-                    if ret == Type::Void {
-                        writeln!(out, "  call void @{}({})", callee, arg_strs.join(", ")).unwrap();
-                        Ok("0".into()) // shouldn't be used
-                    } else {
-                        let dst = self.fresh("%c");
-                        writeln!(out, "  {} = call {} @{}({})", dst, llvm_type(ret), callee, arg_strs.join(", ")).unwrap();
-                        Ok(dst)
-                    }
-                } else {
-                    Err(CodegenError::Message(format!("unknown function {callee}")))
+                for a in args {
+                    vals.push(self.emit_expr(a, out)?);
                 }
+                let f = self.functions.get(callee).cloned().ok_or_else(|| {
+                    CodegenError::Message(format!("unknown function {callee}"))
+                })?;
+                let arg_strs: Vec<String> = vals
+                    .iter()
+                    .zip(f.params.iter())
+                    .map(|(v, p)| format!("{} {}", llvm_type(&p.ty), v))
+                    .collect();
+                if f.return_type == Type::Void {
+                    writeln!(out, "  call void @{}({})", callee, arg_strs.join(", ")).unwrap();
+                    Ok("0".into())
+                } else {
+                    let dst = self.fresh("%c");
+                    writeln!(
+                        out,
+                        "  {} = call {} @{}({})",
+                        dst,
+                        llvm_type(&f.return_type),
+                        callee,
+                        arg_strs.join(", ")
+                    )
+                    .unwrap();
+                    Ok(dst)
+                }
+            }
+            TypedExprKind::ForceUnwrap(inner) => {
+                let opt = self.emit_expr(inner, out)?;
+                let opt_ty = llvm_type(&inner.ty);
+                let has = self.fresh("%has");
+                writeln!(out, "  {} = extractvalue {} {}, 0", has, opt_ty, opt).unwrap();
+                let ok_l = format!("unwrapok{}", self.loop_count);
+                self.loop_count += 1;
+                let bad_l = format!("unwrapnil{}", self.loop_count);
+                self.loop_count += 1;
+                writeln!(
+                    out,
+                    "  br i1 {}, label %{}, label %{}",
+                    has, ok_l, bad_l
+                )
+                .unwrap();
+                writeln!(out, "{}:", bad_l).unwrap();
+                writeln!(out, "  call void @velo_panic_nil_unwrap()").unwrap();
+                writeln!(out, "  unreachable").unwrap();
+                writeln!(out, "{}:", ok_l).unwrap();
+                let dst = self.fresh("%unwrapped");
+                writeln!(out, "  {} = extractvalue {} {}, 1", dst, opt_ty, opt).unwrap();
+                Ok(dst)
+            }
+            TypedExprKind::InjectOptional(inner) => {
+                let payload = self.emit_expr(inner, out)?;
+                let opt_ty = llvm_type(&expr.ty);
+                let with_payload = self.fresh("%opt");
+                writeln!(
+                    out,
+                    "  {} = insertvalue {} undef, {} {}, 1",
+                    with_payload,
+                    opt_ty,
+                    llvm_type(&inner.ty),
+                    payload
+                )
+                .unwrap();
+                let dst = self.fresh("%opt");
+                writeln!(
+                    out,
+                    "  {} = insertvalue {} {}, i1 1, 0",
+                    dst, opt_ty, with_payload
+                )
+                .unwrap();
+                Ok(dst)
+            }
+            TypedExprKind::NilCoalesce { left, right } => {
+                self.emit_nil_coalesce(left, right, &expr.ty, out)
             }
         }
     }
 
+    fn emit_binary(
+        &mut self,
+        op: BinaryOp,
+        left: &TypedExpr,
+        right: &TypedExpr,
+        result_ty: &Type,
+        out: &mut String,
+    ) -> Result<String, CodegenError> {
+        let l = self.emit_expr(left, out)?;
+        let r = self.emit_expr(right, out)?;
+        let operand_ty = &left.ty;
+        let _ = result_ty;
+        match op {
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
+                let dst = self.fresh("%b");
+                match operand_ty {
+                    Type::Int => {
+                        let inst = match op {
+                            BinaryOp::Add => "add",
+                            BinaryOp::Sub => "sub",
+                            _ => "mul",
+                        };
+                        writeln!(out, "  {} = {} i64 {}, {}", dst, inst, l, r).unwrap();
+                    }
+                    Type::Double | Type::Float => {
+                        let lty = llvm_type(operand_ty);
+                        let inst = match op {
+                            BinaryOp::Add => "fadd",
+                            BinaryOp::Sub => "fsub",
+                            _ => "fmul",
+                        };
+                        writeln!(out, "  {} = {} {} {}, {}", dst, inst, lty, l, r).unwrap();
+                    }
+                    other => {
+                        return Err(CodegenError::Message(format!(
+                            "unsupported arithmetic type '{}'",
+                            other
+                        )));
+                    }
+                }
+                Ok(dst)
+            }
+            BinaryOp::Div | BinaryOp::Mod => match operand_ty {
+                Type::Int => {
+                    let id = self.loop_count;
+                    self.loop_count += 1;
+                    let ok_l = format!("divok{id}");
+                    let bad_l = format!("divzero{id}");
+                    let iszero = self.fresh("%dz");
+                    writeln!(out, "  {} = icmp eq i64 {}, 0", iszero, r).unwrap();
+                    writeln!(
+                        out,
+                        "  br i1 {}, label %{}, label %{}",
+                        iszero, bad_l, ok_l
+                    )
+                    .unwrap();
+                    writeln!(out, "{}:", bad_l).unwrap();
+                    writeln!(out, "  call void @velo_panic_div_zero()").unwrap();
+                    writeln!(out, "  unreachable").unwrap();
+                    writeln!(out, "{}:", ok_l).unwrap();
+                    let dst = self.fresh("%b");
+                    let inst = if matches!(op, BinaryOp::Div) {
+                        "sdiv"
+                    } else {
+                        "srem"
+                    };
+                    writeln!(out, "  {} = {} i64 {}, {}", dst, inst, l, r).unwrap();
+                    Ok(dst)
+                }
+                Type::Double | Type::Float => {
+                    let lty = llvm_type(operand_ty);
+                    let inst = if matches!(op, BinaryOp::Div) {
+                        "fdiv"
+                    } else {
+                        "frem"
+                    };
+                    let dst = self.fresh("%b");
+                    writeln!(out, "  {} = {} {} {}, {}", dst, inst, lty, l, r).unwrap();
+                    Ok(dst)
+                }
+                other => Err(CodegenError::Message(format!(
+                    "unsupported arithmetic type '{}'",
+                    other
+                ))),
+            },
+            BinaryOp::Eq | BinaryOp::Neq => {
+                let eq = self.emit_value_eq(&l, &r, operand_ty, out)?;
+                if matches!(op, BinaryOp::Neq) {
+                    let dst = self.fresh("%ne");
+                    writeln!(out, "  {} = xor i1 {}, 1", dst, eq).unwrap();
+                    Ok(dst)
+                } else {
+                    Ok(eq)
+                }
+            }
+            BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte => {
+                let dst = self.fresh("%b");
+                match operand_ty {
+                    Type::Int => {
+                        let pred = match op {
+                            BinaryOp::Lt => "slt",
+                            BinaryOp::Lte => "sle",
+                            BinaryOp::Gt => "sgt",
+                            _ => "sge",
+                        };
+                        writeln!(out, "  {} = icmp {} i64 {}, {}", dst, pred, l, r).unwrap();
+                    }
+                    Type::Double | Type::Float => {
+                        let pred = match op {
+                            BinaryOp::Lt => "olt",
+                            BinaryOp::Lte => "ole",
+                            BinaryOp::Gt => "ogt",
+                            _ => "oge",
+                        };
+                        writeln!(
+                            out,
+                            "  {} = fcmp {} {} {}, {}",
+                            dst,
+                            pred,
+                            llvm_type(operand_ty),
+                            l,
+                            r
+                        )
+                        .unwrap();
+                    }
+                    other => {
+                        return Err(CodegenError::Message(format!(
+                            "unsupported comparison type '{}'",
+                            other
+                        )));
+                    }
+                }
+                Ok(dst)
+            }
+        }
+    }
+
+    fn emit_value_eq(
+        &mut self,
+        l: &str,
+        r: &str,
+        ty: &Type,
+        out: &mut String,
+    ) -> Result<String, CodegenError> {
+        match ty {
+            Type::Int => {
+                let dst = self.fresh("%eq");
+                writeln!(out, "  {} = icmp eq i64 {}, {}", dst, l, r).unwrap();
+                Ok(dst)
+            }
+            Type::Double | Type::Float => {
+                let dst = self.fresh("%eq");
+                writeln!(
+                    out,
+                    "  {} = fcmp oeq {} {}, {}",
+                    dst,
+                    llvm_type(ty),
+                    l,
+                    r
+                )
+                .unwrap();
+                Ok(dst)
+            }
+            Type::Bool => {
+                let dst = self.fresh("%eq");
+                writeln!(out, "  {} = icmp eq i1 {}, {}", dst, l, r).unwrap();
+                Ok(dst)
+            }
+            Type::String => {
+                let dst = self.fresh("%seq");
+                writeln!(
+                    out,
+                    "  {} = call i1 @velo_string_eq(%velo_string {}, %velo_string {})",
+                    dst, l, r
+                )
+                .unwrap();
+                Ok(dst)
+            }
+            Type::Optional(inner) => {
+                let agg = llvm_type(ty);
+                let l_has = self.fresh("%lh");
+                writeln!(out, "  {} = extractvalue {} {}, 0", l_has, agg, l).unwrap();
+                let r_has = self.fresh("%rh");
+                writeln!(out, "  {} = extractvalue {} {}, 0", r_has, agg, r).unwrap();
+
+                let l_payload = self.fresh("%lp");
+                writeln!(out, "  {} = extractvalue {} {}, 1", l_payload, agg, l).unwrap();
+                let r_payload = self.fresh("%rp");
+                writeln!(out, "  {} = extractvalue {} {}, 1", r_payload, agg, r).unwrap();
+                let payload_eq = self.emit_value_eq(&l_payload, &r_payload, inner, out)?;
+
+                let both_has = self.fresh("%bh");
+                writeln!(out, "  {} = and i1 {}, {}", both_has, l_has, r_has).unwrap();
+                let payload_ok = self.fresh("%pok");
+                writeln!(out, "  {} = and i1 {}, {}", payload_ok, both_has, payload_eq)
+                    .unwrap();
+
+                let either = self.fresh("%eh");
+                writeln!(out, "  {} = or i1 {}, {}", either, l_has, r_has).unwrap();
+                let both_nil = self.fresh("%bn");
+                writeln!(out, "  {} = xor i1 {}, 1", both_nil, either).unwrap();
+
+                let dst = self.fresh("%opt_eq");
+                writeln!(out, "  {} = or i1 {}, {}", dst, both_nil, payload_ok).unwrap();
+                Ok(dst)
+            }
+            _ => Err(CodegenError::Message(format!(
+                "cannot compare values of type '{}'",
+                ty
+            ))),
+        }
+    }
+
+    fn emit_nil_coalesce(
+        &mut self,
+        left: &TypedExpr,
+        right: &TypedExpr,
+        result_ty: &Type,
+        out: &mut String,
+    ) -> Result<String, CodegenError> {
+        let opt = self.emit_expr(left, out)?;
+        let opt_ty = llvm_type(&left.ty);
+        let has = self.fresh("%has");
+        writeln!(out, "  {} = extractvalue {} {}, 0", has, opt_ty, opt).unwrap();
+
+        let id = self.if_count;
+        self.if_count += 1;
+        let some_l = format!("coalesce_some{id}");
+        let none_l = format!("coalesce_none{id}");
+        let end_l = format!("coalesce_end{id}");
+        writeln!(
+            out,
+            "  br i1 {}, label %{}, label %{}",
+            has, some_l, none_l
+        )
+        .unwrap();
+
+        writeln!(out, "{}:", some_l).unwrap();
+        let some_val = if result_ty.is_optional() {
+            opt.clone()
+        } else {
+            let v = self.fresh("%some");
+            writeln!(out, "  {} = extractvalue {} {}, 1", v, opt_ty, opt).unwrap();
+            v
+        };
+        writeln!(out, "  br label %{}", end_l).unwrap();
+
+        writeln!(out, "{}:", none_l).unwrap();
+        let none_val = self.emit_expr(right, out)?;
+        writeln!(out, "  br label %{}", end_l).unwrap();
+
+        writeln!(out, "{}:", end_l).unwrap();
+        let dst = self.fresh("%coalesced");
+        writeln!(
+            out,
+            "  {} = phi {} [ {}, %{} ], [ {}, %{} ]",
+            dst,
+            llvm_type(result_ty),
+            some_val,
+            some_l,
+            none_val,
+            none_l
+        )
+        .unwrap();
+        Ok(dst)
+    }
+
+    fn emit_string_const(
+        &mut self,
+        s: &str,
+        out: &mut String,
+    ) -> Result<String, CodegenError> {
+        let name = format!(".str{}", self.str_count);
+        self.str_count += 1;
+        self.str_consts.push((name.clone(), s.to_string()));
+        let len = s.as_bytes().len() + 1;
+        let ptr = self.fresh("%s");
+        writeln!(
+            out,
+            "  {} = getelementptr inbounds [{} x i8], [{} x i8]* @{}, i64 0, i64 0",
+            ptr, len, len, name
+        )
+        .unwrap();
+        let s1 = self.fresh("%sv");
+        writeln!(
+            out,
+            "  {} = insertvalue %velo_string undef, i8* {}, 0",
+            s1, ptr
+        )
+        .unwrap();
+        let s2 = self.fresh("%sv");
+        writeln!(
+            out,
+            "  {} = insertvalue %velo_string {}, i64 {}, 1",
+            s2,
+            s1,
+            s.as_bytes().len()
+        )
+        .unwrap();
+        Ok(s2)
+    }
+
     fn fresh(&mut self, prefix: &str) -> String {
-        let n = self.tmp; self.tmp += 1;
+        let n = self.tmp;
+        self.tmp += 1;
         format!("{}{}", prefix, n)
     }
 
@@ -357,49 +914,58 @@ impl Codegen {
 
     fn lookup(&self, name: &str) -> Option<VarInfo> {
         for s in self.scopes.iter().rev() {
-            if let Some(v) = s.get(name) { return Some(v.clone()); }
+            if let Some(v) = s.get(name) {
+                return Some(v.clone());
+            }
         }
         None
     }
 }
 
-impl Default for Codegen { fn default() -> Self { Self::new() } }
-
-fn llvm_type(t: Type) -> &'static str {
-    match t {
-        Type::Int => "i64",
-        Type::Bool => "i1",
-        Type::String => "%velo_string",
-        Type::Void => "void",
+impl Default for Codegen {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-fn default_value(t: Type) -> &'static str {
+fn llvm_type(t: &Type) -> String {
     match t {
-        Type::Int => "0",
-        Type::Bool => "0",
-        Type::String => "undef",
-        Type::Void => "",
+        Type::Int => "i64".into(),
+        Type::Double => "double".into(),
+        Type::Float => "float".into(),
+        Type::Bool => "i1".into(),
+        Type::String => "%velo_string".into(),
+        Type::Void => "void".into(),
+        Type::Optional(inner) => format!("{{ i1, {} }}", llvm_type(inner)),
+        other => format!("; unsupported type: {other}"),
     }
 }
 
-fn expr_type(expr: &Expr, scopes: &[HashMap<String, VarInfo>], functions: &HashMap<String, Function>) -> Type {
-    match expr {
-        Expr::Int(_, _) => Type::Int,
-        Expr::Bool(_, _) => Type::Bool,
-        Expr::String(_, _) => Type::String,
-        Expr::Ident(name, _) => {
-            for s in scopes.iter().rev() {
-                if let Some(v) = s.get(name) { return v.ty; }
-            }
-            Type::Void
-        }
-        Expr::Group(inner, _) => expr_type(inner, scopes, functions),
-        Expr::Unary { op, .. } => match op { UnaryOp::Not => Type::Bool, UnaryOp::Neg => Type::Int },
-        Expr::Binary { op, .. } => match op {
-            BinaryOp::Add|BinaryOp::Sub|BinaryOp::Mul|BinaryOp::Div|BinaryOp::Mod => Type::Int,
-            _ => Type::Bool,
-        },
-        Expr::Call { callee, .. } => functions.get(callee).map(|f| f.return_type).unwrap_or(Type::Void),
+fn default_value(t: &Type) -> String {
+    match t {
+        Type::Int => "0".into(),
+        Type::Double | Type::Float => "0.0".into(),
+        Type::Bool => "0".into(),
+        Type::String | Type::Optional(_) => "zeroinitializer".into(),
+        Type::Void => String::new(),
+        _ => "zeroinitializer".into(),
     }
+}
+
+fn format_float_const(v: f64) -> String {
+    if v.is_nan() {
+        return "0x7FF8000000000000".into();
+    }
+    if v.is_infinite() {
+        return if v.is_sign_negative() {
+            "0xFFF0000000000000".into()
+        } else {
+            "0x7FF0000000000000".into()
+        };
+    }
+    let mut text = format!("{v:?}");
+    if !text.contains('.') && !text.contains('e') && !text.contains('E') {
+        text.push_str(".0");
+    }
+    text
 }

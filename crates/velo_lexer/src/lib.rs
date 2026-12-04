@@ -24,13 +24,17 @@ pub enum TokenKind {
     Show,
     True,
     False,
+    Nil,
     IntType,
+    DoubleType,
+    FloatType,
     BoolType,
     StringType,
 
     // literals / identifiers
     Ident,
     Int,
+    Float,
     String,
 
     // symbols
@@ -55,6 +59,8 @@ pub enum TokenKind {
     Slash,
     Percent,
     Bang,
+    Question,
+    QuestionQuestion,
 
     Eof,
 }
@@ -139,6 +145,9 @@ impl<'a> Lexer<'a> {
             }
             b'!' => {
                 if self.match_byte(b'=') { TokenKind::BangEq } else { TokenKind::Bang }
+            }
+            b'?' => {
+                if self.match_byte(b'?') { TokenKind::QuestionQuestion } else { TokenKind::Question }
             }
             b'<' => {
                 if self.match_byte(b'=') { TokenKind::Lte } else { TokenKind::Lt }
@@ -243,9 +252,21 @@ impl<'a> Lexer<'a> {
         while let Some(&c) = self.peek() {
             if c.is_ascii_digit() { self.advance(); } else { break; }
         }
+        let mut kind = TokenKind::Int;
+        // A '.' is part of a float literal only when a digit follows it, so
+        // future range operators such as '1...5' stay unambiguous.
+        if self.peek() == Some(&b'.')
+            && self.peek_next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+        {
+            kind = TokenKind::Float;
+            self.advance();
+            while let Some(&c) = self.peek() {
+                if c.is_ascii_digit() { self.advance(); } else { break; }
+            }
+        }
         let end = self.i;
         let lexeme = self.slice(start, end);
-        Ok(self.make_token(TokenKind::Int, &lexeme, line, col, start, end))
+        Ok(self.make_token(kind, &lexeme, line, col, start, end))
     }
 
     fn ident(&mut self, line: usize, col: usize, start: usize) -> Result<Token, LexError> {
@@ -265,7 +286,10 @@ impl<'a> Lexer<'a> {
             "show" => TokenKind::Show,
             "true" => TokenKind::True,
             "false" => TokenKind::False,
+            "nil" => TokenKind::Nil,
             "Int" => TokenKind::IntType,
+            "Double" => TokenKind::DoubleType,
+            "Float" => TokenKind::FloatType,
             "Bool" => TokenKind::BoolType,
             "String" => TokenKind::StringType,
             _ => TokenKind::Ident,
