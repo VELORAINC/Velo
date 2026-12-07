@@ -155,6 +155,7 @@ pub struct Analyzer {
     pending_functions: Vec<(String, Function, HashMap<String, Type>)>,
     instantiated_functions: HashMap<String, TypedFunction>,
     pending_conformances: Vec<(String, String)>,
+    protocols_ready: bool,
     conformances: Vec<Conformance>,
     conformance_map: HashMap<String, Vec<String>>,
     generic_conformances: HashMap<String, Vec<String>>,
@@ -199,6 +200,7 @@ impl Analyzer {
             pending_functions: Vec::new(),
             instantiated_functions: HashMap::new(),
             pending_conformances: Vec::new(),
+            protocols_ready: false,
             conformances: Vec::new(),
             conformance_map: HashMap::new(),
             generic_conformances: HashMap::new(),
@@ -808,6 +810,7 @@ impl Analyzer {
 
         self.resolve_protocols(program)?;
         self.apply_extensions()?;
+        self.protocols_ready = true;
         self.check_conformances(program)?;
 
         // Defaults are checked after every signature is known, so a default
@@ -2139,9 +2142,13 @@ impl Analyzer {
             sig.init = init;
             sig.subscript = subscript;
             self.decl_aliases.insert(mangled.clone(), aliases);
-            if let Some(confs) = self.generic_conformances.get(name) {
+            if let Some(confs) = self.generic_conformances.get(name).cloned() {
                 for p in confs {
-                    self.pending_conformances.push((mangled.clone(), p.clone()));
+                    if self.protocols_ready {
+                        self.check_conformance(&mangled, &p)?;
+                    } else {
+                        self.pending_conformances.push((mangled.clone(), p.clone()));
+                    }
                 }
             }
             self.pending_structs
@@ -2240,9 +2247,13 @@ impl Analyzer {
             sig.cases = cases;
             sig.methods = methods;
             self.decl_aliases.insert(mangled.clone(), aliases);
-            if let Some(confs) = self.generic_conformances.get(name) {
+            if let Some(confs) = self.generic_conformances.get(name).cloned() {
                 for p in confs {
-                    self.pending_conformances.push((mangled.clone(), p.clone()));
+                    if self.protocols_ready {
+                        self.check_conformance(&mangled, &p)?;
+                    } else {
+                        self.pending_conformances.push((mangled.clone(), p.clone()));
+                    }
                 }
             }
             self.pending_enums.push((mangled.clone(), template, subst));
@@ -2380,7 +2391,11 @@ impl Analyzer {
             self.decl_aliases.insert(mangled.clone(), aliases);
             for p in &template.inherits {
                 if self.protocols.contains_key(p) {
-                    self.pending_conformances.push((mangled.clone(), p.clone()));
+                    if self.protocols_ready {
+                        self.check_conformance(&mangled, p)?;
+                    } else {
+                        self.pending_conformances.push((mangled.clone(), p.clone()));
+                    }
                 }
             }
             self.pending_classes

@@ -2220,6 +2220,44 @@ fn main() {
 }
 
 #[test]
+fn supports_generic_type_conformance() {
+    let dir = tmp_dir("generic-conformance");
+    let file = write_vl(
+        &dir,
+        "generic.vl",
+        r#"
+protocol P {
+    var name: String { get set };
+    fn value() => Int;
+}
+
+struct Box<T>: P {
+    var name: String;
+    var v: T;
+    init(name: String, v: T) {
+        self.name = name;
+        self.v = v;
+    }
+    fn value() => Int { return 1; }
+}
+
+fn main() {
+    var b = Box<Int>(name: "b", v: 3);
+    var p: P = b;
+    show(p.name);
+    p.name = "x";
+    show(p.name);
+    show(p.value());
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "b\nx\n1\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn runs_file_based_examples() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/vl")
