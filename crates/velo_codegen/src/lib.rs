@@ -62,6 +62,14 @@ impl Codegen {
         for f in &program.functions {
             self.emit_function(f, &mut body)?;
         }
+        for closure in &program.closures {
+            self.emit_closure(closure, &mut body)?;
+        }
+        for f in &program.functions {
+            if f.name != "main" {
+                self.emit_thunk(f, &mut body);
+            }
+        }
 
         let mut pre = String::new();
         writeln!(pre, "; Velo v0.1 generated LLVM IR").unwrap();
@@ -70,7 +78,9 @@ impl Codegen {
         writeln!(pre, "%velo_string = type {{ i8*, i64 }}").unwrap();
         writeln!(pre, "%velo_list = type {{ i8*, i64, i64, i64 }}").unwrap();
         writeln!(pre, "%velo_map = type {{ i8*, i64, i64, i64 }}").unwrap();
+        writeln!(pre, "%velo_closure = type {{ i8*, i8* }}").unwrap();
         writeln!(pre).unwrap();
+        writeln!(pre, "declare i8* @malloc(i64)").unwrap();
         writeln!(pre, "declare void @velo_show_int(i64)").unwrap();
         writeln!(pre, "declare void @velo_show_uint(i64)").unwrap();
         writeln!(pre, "declare void @velo_show_double(double)").unwrap();
@@ -164,7 +174,13 @@ impl Codegen {
         let params: Vec<String> = f
             .params
             .iter()
-            .map(|p| format!("{} %{}", llvm_type(&p.ty), p.name))
+            .map(|p| {
+                if p.inout {
+                    format!("{}* %{}", llvm_type(&p.ty), p.name)
+                } else {
+                    format!("{} %{}", llvm_type(&p.ty), p.name)
+                }
+            })
             .collect();
 
         let fn_name = if is_main { "main" } else { &f.name };
@@ -179,18 +195,18 @@ impl Codegen {
         writeln!(out, "entry:").unwrap();
 
         for p in &f.params {
-            let ptr = self.fresh("%p");
-            writeln!(out, "  {} = alloca {}", ptr, llvm_type(&p.ty)).unwrap();
-            writeln!(
-                out,
-                "  store {} %{}, {}* {}",
-                llvm_type(&p.ty),
-                p.name,
-                llvm_type(&p.ty),
-                ptr
-            )
-            .unwrap();
-            self.declare(p.name.clone(), VarInfo { ptr, ty: p.ty.clone() });
+            if p.inout {
+                self.declare(
+                    p.name.clone(),
+                    VarInfo {
+                        ptr: format!("%{}", p.name),
+                        ty: p.ty.clone(),
+                    },
+                );
+            } else {
+                let ptr = self.emit_box(&p.ty, &format!("%{}", p.name), out);
+                self.declare(p.name.clone(), VarInfo { ptr, ty: p.ty.clone() });
+            }
         }
 
         let terminated = self.emit_block(&f.body, out, &f.return_type, is_main)?;
@@ -205,6 +221,151 @@ impl Codegen {
                     "  ret {} {}",
                     llvm_type(&f.return_type),
                     default_value(&f.return_type)
+                )
+                .unwrap();
+            }
+        }
+        writeln!(out, "}}").unwrap();
+        writeln!(out).unwrap();
+        Ok(())
+    }
+
+    fn emit_thunk(&mut self, f: &TypedFunction, out: &mut String) {
+        let mut params = vec!["i8* %__env".to_string()];
+        let mut args = Vec::new();
+        for (i, p) in f.params.iter().enumerate() {
+            let lty = llvm_type(&p.ty);
+            if p.inout {
+                params.push(format!("{}* %a{i}", lty));
+                args.push(format!("{}* %a{i}", lty));
+            } else {
+                params.push(format!("{} %a{i}", lty));
+                args.push(format!("{} %a{i}", lty));
+            }
+        }
+        writeln!(
+            out,
+            "define {} @__velo_thunk_{}({}) {{",
+            llvm_type(&f.return_type),
+            f.name,
+            params.join(", ")
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        if f.return_type == Type::Void {
+            writeln!(
+                out,
+                "  call void @{}({})",
+                f.name,
+                args.join(", ")
+            )
+            .unwrap();
+            writeln!(out, "  ret void").unwrap();
+        } else {
+            let result = self.fresh("%thunkres");
+            writeln!(
+                out,
+                "  {} = call {} @{}({})",
+                result,
+                llvm_type(&f.return_type),
+                f.name,
+                args.join(", ")
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "  ret {} {}",
+                llvm_type(&f.return_type),
+                result
+            )
+            .unwrap();
+        }
+        writeln!(out, "}}").unwrap();
+        writeln!(out).unwrap();
+    }
+
+    fn emit_closure(
+        &mut self,
+        closure: &TypedClosure,
+        out: &mut String,
+    ) -> Result<(), CodegenError> {
+        self.scopes.clear();
+        self.scopes.push(HashMap::new());
+        self.control_stack.clear();
+        self.fallthrough_stack.clear();
+        self.tmp = 0;
+
+        let mut params = vec!["i8* %__env".to_string()];
+        for p in &closure.params {
+            params.push(format!("{} %{}", llvm_type(&p.ty), p.name));
+        }
+        writeln!(
+            out,
+            "define {} @__velo_closure_{}({}) {{",
+            llvm_type(&closure.return_type),
+            closure.id,
+            params.join(", ")
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+
+        if !closure.captures.is_empty() {
+            let cap_tys: Vec<String> = closure
+                .captures
+                .iter()
+                .map(|(_, ty)| format!("{}*", llvm_type(ty)))
+                .collect();
+            let env_ty = format!("{{ {} }}", cap_tys.join(", "));
+            let env_ptr = self.fresh("%envp");
+            writeln!(
+                out,
+                "  {} = bitcast i8* %__env to {}*",
+                env_ptr, env_ty
+            )
+            .unwrap();
+            for (i, (name, ty)) in closure.captures.iter().enumerate() {
+                let field = self.fresh("%cap");
+                writeln!(
+                    out,
+                    "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
+                    field, env_ty, env_ty, env_ptr, i
+                )
+                .unwrap();
+                let cell = self.fresh("%capcell");
+                writeln!(
+                    out,
+                    "  {} = load {}*, {}** {}",
+                    cell,
+                    llvm_type(ty),
+                    llvm_type(ty),
+                    field
+                )
+                .unwrap();
+                self.declare(
+                    name.clone(),
+                    VarInfo {
+                        ptr: cell,
+                        ty: ty.clone(),
+                    },
+                );
+            }
+        }
+
+        for p in &closure.params {
+            let ptr = self.emit_box(&p.ty, &format!("%{}", p.name), out);
+            self.declare(p.name.clone(), VarInfo { ptr, ty: p.ty.clone() });
+        }
+
+        let terminated = self.emit_block(&closure.body, out, &closure.return_type, false)?;
+        if !terminated {
+            if closure.return_type == Type::Void {
+                writeln!(out, "  ret void").unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "  ret {} {}",
+                    llvm_type(&closure.return_type),
+                    default_value(&closure.return_type)
                 )
                 .unwrap();
             }
@@ -256,10 +417,7 @@ impl Codegen {
                 name, ty, init, ..
             } => {
                 let val = self.emit_expr(init, out)?;
-                let lty = llvm_type(ty);
-                let ptr = self.fresh("%p");
-                writeln!(out, "  {} = alloca {}", ptr, lty).unwrap();
-                writeln!(out, "  store {} {}, {}* {}", lty, val, lty, ptr).unwrap();
+                let ptr = self.emit_box(ty, &val, out);
                 self.declare(
                     name.clone(),
                     VarInfo {
@@ -280,10 +438,7 @@ impl Codegen {
                 for (i, (name, elem_ty)) in names.iter().zip(types.iter()).enumerate() {
                     let elem = self.fresh("%tup");
                     writeln!(out, "  {} = extractvalue {} {}, {}", elem, agg_ty, val, i).unwrap();
-                    let lty = llvm_type(elem_ty);
-                    let ptr = self.fresh("%p");
-                    writeln!(out, "  {} = alloca {}", ptr, lty).unwrap();
-                    writeln!(out, "  store {} {}, {}* {}", lty, elem, lty, ptr).unwrap();
+                    let ptr = self.emit_box(elem_ty, &elem, out);
                     self.declare(
                         name.clone(),
                         VarInfo {
@@ -442,10 +597,7 @@ impl Codegen {
                 writeln!(out, "{}:", some_l).unwrap();
                 let payload = self.fresh("%some");
                 writeln!(out, "  {} = extractvalue {} {}, 1", payload, opt_ty, opt).unwrap();
-                let lty = llvm_type(ty);
-                let ptr = self.fresh("%p");
-                writeln!(out, "  {} = alloca {}", ptr, lty).unwrap();
-                writeln!(out, "  store {} {}, {}* {}", lty, payload, lty, ptr).unwrap();
+                let ptr = self.emit_box(ty, &payload, out);
 
                 self.scopes.push(HashMap::new());
                 self.declare(
@@ -581,9 +733,7 @@ impl Codegen {
                 let inc_l = format!("forinc{id}");
                 let end_l = format!("forend{id}");
 
-                let lty = llvm_type(ty);
-                let ptr = self.fresh("%forvar");
-                writeln!(out, "  {} = alloca {}", ptr, lty).unwrap();
+                let ptr = self.emit_box(ty, &default_value(ty), out);
 
                 let is_list = matches!(iterable.ty, Type::Array(_));
 
@@ -1242,6 +1392,18 @@ impl Codegen {
         ptr
     }
 
+    /// Local variables live in heap cells so closures can share them.
+    fn emit_box(&mut self, ty: &Type, value: &str, out: &mut String) -> String {
+        let lty = llvm_type(ty);
+        let size = self.emit_type_size(ty, out);
+        let raw = self.fresh("%boxraw");
+        writeln!(out, "  {} = call i8* @malloc(i64 {})", raw, size).unwrap();
+        let ptr = self.fresh("%box");
+        writeln!(out, "  {} = bitcast i8* {} to {}*", ptr, raw, lty).unwrap();
+        writeln!(out, "  store {} {}, {}* {}", lty, value, lty, ptr).unwrap();
+        ptr
+    }
+
     fn emit_sizeof(&mut self, ty: &Type, out: &mut String) -> String {
         let lty = llvm_type(ty);
         let gep = self.fresh("%szp");
@@ -1249,6 +1411,22 @@ impl Codegen {
         let sz = self.fresh("%sz");
         writeln!(out, "  {} = ptrtoint {}* {} to i64", sz, lty, gep).unwrap();
         sz
+    }
+
+    fn emit_lvalue(
+        &mut self,
+        expr: &TypedExpr,
+        _out: &mut String,
+    ) -> Result<String, CodegenError> {
+        match &expr.kind {
+            TypedExprKind::Ident(name) => self
+                .lookup(name)
+                .map(|var| var.ptr.clone())
+                .ok_or_else(|| CodegenError::Message(format!("unknown var {name}"))),
+            _ => Err(CodegenError::Message(
+                "'inout' arguments must be mutable variables".into(),
+            )),
+        }
     }
 
     fn emit_expr(&mut self, expr: &TypedExpr, out: &mut String) -> Result<String, CodegenError> {
@@ -1564,6 +1742,115 @@ impl Codegen {
                 writeln!(out, "  {} = load {}, {}* {}", dst, lty, lty, var.ptr).unwrap();
                 Ok(dst)
             }
+            TypedExprKind::FunctionRef(name) => {
+                let f = self.functions.get(name).cloned().ok_or_else(|| {
+                    CodegenError::Message(format!("unknown function {name}"))
+                })?;
+                let param_tys: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
+                let sig = closure_fn_type(&param_tys, &f.return_type);
+                let fnptr = self.fresh("%fnptr");
+                writeln!(
+                    out,
+                    "  {} = bitcast {}* @__velo_thunk_{} to i8*",
+                    fnptr, sig, name
+                )
+                .unwrap();
+                let partial = self.fresh("%clo");
+                writeln!(
+                    out,
+                    "  {} = insertvalue %velo_closure undef, i8* {}, 0",
+                    partial, fnptr
+                )
+                .unwrap();
+                let closure = self.fresh("%clo");
+                writeln!(
+                    out,
+                    "  {} = insertvalue %velo_closure {}, i8* null, 1",
+                    closure, partial
+                )
+                .unwrap();
+                Ok(closure)
+            }
+            TypedExprKind::Closure { id, captures } => {
+                let env = if captures.is_empty() {
+                    "null".to_string()
+                } else {
+                    let env_ty = format!(
+                        "{{ {} }}",
+                        captures
+                            .iter()
+                            .map(|c| format!("{}*", llvm_type(&c.ty)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    let gep = self.fresh("%envsize_gep");
+                    writeln!(
+                        out,
+                        "  {} = getelementptr {}, {}* null, i64 1",
+                        gep, env_ty, env_ty
+                    )
+                    .unwrap();
+                    let size = self.fresh("%envsize");
+                    writeln!(out, "  {} = ptrtoint {}* {} to i64", size, env_ty, gep)
+                        .unwrap();
+                    let raw = self.fresh("%envraw");
+                    writeln!(out, "  {} = call i8* @malloc(i64 {})", raw, size).unwrap();
+                    let envp = self.fresh("%envp");
+                    writeln!(out, "  {} = bitcast i8* {} to {}*", envp, raw, env_ty)
+                        .unwrap();
+                    for (i, capture) in captures.iter().enumerate() {
+                        let cell = self.emit_lvalue(capture, out)?;
+                        let lty = llvm_type(&capture.ty);
+                        let field = self.fresh("%cap");
+                        writeln!(
+                            out,
+                            "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
+                            field, env_ty, env_ty, envp, i
+                        )
+                        .unwrap();
+                        writeln!(
+                            out,
+                            "  store {}* {}, {}** {}",
+                            lty, cell, lty, field
+                        )
+                        .unwrap();
+                    }
+                    raw
+                };
+
+                let (params, ret) = match &expr.ty {
+                    Type::Function(params, ret) => (params.clone(), ret.as_ref().clone()),
+                    other => {
+                        return Err(CodegenError::Message(format!(
+                            "closure expression has non-function type '{}'",
+                            other
+                        )))
+                    }
+                };
+                let sig = closure_fn_type(&params, &ret);
+                let fnptr = self.fresh("%fnptr");
+                writeln!(
+                    out,
+                    "  {} = bitcast {}* @__velo_closure_{} to i8*",
+                    fnptr, sig, id
+                )
+                .unwrap();
+                let partial = self.fresh("%clo");
+                writeln!(
+                    out,
+                    "  {} = insertvalue %velo_closure undef, i8* {}, 0",
+                    partial, fnptr
+                )
+                .unwrap();
+                let closure = self.fresh("%clo");
+                writeln!(
+                    out,
+                    "  {} = insertvalue %velo_closure {}, i8* {}, 1",
+                    closure, partial, env
+                )
+                .unwrap();
+                Ok(closure)
+            }
             TypedExprKind::Group(inner) => self.emit_expr(inner, out),
             TypedExprKind::Unary { op, expr: inner } => {
                 let val = self.emit_expr(inner, out)?;
@@ -1597,18 +1884,19 @@ impl Codegen {
                 self.emit_binary(*op, left, right, &expr.ty, out)
             }
             TypedExprKind::Call { callee, args } => {
-                let mut vals = Vec::new();
-                for a in args {
-                    vals.push(self.emit_expr(a, out)?);
-                }
                 let f = self.functions.get(callee).cloned().ok_or_else(|| {
                     CodegenError::Message(format!("unknown function {callee}"))
                 })?;
-                let arg_strs: Vec<String> = vals
-                    .iter()
-                    .zip(f.params.iter())
-                    .map(|(v, p)| format!("{} {}", llvm_type(&p.ty), v))
-                    .collect();
+                let mut arg_strs = Vec::new();
+                for (a, p) in args.iter().zip(f.params.iter()) {
+                    if p.inout {
+                        let ptr = self.emit_lvalue(&a.value, out)?;
+                        arg_strs.push(format!("{}* {}", llvm_type(&p.ty), ptr));
+                    } else {
+                        let value = self.emit_expr(&a.value, out)?;
+                        arg_strs.push(format!("{} {}", llvm_type(&p.ty), value));
+                    }
+                }
                 if f.return_type == Type::Void {
                     writeln!(out, "  call void @{}({})", callee, arg_strs.join(", ")).unwrap();
                     Ok("0".into())
@@ -1620,6 +1908,48 @@ impl Codegen {
                         dst,
                         llvm_type(&f.return_type),
                         callee,
+                        arg_strs.join(", ")
+                    )
+                    .unwrap();
+                    Ok(dst)
+                }
+            }
+            TypedExprKind::CallValue { callee, args } => {
+                let closure = self.emit_expr(callee, out)?;
+                let fnptr = self.fresh("%fnptr");
+                writeln!(out, "  {} = extractvalue %velo_closure {}, 0", fnptr, closure)
+                    .unwrap();
+                let env = self.fresh("%envp");
+                writeln!(out, "  {} = extractvalue %velo_closure {}, 1", env, closure)
+                    .unwrap();
+                let (params, ret) = match &callee.ty {
+                    Type::Function(params, ret) => (params.clone(), ret.as_ref().clone()),
+                    other => {
+                        return Err(CodegenError::Message(format!(
+                            "call target has non-function type '{}'",
+                            other
+                        )))
+                    }
+                };
+                let sig = closure_fn_type(&params, &ret);
+                let target = self.fresh("%fptr");
+                writeln!(out, "  {} = bitcast i8* {} to {}*", target, fnptr, sig).unwrap();
+                let mut arg_strs = vec![format!("i8* {}", env)];
+                for (a, p) in args.iter().zip(params.iter()) {
+                    let value = self.emit_expr(&a.value, out)?;
+                    arg_strs.push(format!("{} {}", llvm_type(p), value));
+                }
+                if ret == Type::Void {
+                    writeln!(out, "  call void {}({})", target, arg_strs.join(", ")).unwrap();
+                    Ok("0".into())
+                } else {
+                    let dst = self.fresh("%c");
+                    writeln!(
+                        out,
+                        "  {} = call {} {}({})",
+                        dst,
+                        llvm_type(&ret),
+                        target,
                         arg_strs.join(", ")
                     )
                     .unwrap();
@@ -2120,8 +2450,7 @@ impl Codegen {
         self.scopes.push(HashMap::new());
         let mut slots = Vec::new();
         for (name, ty) in bindings.iter().zip(binding_tys.iter()) {
-            let ptr = self.fresh("%forvar");
-            writeln!(out, "  {} = alloca {}", ptr, llvm_type(ty)).unwrap();
+            let ptr = self.emit_box(ty, &default_value(ty), out);
             self.declare(
                 name.clone(),
                 VarInfo {
@@ -2296,8 +2625,7 @@ impl Codegen {
         writeln!(out, "  store i64 0, i64* {}", cursor_ptr).unwrap();
 
         self.scopes.push(HashMap::new());
-        let slot = self.fresh("%forvar");
-        writeln!(out, "  {} = alloca {}", slot, llvm_type(ty)).unwrap();
+        let slot = self.emit_box(ty, &default_value(ty), out);
         self.declare(
             name.clone(),
             VarInfo {
@@ -2625,9 +2953,18 @@ fn llvm_type(t: &Type) -> String {
         }
         Type::Array(_) => "%velo_list".into(),
         Type::Dictionary(_, _) => "%velo_map".into(),
+        Type::Function(_, _) => "%velo_closure".into(),
         Type::Never => "void".into(),
         other => format!("; unsupported type: {other}"),
     }
+}
+
+/// LLVM signature used by every closure value. The environment pointer is
+/// always passed first, even when the closure captures nothing.
+fn closure_fn_type(params: &[Type], ret: &Type) -> String {
+    let mut parts = vec!["i8*".to_string()];
+    parts.extend(params.iter().map(llvm_type));
+    format!("{} ({})", llvm_type(ret), parts.join(", "))
 }
 
 fn default_value(t: &Type) -> String {

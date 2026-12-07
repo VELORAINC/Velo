@@ -50,8 +50,29 @@ pub struct Function {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Param {
+    /// External label used at call sites. `None` means unlabeled.
+    pub label: Option<String>,
+    /// Whether the external label is required at call sites.
+    pub label_required: bool,
+    pub name: String,
+    pub ty: Type,
+    pub default: Option<Expr>,
+    pub variadic: bool,
+    pub inout: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallArg {
+    pub label: Option<String>,
+    pub value: Expr,
+    pub inout: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosureParam {
     pub name: String,
     pub ty: Type,
     pub span: Span,
@@ -371,7 +392,14 @@ pub enum Expr {
     },
     Call {
         callee: String,
-        args: Vec<Expr>,
+        args: Vec<CallArg>,
+        span: Span,
+    },
+    /// A closure literal: `{ [captures] (params) => body }`.
+    Closure {
+        captures: Option<Vec<String>>,
+        params: Vec<ClosureParam>,
+        body: Block,
         span: Span,
     },
     Group(Box<Expr>, Span),
@@ -408,6 +436,7 @@ impl Expr {
             | Expr::Unary { span: s, .. }
             | Expr::Binary { span: s, .. }
             | Expr::Call { span: s, .. }
+            | Expr::Closure { span: s, .. }
             | Expr::Group(_, s)
             | Expr::ForceUnwrap(_, s)
             | Expr::NilCoalesce { span: s, .. }
@@ -447,6 +476,7 @@ pub enum BinaryOp {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedProgram {
     pub functions: Vec<TypedFunction>,
+    pub closures: Vec<TypedClosure>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -458,10 +488,33 @@ pub struct TypedFunction {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TypedParam {
+    pub label: Option<String>,
+    pub label_required: bool,
     pub name: String,
     pub ty: Type,
+    pub default: Option<TypedExpr>,
+    pub variadic: bool,
+    pub inout: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedCallArg {
+    pub value: TypedExpr,
+    pub inout: bool,
+}
+
+/// A closure body lowered along with the function that creates it. Captures
+/// are copied into a heap environment when the closure value is built.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedClosure {
+    pub id: usize,
+    pub params: Vec<TypedParam>,
+    pub return_type: Type,
+    pub body: TypedBlock,
+    pub captures: Vec<(String, Type)>,
     pub span: Span,
 }
 
@@ -599,6 +652,11 @@ pub enum TypedExprKind {
     Interpolation(Vec<TypedInterpPart>),
     Nil,
     Ident(String),
+    FunctionRef(String),
+    Closure {
+        id: usize,
+        captures: Vec<TypedExpr>,
+    },
     Tuple(Vec<TypedExpr>),
     ArrayLiteral(Vec<TypedExpr>),
     MapLiteral(Vec<(TypedExpr, TypedExpr)>),
@@ -627,7 +685,11 @@ pub enum TypedExprKind {
     },
     Call {
         callee: String,
-        args: Vec<TypedExpr>,
+        args: Vec<TypedCallArg>,
+    },
+    CallValue {
+        callee: Box<TypedExpr>,
+        args: Vec<TypedCallArg>,
     },
     Group(Box<TypedExpr>),
     ForceUnwrap(Box<TypedExpr>),

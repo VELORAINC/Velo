@@ -18,8 +18,27 @@ struct Symbol {
 }
 
 #[derive(Clone)]
+struct CaptureFrame {
+    /// Scope depth that delimits the closure. Variables declared in scopes
+    /// below this depth belong to an enclosing function.
+    base: usize,
+    names: HashMap<String, (usize, Type)>,
+}
+
+#[derive(Clone)]
+struct ParamSig {
+    label: Option<String>,
+    label_required: bool,
+    name: String,
+    ty: Type,
+    default: Option<TypedExpr>,
+    variadic: bool,
+    inout: bool,
+}
+
+#[derive(Clone)]
 struct FuncSig {
-    params: Vec<Type>,
+    params: Vec<ParamSig>,
     ret: Type,
 }
 
@@ -33,7 +52,12 @@ pub struct Analyzer {
     scopes: Vec<HashMap<String, Symbol>>,
     functions: HashMap<String, FuncSig>,
     aliases: HashMap<String, Type>,
+    closures: Vec<TypedClosure>,
+    next_closure: usize,
+    capture_frames: Vec<CaptureFrame>,
     current_ret: Type,
+    infer_ret: bool,
+    inferred_ret: Option<Type>,
     loop_depth: usize,
     match_depth: usize,
     labels: Vec<LabelFrame>,
@@ -45,7 +69,12 @@ impl Analyzer {
             scopes: vec![HashMap::new()],
             functions: HashMap::new(),
             aliases: HashMap::new(),
+            closures: Vec::new(),
+            next_closure: 0,
+            capture_frames: Vec::new(),
             current_ret: Type::Void,
+            infer_ret: false,
+            inferred_ret: None,
             loop_depth: 0,
             match_depth: 0,
             labels: Vec::new(),
@@ -76,13 +105,41 @@ impl Analyzer {
             let params = f
                 .params
                 .iter()
-                .map(|p| self.resolve_type(&p.ty, p.span))
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|p| {
+                    Ok(ParamSig {
+                        label: p.label.clone(),
+                        label_required: p.label_required,
+                        name: p.name.clone(),
+                        ty: self.resolve_type(&p.ty, p.span)?,
+                        default: None,
+                        variadic: p.variadic,
+                        inout: p.inout,
+                    })
+                })
+                .collect::<Result<Vec<_>, SemaError>>()?;
             let ret = self.resolve_type(&f.return_type, f.span)?;
-            self.functions.insert(
-                f.name.clone(),
-                FuncSig { params, ret },
-            );
+            self.functions.insert(f.name.clone(), FuncSig { params, ret });
+        }
+
+        // Defaults are checked after every signature is known, so a default
+        // may call other functions regardless of declaration order.
+        for f in &program.functions {
+            let params = self.functions[&f.name].params.clone();
+            let mut typed_defaults = Vec::with_capacity(params.len());
+            for (p, ps) in f.params.iter().zip(params.iter()) {
+                match &p.default {
+                    Some(expr) => {
+                        let value = self.check_expr_expected(expr, Some(&ps.ty))?;
+                        let value = self.coerce_expr(value, &ps.ty)?;
+                        typed_defaults.push(Some(value));
+                    }
+                    None => typed_defaults.push(None),
+                }
+            }
+            let sig = self.functions.get_mut(&f.name).expect("function signature");
+            for (param, default) in sig.params.iter_mut().zip(typed_defaults) {
+                param.default = default;
+            }
         }
 
         let has_main = self
@@ -110,28 +167,39 @@ impl Analyzer {
         for f in &program.functions {
             functions.push(self.check_function(f)?);
         }
-        Ok(TypedProgram { functions })
+        Ok(TypedProgram {
+            functions,
+            closures: std::mem::take(&mut self.closures),
+        })
     }
 
     fn check_function(&mut self, f: &Function) -> Result<TypedFunction, SemaError> {
         let return_type = self.resolve_type(&f.return_type, f.span)?;
+        let sig = self.functions[&f.name].clone();
         let mut params = Vec::new();
-        for p in &f.params {
+        for (p, ps) in f.params.iter().zip(sig.params.iter()) {
             params.push(TypedParam {
+                label: p.label.clone(),
+                label_required: p.label_required,
                 name: p.name.clone(),
-                ty: self.resolve_type(&p.ty, p.span)?,
+                ty: ps.ty.clone(),
+                default: ps.default.clone(),
+                variadic: p.variadic,
+                inout: p.inout,
                 span: p.span,
             });
         }
 
         self.push_scope();
         self.current_ret = return_type.clone();
+        self.infer_ret = false;
+        self.inferred_ret = None;
         for p in &params {
             self.declare(
                 &p.name,
                 Symbol {
                     ty: p.ty.clone(),
-                    mutable: false,
+                    mutable: p.inout,
                 },
                 p.span,
             )?;
@@ -730,6 +798,46 @@ impl Analyzer {
                 })
             }
             Stmt::Return { value, span } => {
+                if self.infer_ret {
+                    return match value {
+                        Some(v) => {
+                            let value = self.check_expr(v)?;
+                            match &self.inferred_ret {
+                                Some(previous) if previous != &value.ty => {
+                                    Err(err_code(
+                                        *span,
+                                        format!(
+                                            "closure returns both '{}' and '{}'",
+                                            previous, value.ty
+                                        ),
+                                        "E3009",
+                                    ))
+                                }
+                                _ => {
+                                    self.inferred_ret = Some(value.ty.clone());
+                                    Ok(TypedStmt::Return {
+                                        value: Some(value),
+                                        span: *span,
+                                    })
+                                }
+                            }
+                        }
+                        None => match &self.inferred_ret {
+                            Some(ty) if ty != &Type::Void => Err(err_code(
+                                *span,
+                                format!("expected return value of type '{}'", ty),
+                                "E3009",
+                            )),
+                            _ => {
+                                self.inferred_ret = Some(Type::Void);
+                                Ok(TypedStmt::Return {
+                                    value: None,
+                                    span: *span,
+                                })
+                            }
+                        },
+                    };
+                }
                 match (self.current_ret.clone(), value) {
                     (Type::Void, None) => Ok(TypedStmt::Return {
                         value: None,
@@ -1088,15 +1196,44 @@ impl Analyzer {
                 )),
             },
             Expr::Ident(name, span) => {
-                let sym = self.lookup(name).ok_or_else(|| {
-                    err_code(*span, format!("undefined variable '{}'", name), "E3002")
-                })?;
-                Ok(TypedExpr {
-                    kind: TypedExprKind::Ident(name.clone()),
-                    ty: sym.ty.clone(),
-                    span: *span,
-                })
+                if let Some((depth, ty)) = self.lookup_var(name) {
+                    self.note_capture(name, depth, &ty);
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Ident(name.clone()),
+                        ty,
+                        span: *span,
+                    });
+                }
+                if let Some(sig) = self.functions.get(name).cloned() {
+                    if sig.params.iter().any(|p| p.inout) {
+                        return Err(err_code(
+                            *span,
+                            format!(
+                                "function '{}' takes an 'inout' parameter and cannot be used as a value",
+                                name
+                            ),
+                            "E3007",
+                        ));
+                    }
+                    let params = sig.params.iter().map(|p| p.ty.clone()).collect();
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::FunctionRef(name.clone()),
+                        ty: Type::Function(params, Box::new(sig.ret)),
+                        span: *span,
+                    });
+                }
+                Err(err_code(
+                    *span,
+                    format!("undefined variable '{}'", name),
+                    "E3002",
+                ))
             }
+            Expr::Closure {
+                captures,
+                params,
+                body,
+                span,
+            } => self.check_closure(captures.as_deref(), params, body, expected, *span),
             Expr::TupleIndex { base, index, span } => {
                 let base = self.check_expr(base)?;
                 let items = match &base.ty {
@@ -1251,6 +1388,66 @@ impl Analyzer {
                 args,
                 span,
             } => {
+                if let Some((depth, callee_ty)) = self.lookup_var(callee) {
+                    self.note_capture(callee, depth, &callee_ty);
+                    let (params, ret) = match callee_ty.clone() {
+                        Type::Function(params, ret) => (params, *ret),
+                        other => {
+                            return Err(err_code(
+                                *span,
+                                format!("value '{}' of type '{}' is not callable", callee, other),
+                                "E3007",
+                            ))
+                        }
+                    };
+                    if args.len() != params.len() {
+                        return Err(err_code(
+                            *span,
+                            format!(
+                                "function value '{}' expects {} arguments, got {}",
+                                callee,
+                                params.len(),
+                                args.len()
+                            ),
+                            "E3007",
+                        ));
+                    }
+                    let mut typed_args = Vec::new();
+                    for (i, arg) in args.iter().enumerate() {
+                        if arg.label.is_some() {
+                            return Err(err_code(
+                                *span,
+                                "function values are called without argument labels",
+                                "E3007",
+                            ));
+                        }
+                        if arg.inout {
+                            return Err(err_code(
+                                *span,
+                                "function values cannot take 'inout' arguments",
+                                "E3007",
+                            ));
+                        }
+                        let value = self.check_expr_expected(&arg.value, Some(&params[i]))?;
+                        let value = self.coerce_expr(value, &params[i])?;
+                        typed_args.push(TypedCallArg {
+                            value,
+                            inout: false,
+                        });
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::CallValue {
+                            callee: Box::new(typed(
+                                TypedExprKind::Ident(callee.clone()),
+                                callee_ty,
+                                *span,
+                            )),
+                            args: typed_args,
+                        },
+                        ty: ret,
+                        span: *span,
+                    });
+                }
                 if let Some(target) = builtin_type(callee) {
                     return self.check_conversion(target, args, *span);
                 }
@@ -1262,7 +1459,7 @@ impl Analyzer {
                             "E3007",
                         ));
                     }
-                    let value = self.check_expr(&args[0])?;
+                    let value = self.check_expr(&args[0].value)?;
                     let supported = matches!(
                         value.ty,
                         Type::Array(_) | Type::Dictionary(_, _) | Type::String
@@ -1288,7 +1485,7 @@ impl Analyzer {
                             "E3007",
                         ));
                     }
-                    if let Expr::Ident(name, _) = &args[0] {
+                    if let Expr::Ident(name, _) = &args[0].value {
                         let sym = self.lookup(name).ok_or_else(|| {
                             err_code(*span, format!("undefined variable '{}'", name), "E3002")
                         })?;
@@ -1306,7 +1503,7 @@ impl Analyzer {
                             "E3024",
                         ));
                     }
-                    let list = self.check_expr(&args[0])?;
+                    let list = self.check_expr(&args[0].value)?;
                     let elem = match &list.ty {
                         Type::Array(elem) => elem.as_ref().clone(),
                         other => {
@@ -1317,7 +1514,7 @@ impl Analyzer {
                             ))
                         }
                     };
-                    let value = self.check_expr_expected(&args[1], Some(&elem))?;
+                    let value = self.check_expr_expected(&args[1].value, Some(&elem))?;
                     let value = self.coerce_expr(value, &elem)?;
                     return Ok(typed(
                         TypedExprKind::Append {
@@ -1335,25 +1532,7 @@ impl Analyzer {
                         err_code(*span, format!("undefined function '{}'", callee), "E3006")
                     })?
                     .clone();
-                if sig.params.len() != args.len() {
-                    return Err(err_code(
-                        *span,
-                        format!(
-                            "function '{}' expects {} args, got {}",
-                            callee,
-                            sig.params.len(),
-                            args.len()
-                        ),
-                        "E3007",
-                    ));
-                }
-                let mut typed_args = Vec::new();
-                for (i, arg) in args.iter().enumerate() {
-                    let expected = sig.params[i].clone();
-                    let arg = self.check_expr_expected(arg, Some(&expected))?;
-                    let arg = self.coerce_expr(arg, &expected)?;
-                    typed_args.push(arg);
-                }
+                let typed_args = self.check_call_args(callee, &sig, args, *span)?;
                 Ok(TypedExpr {
                     kind: TypedExprKind::Call {
                         callee: callee.clone(),
@@ -1366,10 +1545,413 @@ impl Analyzer {
         }
     }
 
+    fn check_call_args(
+        &mut self,
+        callee: &str,
+        sig: &FuncSig,
+        args: &[CallArg],
+        span: Span,
+    ) -> Result<Vec<TypedCallArg>, SemaError> {
+        let variadic_index = sig.params.iter().position(|p| p.variadic);
+        let mut assigned: Vec<Option<&CallArg>> = vec![None; sig.params.len()];
+        let mut variadic_args: Vec<&CallArg> = Vec::new();
+        let mut next_positional = 0usize;
+
+        for arg in args {
+            if let Some(label) = &arg.label {
+                let index = sig
+                    .params
+                    .iter()
+                    .position(|p| p.label.as_deref() == Some(label.as_str()));
+                let index = match index {
+                    Some(index) => index,
+                    None => {
+                        return Err(err_code(
+                            span,
+                            format!(
+                                "function '{}' has no parameter labeled '{}'",
+                                callee, label
+                            ),
+                            "E3007",
+                        ))
+                    }
+                };
+                if sig.params[index].variadic {
+                    return Err(err_code(
+                        span,
+                        format!("the variadic parameter of '{}' cannot be labeled", callee),
+                        "E3007",
+                    ));
+                }
+                if assigned[index].is_some() {
+                    return Err(err_code(
+                        span,
+                        format!("duplicate argument labeled '{}'", label),
+                        "E3007",
+                    ));
+                }
+                assigned[index] = Some(arg);
+                continue;
+            }
+
+            while next_positional < sig.params.len()
+                && assigned[next_positional].is_some()
+            {
+                next_positional += 1;
+            }
+            if next_positional >= sig.params.len() {
+                if variadic_index.is_some() {
+                    variadic_args.push(arg);
+                    continue;
+                }
+                return Err(err_code(
+                    span,
+                    format!(
+                        "function '{}' expects {} arguments, got {}",
+                        callee,
+                        sig.params.len(),
+                        args.len()
+                    ),
+                    "E3007",
+                ));
+            }
+            let param = &sig.params[next_positional];
+            if param.variadic {
+                variadic_args.push(arg);
+            } else {
+                if param.label_required {
+                    let label = param.label.clone().unwrap_or_default();
+                    return Err(err_code(
+                        span,
+                        format!(
+                            "missing argument label '{}:' for parameter '{}'",
+                            label, param.name
+                        ),
+                        "E3007",
+                    ));
+                }
+                assigned[next_positional] = Some(arg);
+                next_positional += 1;
+            }
+        }
+
+        let mut typed_args = Vec::new();
+        for (index, param) in sig.params.iter().enumerate() {
+            if param.variadic {
+                let elem_ty = match &param.ty {
+                    Type::Array(elem) => elem.as_ref().clone(),
+                    other => other.clone(),
+                };
+                let mut items = Vec::new();
+                for arg in &variadic_args {
+                    if arg.inout {
+                        return Err(err_code(
+                            span,
+                            "a variadic argument cannot be passed with '&'",
+                            "E3007",
+                        ));
+                    }
+                    let value = self.check_expr_expected(&arg.value, Some(&elem_ty))?;
+                    items.push(self.coerce_expr(value, &elem_ty)?);
+                }
+                typed_args.push(TypedCallArg {
+                    value: TypedExpr {
+                        kind: TypedExprKind::ArrayLiteral(items),
+                        ty: param.ty.clone(),
+                        span,
+                    },
+                    inout: false,
+                });
+                continue;
+            }
+
+            let value = match assigned[index] {
+                Some(arg) => {
+                    if param.inout {
+                        if !arg.inout {
+                            return Err(err_code(
+                                span,
+                                format!(
+                                    "argument for '{}' must be passed with '&'",
+                                    param.name
+                                ),
+                                "E3007",
+                            ));
+                        }
+                        let name = match &arg.value {
+                            Expr::Ident(name, _) => name,
+                            _ => {
+                                return Err(err_code(
+                                    span,
+                                    format!(
+                                        "'inout' argument for '{}' must be a mutable variable",
+                                        param.name
+                                    ),
+                                    "E3007",
+                                ))
+                            }
+                        };
+                        let symbol = self.lookup(name).ok_or_else(|| {
+                            err_code(
+                                span,
+                                format!("undefined variable '{}'", name),
+                                "E3002",
+                            )
+                        })?;
+                        if !symbol.mutable {
+                            return Err(err_code(
+                                span,
+                                format!("cannot pass const '{}' as 'inout'", name),
+                                "E3004",
+                            ));
+                        }
+                        let value = self.check_expr_expected(&arg.value, Some(&param.ty))?;
+                        let value = self.coerce_expr(value, &param.ty)?;
+                        TypedCallArg {
+                            value,
+                            inout: true,
+                        }
+                    } else {
+                        if arg.inout {
+                            return Err(err_code(
+                                span,
+                                format!(
+                                    "argument for '{}' is not 'inout'; remove '&'",
+                                    param.name
+                                ),
+                                "E3007",
+                            ));
+                        }
+                        let value = self.check_expr_expected(&arg.value, Some(&param.ty))?;
+                        let value = self.coerce_expr(value, &param.ty)?;
+                        TypedCallArg {
+                            value,
+                            inout: false,
+                        }
+                    }
+                }
+                None => match &param.default {
+                    Some(default) => TypedCallArg {
+                        value: default.clone(),
+                        inout: false,
+                    },
+                    None => {
+                        return Err(err_code(
+                            span,
+                            format!(
+                                "missing argument for parameter '{}' of '{}'",
+                                param.name, callee
+                            ),
+                            "E3007",
+                        ))
+                    }
+                },
+            };
+            typed_args.push(value);
+        }
+        Ok(typed_args)
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<(usize, Type)> {
+        for (depth, scope) in self.scopes.iter().enumerate().rev() {
+            if let Some(sym) = scope.get(name) {
+                return Some((depth, sym.ty.clone()));
+            }
+        }
+        None
+    }
+
+    fn note_capture(&mut self, name: &str, depth: usize, ty: &Type) {
+        if let Some(frame) = self.capture_frames.last_mut() {
+            if depth < frame.base {
+                frame
+                    .names
+                    .insert(name.to_string(), (depth, ty.clone()));
+            }
+        }
+    }
+
+    fn check_closure(
+        &mut self,
+        captures: Option<&[String]>,
+        params: &[ClosureParam],
+        body: &Block,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<TypedExpr, SemaError> {
+        let mut typed_params = Vec::new();
+        let mut param_tys = Vec::new();
+        for p in params {
+            let ty = self.resolve_type(&p.ty, p.span)?;
+            param_tys.push(ty.clone());
+            typed_params.push(TypedParam {
+                label: Some(p.name.clone()),
+                label_required: false,
+                name: p.name.clone(),
+                ty,
+                default: None,
+                variadic: false,
+                inout: false,
+                span: p.span,
+            });
+        }
+
+        let expected_ret = match expected {
+            Some(Type::Function(expected_params, ret))
+                if expected_params.len() == param_tys.len() =>
+            {
+                for (expected_ty, got_ty) in expected_params.iter().zip(param_tys.iter()) {
+                    if expected_ty != got_ty {
+                        return Err(err_code(
+                            span,
+                            format!(
+                                "closure parameter type mismatch: expected '{}', found '{}'",
+                                expected_ty, got_ty
+                            ),
+                            "E3003",
+                        ));
+                    }
+                }
+                Some(ret.as_ref().clone())
+            }
+            _ => None,
+        };
+
+        self.push_scope();
+        for p in &typed_params {
+            self.declare(
+                &p.name,
+                Symbol {
+                    ty: p.ty.clone(),
+                    mutable: false,
+                },
+                p.span,
+            )?;
+        }
+        // The scope just pushed holds the closure parameters; variables in
+        // lower-depth scopes belong to the enclosing function.
+        let base = self.scopes.len() - 1;
+        self.capture_frames.push(CaptureFrame {
+            base,
+            names: HashMap::new(),
+        });
+
+        let saved_ret = self.current_ret.clone();
+        let saved_infer = self.infer_ret;
+        let saved_inferred = self.inferred_ret.clone();
+        match &expected_ret {
+            Some(ret) => {
+                self.current_ret = ret.clone();
+                self.infer_ret = false;
+                self.inferred_ret = None;
+            }
+            None => {
+                self.current_ret = Type::Never;
+                self.infer_ret = true;
+                self.inferred_ret = None;
+            }
+        }
+
+        let body_result = self.check_block(body);
+        let mut frame = self.capture_frames.pop().expect("closure capture frame");
+        self.current_ret = saved_ret;
+        self.infer_ret = saved_infer;
+        let inferred = std::mem::replace(&mut self.inferred_ret, saved_inferred);
+        self.pop_scope();
+        let typed_body = body_result?;
+
+        if let Some(list) = captures {
+            for name in list {
+                match self.lookup_var(name) {
+                    Some((depth, ty)) => {
+                        frame
+                            .names
+                            .entry(name.clone())
+                            .or_insert((depth, ty));
+                    }
+                    None => {
+                        return Err(err_code(
+                            span,
+                            format!("cannot capture unknown variable '{}'", name),
+                            "E3002",
+                        ))
+                    }
+                }
+            }
+        }
+
+        if let Some(outer) = self.capture_frames.last_mut() {
+            for (name, (depth, ty)) in &frame.names {
+                if *depth < outer.base {
+                    outer
+                        .names
+                        .entry(name.clone())
+                        .or_insert((*depth, ty.clone()));
+                }
+            }
+        }
+
+        let mut captures_sorted: Vec<(String, Type)> = frame
+            .names
+            .into_iter()
+            .map(|(name, (_, ty))| (name, ty))
+            .collect();
+        captures_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let ret_ty = match expected_ret {
+            Some(ret) => ret,
+            None => match inferred {
+                Some(Type::Void) | None => Type::Void,
+                Some(ty) => ty,
+            },
+        };
+        if ret_ty != Type::Void && !block_always_returns(body) {
+            return Err(err_code(
+                span,
+                format!(
+                    "closure must return a value of type '{}' on every path",
+                    ret_ty
+                ),
+                "E3009",
+            ));
+        }
+
+        let id = self.next_closure;
+        self.next_closure += 1;
+        self.closures.push(TypedClosure {
+            id,
+            params: typed_params,
+            return_type: ret_ty.clone(),
+            body: typed_body,
+            captures: captures_sorted.clone(),
+            span,
+        });
+
+        let capture_exprs = captures_sorted
+            .iter()
+            .map(|(name, ty)| {
+                typed(
+                    TypedExprKind::Ident(name.clone()),
+                    ty.clone(),
+                    span,
+                )
+            })
+            .collect();
+
+        Ok(typed(
+            TypedExprKind::Closure {
+                id,
+                captures: capture_exprs,
+            },
+            Type::Function(param_tys, Box::new(ret_ty)),
+            span,
+        ))
+    }
+
     fn check_conversion(
         &mut self,
         target: Type,
-        args: &[Expr],
+        args: &[CallArg],
         span: Span,
     ) -> Result<TypedExpr, SemaError> {
         if args.len() != 1 {
@@ -1379,7 +1961,7 @@ impl Analyzer {
                 "E3007",
             ));
         }
-        let value = self.check_expr(&args[0])?;
+        let value = self.check_expr(&args[0].value)?;
         let value = self.convert_expr(value, &target, span)?;
         Ok(typed(
             TypedExprKind::Convert(Box::new(value)),

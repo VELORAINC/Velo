@@ -65,11 +65,18 @@ impl Parser {
         let mut params = Vec::new();
         if !self.check(&TokenKind::RParen) {
             loop {
-                let p_name = self.consume_ident("expected parameter name")?;
-                self.consume(&TokenKind::Colon, "expected ':' after parameter name")?;
-                let ty = self.parse_type()?;
-                params.push(Param { name: p_name.lexeme.clone(), ty, span: span_of(&p_name) });
+                params.push(self.parse_param()?);
                 if !self.match_kind(&TokenKind::Comma) { break; }
+                if self.check(&TokenKind::RParen) { break; }
+            }
+        }
+        let variadic_count = params.iter().filter(|p| p.variadic).count();
+        if variadic_count > 1 {
+            return Err(self.err_at(&name_tok, "a function can have at most one variadic parameter"));
+        }
+        if let Some(pos) = params.iter().position(|p| p.variadic) {
+            if pos + 1 != params.len() {
+                return Err(self.err_at(&name_tok, "the variadic parameter must be the last one"));
             }
         }
         self.consume(&TokenKind::RParen, "expected ')' after parameters")?;
@@ -80,6 +87,283 @@ impl Parser {
         };
         let body = self.parse_block()?;
         Ok(Function { name: name_tok.lexeme.clone(), params, return_type, body, span: span_of(&fn_tok) })
+    }
+
+    fn parse_param(&mut self) -> Result<Param, ParseError> {
+        let start = self.peek().clone();
+        let first_tok = if self.check(&TokenKind::Underscore) {
+            self.advance().clone()
+        } else {
+            self.consume_ident("expected parameter name")?
+        };
+        let first = first_tok.lexeme.clone();
+
+        let (label, label_required, name) = if self.check(&TokenKind::Ident) {
+            let name_tok = self.advance().clone();
+            if first == "_" {
+                (None, false, name_tok.lexeme.clone())
+            } else {
+                (Some(first), true, name_tok.lexeme.clone())
+            }
+        } else {
+            if first == "_" {
+                return Err(self.err_at(&first_tok, "expected a parameter name after '_'"));
+            }
+            // A single name can be used with or without its label at call sites.
+            (Some(first.clone()), false, first)
+        };
+
+        self.consume(&TokenKind::Colon, "expected ':' after parameter name")?;
+        let inout = self.match_kind(&TokenKind::Inout);
+        let mut ty = self.parse_type()?;
+        let variadic = self.match_kind(&TokenKind::DotDotDot);
+        if variadic {
+            ty = Type::Array(Box::new(ty));
+        }
+
+        let default = if self.match_kind(&TokenKind::Eq) {
+            if inout {
+                return Err(self.err_at(&start, "an 'inout' parameter cannot have a default value"));
+            }
+            if variadic {
+                return Err(self.err_at(&start, "a variadic parameter cannot have a default value"));
+            }
+            Some(self.parse_expression()?)
+        } else {
+            None
+        };
+
+        Ok(Param {
+            label,
+            label_required,
+            name,
+            ty,
+            default,
+            variadic,
+            inout,
+            span: span_of(&start),
+        })
+    }
+
+    /// A `fn` declared inside a block becomes a local constant holding a
+    /// closure, so nested functions share the closure calling convention.
+    fn parse_local_function(&mut self) -> Result<Stmt, ParseError> {
+        let function = self.parse_function()?;
+        let mut params = Vec::new();
+        let mut param_types = Vec::new();
+        for p in &function.params {
+            if p.inout {
+                return Err(ParseError {
+                    message: "nested functions cannot take 'inout' parameters".into(),
+                    line: p.span.line,
+                    col: p.span.col,
+                });
+            }
+            if p.default.is_some() {
+                return Err(ParseError {
+                    message: "nested functions cannot have default parameter values".into(),
+                    line: p.span.line,
+                    col: p.span.col,
+                });
+            }
+            params.push(ClosureParam {
+                name: p.name.clone(),
+                ty: p.ty.clone(),
+                span: p.span,
+            });
+            param_types.push(p.ty.clone());
+        }
+        let closure = Expr::Closure {
+            captures: None,
+            params,
+            body: function.body.clone(),
+            span: function.span,
+        };
+        Ok(Stmt::ConstDecl {
+            name: function.name.clone(),
+            ty: Some(Type::Function(param_types, Box::new(function.return_type.clone()))),
+            init: closure,
+            span: function.span,
+        })
+    }
+
+    /// True when the `{` at the cursor opens a closure literal. This lets
+    /// `while listo() { ... }` keep treating the brace as the loop body.
+    fn looks_like_closure(&self) -> bool {
+        if !self.check(&TokenKind::LBrace) {
+            return false;
+        }
+        let mut i = 1;
+        if self.check_at(i, &TokenKind::LBracket) {
+            let mut depth = 0usize;
+            loop {
+                let kind = &self.peek_at(i).kind;
+                if *kind == TokenKind::LBracket {
+                    depth += 1;
+                } else if *kind == TokenKind::RBracket {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                } else if *kind == TokenKind::Eof {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+        if self.check_at(i, &TokenKind::LParen) {
+            let mut depth = 0usize;
+            loop {
+                let kind = &self.peek_at(i).kind;
+                if *kind == TokenKind::LParen {
+                    depth += 1;
+                } else if *kind == TokenKind::RParen {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                } else if *kind == TokenKind::Eof {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+        self.check_at(i, &TokenKind::FatArrow)
+    }
+
+    /// Parse a closure after its opening brace has been consumed.
+    fn parse_closure(&mut self, brace: &Token, captures: Option<Vec<String>>) -> Result<Expr, ParseError> {
+        let captures = if captures.is_some() {
+            captures
+        } else if self.match_kind(&TokenKind::LBracket) {
+            let mut names = Vec::new();
+            if !self.check(&TokenKind::RBracket) {
+                loop {
+                    names.push(self.advance().lexeme.clone());
+                    if !self.match_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                    if self.check(&TokenKind::RBracket) {
+                        break;
+                    }
+                }
+            }
+            self.consume(&TokenKind::RBracket, "expected ']' after closure captures")?;
+            Some(names)
+        } else {
+            None
+        };
+
+        let mut params = Vec::new();
+        if self.match_kind(&TokenKind::LParen) {
+            if !self.check(&TokenKind::RParen) {
+                loop {
+                    let name = self.advance().clone();
+                    self.consume(&TokenKind::Colon, "expected ':' after closure parameter name")?;
+                    let ty = self.parse_type()?;
+                    params.push(ClosureParam {
+                        name: name.lexeme.clone(),
+                        ty,
+                        span: span_of(&name),
+                    });
+                    if !self.match_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                    if self.check(&TokenKind::RParen) {
+                        break;
+                    }
+                }
+            }
+            self.consume(&TokenKind::RParen, "expected ')' after closure parameters")?;
+        }
+        self.consume(&TokenKind::FatArrow, "expected '=>' after closure parameters")?;
+
+        let mut statements = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            if self.match_kind(&TokenKind::Semicolon) {
+                continue;
+            }
+            let starts_statement = matches!(
+                self.peek().kind,
+                TokenKind::Var
+                    | TokenKind::Const
+                    | TokenKind::If
+                    | TokenKind::While
+                    | TokenKind::Repeat
+                    | TokenKind::For
+                    | TokenKind::Match
+                    | TokenKind::Break
+                    | TokenKind::Continue
+                    | TokenKind::Fallthrough
+                    | TokenKind::Show
+                    | TokenKind::Return
+                    | TokenKind::Fn
+            );
+            if starts_statement {
+                statements.push(self.parse_statement()?);
+                continue;
+            }
+
+            let expr = self.parse_expression()?;
+            if self.match_kind(&TokenKind::Eq) {
+                let value = self.parse_expression()?;
+                self.consume(&TokenKind::Semicolon, "expected ';' after assignment")?;
+                let span = expr.span();
+                match expr {
+                    Expr::Ident(name, _) => statements.push(Stmt::Assign { name, value, span }),
+                    Expr::Subscript { base, index, span } => match *base {
+                        Expr::Ident(name, _) => statements.push(Stmt::IndexAssign {
+                            base: name,
+                            index: *index,
+                            value,
+                            span,
+                        }),
+                        _ => {
+                            return Err(self.err_at(
+                                &self.previous().clone(),
+                                "subscript assignment target must be a variable",
+                            ))
+                        }
+                    },
+                    _ => {
+                        return Err(self.err_at(
+                            &self.previous().clone(),
+                            "invalid assignment target",
+                        ))
+                    }
+                }
+            } else if self.match_kind(&TokenKind::Semicolon) {
+                if let Expr::Call { .. } = &expr {
+                    statements.push(Stmt::Expr(expr));
+                } else {
+                    return Err(ParseError {
+                        message: "expression statements are not supported; only function calls are allowed".into(),
+                        line: expr.span().line,
+                        col: expr.span().col,
+                    });
+                }
+            } else if self.check(&TokenKind::RBrace) {
+                let span = expr.span();
+                statements.push(Stmt::Return {
+                    value: Some(expr),
+                    span,
+                });
+            } else {
+                return Err(self.err_here("expected ';' or '}' in closure body"));
+            }
+        }
+        self.consume(&TokenKind::RBrace, "expected '}' after closure body")?;
+        Ok(Expr::Closure {
+            captures,
+            params,
+            body: Block {
+                statements,
+                span: span_of(brace),
+            },
+            span: span_of(brace),
+        })
     }
 
     fn parse_type(&mut self) -> Result<Type, ParseError> {
@@ -100,6 +384,7 @@ impl Parser {
             TokenKind::CharType => Type::Character,
             TokenKind::BoolType => Type::Bool,
             TokenKind::StringType => Type::String,
+            TokenKind::VoidType => Type::Void,
             TokenKind::ListType => {
                 self.consume(&TokenKind::LBracket, "expected '[' after 'List'")?;
                 let inner = self.parse_type()?;
@@ -128,7 +413,10 @@ impl Parser {
                     }
                 }
                 self.consume(&TokenKind::RParen, "expected ')' after tuple type")?;
-                if items.is_empty() {
+                if self.match_kind(&TokenKind::FatArrow) {
+                    let ret = self.parse_type()?;
+                    Type::Function(items, Box::new(ret))
+                } else if items.is_empty() {
                     Type::Void
                 } else {
                     Type::Tuple(items)
@@ -201,6 +489,7 @@ impl Parser {
         if self.check(&TokenKind::Fallthrough) { return self.parse_fallthrough(); }
         if self.check(&TokenKind::Show) { return self.parse_show(); }
         if self.check(&TokenKind::Return) { return self.parse_return(); }
+        if self.check(&TokenKind::Fn) { return self.parse_local_function(); }
 
         // Assignment, subscript assignment, or an expression statement.
         if self.check(&TokenKind::Ident) {
@@ -718,6 +1007,7 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
         let tok = self.advance().clone();
         match tok.kind {
+            TokenKind::LBrace => self.parse_closure(&tok, None),
             TokenKind::Int => {
                 let val: i64 = tok.lexeme.parse().map_err(|e: std::num::ParseIntError| match e.kind() {
                     std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
@@ -777,7 +1067,16 @@ impl Parser {
             }
             TokenKind::Ident => {
                 if self.check(&TokenKind::LParen) {
-                    let args = self.parse_call_args()?;
+                    let mut args = self.parse_call_args()?;
+                    if self.looks_like_closure() {
+                        let brace = self.advance().clone();
+                        let closure = self.parse_closure(&brace, None)?;
+                        args.push(CallArg {
+                            label: None,
+                            value: closure,
+                            inout: false,
+                        });
+                    }
                     Ok(Expr::Call { callee: tok.lexeme.clone(), args, span: span_of(&tok) })
                 } else {
                     Ok(Expr::Ident(tok.lexeme.clone(), span_of(&tok)))
@@ -835,12 +1134,23 @@ impl Parser {
         }
     }
 
-    fn parse_call_args(&mut self) -> Result<Vec<Expr>, ParseError> {
+    fn parse_call_args(&mut self) -> Result<Vec<CallArg>, ParseError> {
         self.consume(&TokenKind::LParen, "expected '('")?;
         let mut args = Vec::new();
         if !self.check(&TokenKind::RParen) {
             loop {
-                args.push(self.parse_expression()?);
+                let inout = self.match_kind(&TokenKind::Amp);
+                let label = if self.check(&TokenKind::Ident)
+                    && self.check_at(1, &TokenKind::Colon)
+                {
+                    let label = self.advance().lexeme.clone();
+                    self.advance(); // ':'
+                    Some(label)
+                } else {
+                    None
+                };
+                let value = self.parse_expression()?;
+                args.push(CallArg { label, value, inout });
                 if !self.match_kind(&TokenKind::Comma) {
                     break;
                 }
@@ -930,6 +1240,7 @@ impl Parser {
                 | TokenKind::Ident
                 | TokenKind::LParen
                 | TokenKind::LBracket
+                | TokenKind::LBrace
                 | TokenKind::Bang
                 | TokenKind::Minus
                 | TokenKind::IntType

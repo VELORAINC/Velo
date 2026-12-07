@@ -32,6 +32,7 @@ pub enum TokenKind {
     Repeat,
     For,
     In,
+    Inout,
     Match,
     When,
     Default,
@@ -62,6 +63,7 @@ pub enum TokenKind {
     FloatType,
     BoolType,
     StringType,
+    VoidType,
 
     // literals / identifiers
     Ident,
@@ -95,6 +97,7 @@ pub enum TokenKind {
     Star,
     Slash,
     Percent,
+    Amp,
     PlusPercent,
     MinusPercent,
     StarPercent,
@@ -172,6 +175,7 @@ impl<'a> Lexer<'a> {
                 if self.match_byte(b'%') { TokenKind::StarPercent } else { TokenKind::Star }
             }
             b'%' => TokenKind::Percent,
+            b'&' => TokenKind::Amp,
             b'-' => {
                 if self.match_byte(b'%') {
                     TokenKind::MinusPercent
@@ -609,6 +613,7 @@ impl<'a> Lexer<'a> {
             "repeat" => TokenKind::Repeat,
             "for" => TokenKind::For,
             "in" => TokenKind::In,
+            "inout" => TokenKind::Inout,
             "match" => TokenKind::Match,
             "when" => TokenKind::When,
             "default" => TokenKind::Default,
@@ -639,6 +644,7 @@ impl<'a> Lexer<'a> {
             "Float" => TokenKind::FloatType,
             "Bool" => TokenKind::BoolType,
             "String" => TokenKind::StringType,
+            "Void" => TokenKind::VoidType,
             _ => TokenKind::Ident,
         };
         Ok(self.make_token(kind, &lexeme, line, col, start, end))

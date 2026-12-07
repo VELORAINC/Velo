@@ -1028,6 +1028,181 @@ fn main() {
 }
 
 #[test]
+fn supports_function_parameters() {
+    let dir = tmp_dir("function-params");
+    let file = write_vl(
+        &dir,
+        "functions.vl",
+        r#"
+fn saludar(a nombre: String) => String {
+    return "Hola, " + nombre;
+}
+
+fn con_default(a: Int, b: Int = 10) => Int {
+    return a + b;
+}
+
+fn promedio(xs: Int...) => Double {
+    var total = 0;
+    for x in xs {
+        total = total + x;
+    }
+    return Double(total) / Double(count(xs));
+}
+
+fn incrementar(x: inout Int) {
+    x = x + 1;
+}
+
+fn main() {
+    show(saludar(a: "Ana"));
+    show(con_default(5));
+    show(con_default(a: 5, b: 7));
+    show(promedio(1, 2, 3));
+    var n = 10;
+    incrementar(&n);
+    show(n);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Hola, Ana\n15\n12\n2.0\n11\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_function_values_and_closures() {
+    let dir = tmp_dir("closures");
+    let file = write_vl(
+        &dir,
+        "closures.vl",
+        r#"
+fn doble(x: Int) => Int {
+    return x * 2;
+}
+
+fn aplicar(x: Int, f: (Int) => Int) => Int {
+    return f(x);
+}
+
+fn make_adder(n: Int) => (Int) => Int {
+    return { (x: Int) => x + n };
+}
+
+fn main() {
+    var f: (Int) => Int = doble;
+    show(f(21));
+    show(aplicar(x: 5, f: doble));
+    show(aplicar(x: 5) { (v: Int) => v + 10 });
+
+    var base = 100;
+    var sumar_base: (Int) => Int = { (x: Int) => x + base };
+    base = 1;
+    show(sumar_base(5));
+
+    var contador = 0;
+    var inc: () => Void = { () => contador = contador + 1; };
+    inc();
+    inc();
+    show(contador);
+
+    fn triple(x: Int) => Int {
+        return x * 3;
+    }
+    show(triple(4));
+
+    var add7 = make_adder(7);
+    show(add7(8));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "42\n10\n15\n6\n2\n12\n15\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_missing_argument_label() {
+    let dir = tmp_dir("missing-label");
+    let file = write_vl(
+        &dir,
+        "labels.vl",
+        r#"
+fn saludar(a nombre: String) => String {
+    return nombre;
+}
+
+fn main() {
+    show(saludar("Ana"));
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("missing argument label 'a:'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3007]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_inout_on_const() {
+    let dir = tmp_dir("inout-const");
+    let file = write_vl(
+        &dir,
+        "inout.vl",
+        r#"
+fn incrementar(x: inout Int) {
+    x = x + 1;
+}
+
+fn main() {
+    const n = 1;
+    incrementar(&n);
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("cannot pass const 'n' as 'inout'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3004]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_unknown_closure_capture() {
+    let dir = tmp_dir("closure-capture");
+    let file = write_vl(
+        &dir,
+        "capture.vl",
+        r#"
+fn main() {
+    var f: (Int) => Int = { [missing] (x: Int) => x + 1 };
+    show(f(1));
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("cannot capture unknown variable 'missing'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3002]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn runs_file_based_examples() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/vl")
