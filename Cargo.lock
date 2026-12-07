@@ -193,6 +193,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "thiserror",
+ "velo_ast",
  "velo_codegen",
  "velo_lexer",
  "velo_parser",

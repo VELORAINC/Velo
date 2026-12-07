@@ -21,19 +21,26 @@ impl Parser {
     }
 
     pub fn parse_program(mut self) -> Result<Program, ParseError> {
+        let mut imports = Vec::new();
         let mut aliases = Vec::new();
         let mut functions = Vec::new();
         while !self.check(&TokenKind::Eof) {
             if self.match_kind(&TokenKind::Semicolon) {
                 continue;
             }
-            if self.check(&TokenKind::Alias) {
+            if self.check(&TokenKind::Import) {
+                imports.push(self.parse_import()?);
+            } else if self.check(&TokenKind::Alias) {
                 aliases.push(self.parse_alias()?);
             } else {
                 functions.push(self.parse_function()?);
             }
         }
-        Ok(Program { aliases, functions })
+        Ok(Program {
+            imports,
+            aliases,
+            functions,
+        })
     }
 
     /// Parse a single expression. Used for string interpolation fragments.
@@ -43,6 +50,19 @@ impl Parser {
             return Err(self.err_here("unexpected token in expression"));
         }
         Ok(expr)
+    }
+
+    fn parse_import(&mut self) -> Result<Import, ParseError> {
+        let kw = self.consume(&TokenKind::Import, "expected 'import'")?;
+        let path = self.consume(
+            &TokenKind::String,
+            "expected a file path string after 'import'",
+        )?;
+        self.consume(&TokenKind::Semicolon, "expected ';' after import")?;
+        Ok(Import {
+            path: path.lexeme.clone(),
+            span: span_of(&kw),
+        })
     }
 
     fn parse_alias(&mut self) -> Result<Alias, ParseError> {
@@ -866,7 +886,39 @@ impl Parser {
         Ok(Stmt::Return { value, span: span_of(&kw) })
     }
 
-    fn parse_expression(&mut self) -> Result<Expr, ParseError> { self.parse_range() }
+    fn parse_expression(&mut self) -> Result<Expr, ParseError> {
+        self.parse_logical_or()
+    }
+
+    fn parse_logical_or(&mut self) -> Result<Expr, ParseError> {
+        let mut expr = self.parse_logical_and()?;
+        while self.match_kind(&TokenKind::PipePipe) {
+            let right = self.parse_logical_and()?;
+            let span = expr.span();
+            expr = Expr::Binary {
+                op: BinaryOp::Or,
+                left: Box::new(expr),
+                right: Box::new(right),
+                span,
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_logical_and(&mut self) -> Result<Expr, ParseError> {
+        let mut expr = self.parse_range()?;
+        while self.match_kind(&TokenKind::AmpAmp) {
+            let right = self.parse_range()?;
+            let span = expr.span();
+            expr = Expr::Binary {
+                op: BinaryOp::And,
+                left: Box::new(expr),
+                right: Box::new(right),
+                span,
+            };
+        }
+        Ok(expr)
+    }
 
     fn parse_range(&mut self) -> Result<Expr, ParseError> {
         let start = self.parse_equality()?;

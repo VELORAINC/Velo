@@ -1,8 +1,10 @@
 use clap::{Parser, Subcommand};
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use velo_ast::{Alias, Function, Program};
 
 #[derive(Parser)]
 #[command(name = "veloc", version, about = "Velo compiler v0.1")]
@@ -94,14 +96,11 @@ fn run_cli() -> Result<(), CliError> {
 }
 
 fn compile_to_ir(input: &Path) -> Result<String, CliError> {
+    let mut stack = Vec::new();
+    let mut loaded = HashSet::new();
+    let program = load_program(input, &mut stack, &mut loaded)?;
     let src = fs::read_to_string(input)
         .map_err(|e| cli_err(format!("failed to read '{}': {e}", input.display())))?;
-    let tokens = velo_lexer::Lexer::new(&src)
-        .tokenize()
-        .map_err(|e| cli_err(render_source_error(&input.display().to_string(), &src, e.line, e.col, &e.message, "E1001")))?;
-    let program = velo_parser::Parser::new(tokens)
-        .parse_program()
-        .map_err(|e| cli_err(render_source_error(&input.display().to_string(), &src, e.line, e.col, &e.message, "E2001")))?;
     let mut analyzer = velo_sema::Analyzer::new();
     let typed = analyzer
         .analyze(&program)
@@ -110,6 +109,76 @@ fn compile_to_ir(input: &Path) -> Result<String, CliError> {
         .generate(&typed)
         .map_err(|e| cli_err(format!("{}: {}", input.display(), e)))?;
     Ok(ir)
+}
+
+/// Parse `input` and every file it imports, returning one flattened program.
+/// Imported files are loaded relative to the importing file and each file is
+/// included at most once.
+fn load_program(
+    input: &Path,
+    stack: &mut Vec<PathBuf>,
+    loaded: &mut HashSet<PathBuf>,
+) -> Result<Program, CliError> {
+    let canonical = input.canonicalize().map_err(|e| {
+        cli_err(format!("failed to read '{}': {e}", input.display()))
+    })?;
+    if stack.iter().any(|path| path == &canonical) {
+        return Err(cli_err(format!(
+            "circular import of '{}'",
+            input.display()
+        )));
+    }
+    if loaded.contains(&canonical) {
+        return Ok(Program {
+            imports: Vec::new(),
+            aliases: Vec::new(),
+            functions: Vec::new(),
+        });
+    }
+
+    stack.push(canonical.clone());
+    let src = fs::read_to_string(input)
+        .map_err(|e| cli_err(format!("failed to read '{}': {e}", input.display())))?;
+    let tokens = velo_lexer::Lexer::new(&src).tokenize().map_err(|e| {
+        cli_err(render_source_error(
+            &input.display().to_string(),
+            &src,
+            e.line,
+            e.col,
+            &e.message,
+            "E1001",
+        ))
+    })?;
+    let parsed = velo_parser::Parser::new(tokens).parse_program().map_err(|e| {
+        cli_err(render_source_error(
+            &input.display().to_string(),
+            &src,
+            e.line,
+            e.col,
+            &e.message,
+            "E2001",
+        ))
+    })?;
+
+    let mut aliases: Vec<Alias> = Vec::new();
+    let mut functions: Vec<Function> = Vec::new();
+    let parent = input.parent().unwrap_or_else(|| Path::new("."));
+    for import in &parsed.imports {
+        let dep_path = parent.join(&import.path);
+        let dep = load_program(&dep_path, stack, loaded)?;
+        aliases.extend(dep.aliases);
+        functions.extend(dep.functions);
+    }
+    aliases.extend(parsed.aliases);
+    functions.extend(parsed.functions);
+
+    stack.pop();
+    loaded.insert(canonical);
+    Ok(Program {
+        imports: Vec::new(),
+        aliases,
+        functions,
+    })
 }
 
 fn temp_dir() -> PathBuf {

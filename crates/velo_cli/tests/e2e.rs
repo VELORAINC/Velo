@@ -1203,6 +1203,105 @@ fn main() {
 }
 
 #[test]
+fn supports_local_imports() {
+    let dir = tmp_dir("imports");
+    write_vl(
+        &dir,
+        "util.vl",
+        r#"
+fn doble(x: Int) => Int {
+    return x * 2;
+}
+"#,
+    );
+    let file = write_vl(
+        &dir,
+        "main.vl",
+        r#"
+import "util.vl";
+
+fn main() {
+    show(doble(21));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_circular_imports() {
+    let dir = tmp_dir("import-cycle");
+    write_vl(
+        &dir,
+        "a.vl",
+        r#"
+import "b.vl";
+fn a() => Int { return 1; }
+"#,
+    );
+    write_vl(
+        &dir,
+        "b.vl",
+        r#"
+import "a.vl";
+fn b() => Int { return 2; }
+"#,
+    );
+    let file = write_vl(
+        &dir,
+        "main.vl",
+        r#"
+import "a.vl";
+fn main() { show(a()); }
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("circular import"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_logical_operators_and_short_circuit() {
+    let dir = tmp_dir("logical");
+    let file = write_vl(
+        &dir,
+        "logical.vl",
+        r#"
+fn has(m: Map[String, Int], k: String) => Bool {
+    return m[k] != nil;
+}
+
+fn main() {
+    show(true && false);
+    show(true || false);
+    show(1 < 2 && 3 < 4);
+
+    var x: Int? = nil;
+    if x != nil && x! > 0 {
+        show("positivo");
+    } else {
+        show("sin valor");
+    }
+
+    var m: Map[String, Int] = ["a": 3];
+    show(has(m, "a"));
+    show(has(m, "b"));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "false\ntrue\ntrue\nsin valor\ntrue\nfalse\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn runs_file_based_examples() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/vl")

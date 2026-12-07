@@ -42,6 +42,7 @@ pub enum TokenKind {
     Return,
     Show,
     Alias,
+    Import,
     Underscore,
     True,
     False,
@@ -98,6 +99,8 @@ pub enum TokenKind {
     Slash,
     Percent,
     Amp,
+    AmpAmp,
+    PipePipe,
     PlusPercent,
     MinusPercent,
     StarPercent,
@@ -175,7 +178,20 @@ impl<'a> Lexer<'a> {
                 if self.match_byte(b'%') { TokenKind::StarPercent } else { TokenKind::Star }
             }
             b'%' => TokenKind::Percent,
-            b'&' => TokenKind::Amp,
+            b'&' => {
+                if self.match_byte(b'&') { TokenKind::AmpAmp } else { TokenKind::Amp }
+            }
+            b'|' => {
+                if self.match_byte(b'|') {
+                    TokenKind::PipePipe
+                } else {
+                    return Err(LexError {
+                        message: "unexpected character '|'".into(),
+                        line,
+                        col,
+                    });
+                }
+            }
             b'-' => {
                 if self.match_byte(b'%') {
                     TokenKind::MinusPercent
@@ -623,6 +639,7 @@ impl<'a> Lexer<'a> {
             "return" => TokenKind::Return,
             "show" => TokenKind::Show,
             "alias" => TokenKind::Alias,
+            "import" => TokenKind::Import,
             "_" => TokenKind::Underscore,
             "true" => TokenKind::True,
             "false" => TokenKind::False,

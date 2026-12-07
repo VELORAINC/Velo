@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 thiserror.workspace = true
+velo_ast = { path = "../velo_ast" }
 velo_lexer = { path = "../velo_lexer" }
 velo_parser = { path = "../velo_parser" }
 velo_sema = { path = "../velo_sema" }

@@ -2036,6 +2036,52 @@ impl Codegen {
         }
     }
 
+    fn emit_logical(
+        &mut self,
+        op: BinaryOp,
+        left: &TypedExpr,
+        right: &TypedExpr,
+        out: &mut String,
+    ) -> Result<String, CodegenError> {
+        let id = self.if_count;
+        self.if_count += 1;
+        let rhs_l = format!("logicrhs{id}");
+        let end_l = format!("logicend{id}");
+
+        let slot = self.fresh("%logic");
+        writeln!(out, "  {} = alloca i1", slot).unwrap();
+        let l = self.emit_expr(left, out)?;
+
+        // `&&` stops at false, `||` stops at true.
+        let short_value = if op == BinaryOp::And { "0" } else { "1" };
+        writeln!(out, "  store i1 {}, i1* {}", short_value, slot).unwrap();
+        if op == BinaryOp::And {
+            writeln!(
+                out,
+                "  br i1 {}, label %{}, label %{}",
+                l, rhs_l, end_l
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                out,
+                "  br i1 {}, label %{}, label %{}",
+                l, end_l, rhs_l
+            )
+            .unwrap();
+        }
+
+        writeln!(out, "{}:", rhs_l).unwrap();
+        let r = self.emit_expr(right, out)?;
+        writeln!(out, "  store i1 {}, i1* {}", r, slot).unwrap();
+        writeln!(out, "  br label %{}", end_l).unwrap();
+
+        writeln!(out, "{}:", end_l).unwrap();
+        let dst = self.fresh("%logicval");
+        writeln!(out, "  {} = load i1, i1* {}", dst, slot).unwrap();
+        Ok(dst)
+    }
+
     fn emit_binary(
         &mut self,
         op: BinaryOp,
@@ -2044,6 +2090,9 @@ impl Codegen {
         result_ty: &Type,
         out: &mut String,
     ) -> Result<String, CodegenError> {
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            return self.emit_logical(op, left, right, out);
+        }
         let l = self.emit_expr(left, out)?;
         let r = self.emit_expr(right, out)?;
         let operand_ty = &left.ty;
@@ -2139,6 +2188,25 @@ impl Codegen {
                 ))),
             },
             BinaryOp::Eq | BinaryOp::Neq => {
+                if matches!(left.kind, TypedExprKind::Nil)
+                    || matches!(right.kind, TypedExprKind::Nil)
+                {
+                    let has = self.fresh("%nhas");
+                    let agg = llvm_type(operand_ty);
+                    let subject = if matches!(left.kind, TypedExprKind::Nil) {
+                        &r
+                    } else {
+                        &l
+                    };
+                    writeln!(out, "  {} = extractvalue {} {}, 0", has, agg, subject).unwrap();
+                    // `optional == nil` is `!has`; `optional != nil` is `has`.
+                    if matches!(op, BinaryOp::Neq) {
+                        return Ok(has);
+                    }
+                    let dst = self.fresh("%nnot");
+                    writeln!(out, "  {} = xor i1 {}, 1", dst, has).unwrap();
+                    return Ok(dst);
+                }
                 let eq = self.emit_value_eq(&l, &r, operand_ty, out)?;
                 if matches!(op, BinaryOp::Neq) {
                     let dst = self.fresh("%ne");
@@ -2201,6 +2269,7 @@ impl Codegen {
                 }
                 Ok(dst)
             }
+            BinaryOp::And | BinaryOp::Or => unreachable!("logical operators are emitted earlier"),
         }
     }
 

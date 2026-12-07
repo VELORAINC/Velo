@@ -2076,6 +2076,21 @@ impl Analyzer {
                     span,
                 })
             }
+            BinaryOp::And | BinaryOp::Or => {
+                let l = self.check_expr_expected(left, Some(&Type::Bool))?;
+                let l = self.coerce_expr(l, &Type::Bool)?;
+                let r = self.check_expr_expected(right, Some(&Type::Bool))?;
+                let r = self.coerce_expr(r, &Type::Bool)?;
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Binary {
+                        op,
+                        left: Box::new(l),
+                        right: Box::new(r),
+                    },
+                    ty: Type::Bool,
+                    span,
+                })
+            }
             BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte => {
                 let (l, r, _) = self.check_numeric_operands(left, right, span)?;
                 Ok(TypedExpr {
@@ -2101,7 +2116,11 @@ impl Analyzer {
                         )
                     })?
                 };
-                if !is_comparable(&common) {
+                // Comparing against `nil` only checks whether the optional has
+                // a value, so the payload does not need to be comparable.
+                let nil_check =
+                    matches!(left, Expr::Nil(_)) || matches!(right, Expr::Nil(_));
+                if !nil_check && !is_comparable(&common) {
                     return Err(err_code(
                         span,
                         format!("cannot compare values of type '{}'", common),
