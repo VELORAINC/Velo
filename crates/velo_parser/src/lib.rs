@@ -37,6 +37,7 @@ impl Parser {
         let mut classes = Vec::new();
         let mut protocols = Vec::new();
         let mut extensions = Vec::new();
+        let mut extern_functions = Vec::new();
         let mut functions = Vec::new();
         while !self.check(&TokenKind::Eof) {
             if self.match_kind(&TokenKind::Semicolon) {
@@ -56,6 +57,10 @@ impl Parser {
                 protocols.push(self.parse_protocol()?);
             } else if self.check(&TokenKind::Extension) {
                 extensions.push(self.parse_extension()?);
+            } else if self.check(&TokenKind::Extern) {
+                extern_functions.push(self.parse_extern_fn()?);
+            } else if self.check(&TokenKind::At) {
+                functions.push(self.parse_exported_function()?);
             } else if self.check(&TokenKind::TypeAlias) {
                 let kw = self.consume(&TokenKind::TypeAlias, "expected 'typealias'")?;
                 let name = self.consume_ident("expected typealias name")?;
@@ -82,8 +87,94 @@ impl Parser {
             classes,
             protocols,
             extensions,
+            extern_functions,
             functions,
         })
+    }
+
+    /// Parse a whole program, recovering at top-level declaration boundaries.
+    pub fn parse_program_recover(mut self) -> (Program, Vec<ParseError>) {
+        let mut imports = Vec::new();
+        let mut aliases = Vec::new();
+        let mut structs = Vec::new();
+        let mut enums = Vec::new();
+        let mut classes = Vec::new();
+        let mut protocols = Vec::new();
+        let mut extensions = Vec::new();
+        let mut extern_functions = Vec::new();
+        let mut functions = Vec::new();
+        let mut diagnostics = Vec::new();
+
+        while !self.check(&TokenKind::Eof) {
+            if self.match_kind(&TokenKind::Semicolon) {
+                continue;
+            }
+            let before = self.pos;
+            let result: Result<(), ParseError> = if self.check(&TokenKind::Import) {
+                self.parse_import().map(|v| imports.push(v))
+            } else if self.check(&TokenKind::Alias) {
+                self.parse_alias().map(|v| aliases.push(v))
+            } else if self.check(&TokenKind::TypeAlias) {
+                self.parse_typealias().map(|v| aliases.push(v))
+            } else if self.check(&TokenKind::Struct) {
+                self.parse_struct_with_prefix(None).map(|v| structs.push(v))
+            } else if self.check(&TokenKind::Enum) {
+                self.parse_enum_with_prefix(None).map(|v| enums.push(v))
+            } else if self.check(&TokenKind::Class) {
+                self.parse_class_with_prefix(None).map(|v| classes.push(v))
+            } else if self.check(&TokenKind::Protocol) {
+                self.parse_protocol().map(|v| protocols.push(v))
+            } else if self.check(&TokenKind::Extension) {
+                self.parse_extension().map(|v| extensions.push(v))
+            } else if self.check(&TokenKind::Extern) {
+                self.parse_extern_fn().map(|v| extern_functions.push(v))
+            } else if self.check(&TokenKind::At) {
+                self.parse_exported_function().map(|v| functions.push(v))
+            } else {
+                self.parse_function().map(|v| functions.push(v))
+            };
+            if let Err(e) = result {
+                diagnostics.push(e);
+                if self.pos == before {
+                    self.advance();
+                }
+                while !self.check(&TokenKind::Eof)
+                    && !matches!(
+                        self.peek().kind,
+                        TokenKind::Fn
+                            | TokenKind::Struct
+                            | TokenKind::Enum
+                            | TokenKind::Class
+                            | TokenKind::Protocol
+                            | TokenKind::Extension
+                            | TokenKind::Alias
+                            | TokenKind::TypeAlias
+                            | TokenKind::Import
+                            | TokenKind::Extern
+                            | TokenKind::At
+                    )
+                {
+                    self.advance();
+                }
+            }
+        }
+        structs.extend(self.extra_structs);
+        enums.extend(self.extra_enums);
+        classes.extend(self.extra_classes);
+        (
+            Program {
+                imports,
+                aliases,
+                structs,
+                enums,
+                classes,
+                protocols,
+                extensions,
+                extern_functions,
+                functions,
+            },
+            diagnostics,
+        )
     }
 
     /// Parse a single expression. Used for string interpolation fragments.
@@ -753,6 +844,19 @@ impl Parser {
         Ok(params)
     }
 
+    fn parse_typealias(&mut self) -> Result<Alias, ParseError> {
+        let kw = self.consume(&TokenKind::TypeAlias, "expected 'typealias'")?;
+        let name = self.consume_ident("expected typealias name")?;
+        self.consume(&TokenKind::Eq, "expected '=' in typealias")?;
+        let ty = self.parse_type()?;
+        self.consume(&TokenKind::Semicolon, "expected ';' after typealias")?;
+        Ok(Alias {
+            name: name.lexeme.clone(),
+            ty,
+            span: span_of(&kw),
+        })
+    }
+
     fn parse_alias(&mut self) -> Result<Alias, ParseError> {
         let kw = self.consume(&TokenKind::Alias, "expected 'alias'")?;
         let name = self.consume_ident("expected alias name")?;
@@ -767,6 +871,42 @@ impl Parser {
     }
 
     fn parse_function(&mut self) -> Result<Function, ParseError> {
+        self.parse_function_with_export(false)
+    }
+
+    fn parse_exported_function(&mut self) -> Result<Function, ParseError> {
+        self.consume(&TokenKind::At, "expected '@'")?;
+        let attr = self.consume_ident("expected attribute name")?;
+        if attr.lexeme != "c_export" {
+            return Err(self.err_at(&attr, "unknown function attribute; expected '@c_export'"));
+        }
+        self.parse_function_with_export(true)
+    }
+
+    fn parse_extern_fn(&mut self) -> Result<ExternFn, ParseError> {
+        let kw = self.consume(&TokenKind::Extern, "expected 'extern'")?;
+        self.consume(&TokenKind::Fn, "expected 'fn' after 'extern'")?;
+        let name = self.consume_ident("expected extern function name")?;
+        self.consume(
+            &TokenKind::LParen,
+            "expected '(' after extern function name",
+        )?;
+        let params = self.parse_params_until_rparen()?;
+        let return_type = if self.match_kind(&TokenKind::FatArrow) {
+            self.parse_type()?
+        } else {
+            Type::Void
+        };
+        self.consume(&TokenKind::Semicolon, "expected ';' after extern function")?;
+        Ok(ExternFn {
+            name: name.lexeme.clone(),
+            params,
+            return_type,
+            span: span_of(&kw),
+        })
+    }
+
+    fn parse_function_with_export(&mut self, c_export: bool) -> Result<Function, ParseError> {
         let fn_tok = self.consume(&TokenKind::Fn, "expected 'fn'")?;
         let name_tok = self.consume_ident("expected function name")?;
         let generic_params = self.parse_generic_params()?;
@@ -808,6 +948,7 @@ impl Parser {
             params,
             return_type,
             body,
+            c_export,
             span: span_of(&fn_tok),
         })
     }
@@ -1159,6 +1300,7 @@ impl Parser {
             TokenKind::BoolType => Type::Bool,
             TokenKind::StringType => Type::String,
             TokenKind::VoidType => Type::Void,
+            TokenKind::PtrType => Type::Ptr,
             TokenKind::ListType => {
                 self.consume(&TokenKind::LBracket, "expected '[' after 'List'")?;
                 let inner = self.parse_type()?;

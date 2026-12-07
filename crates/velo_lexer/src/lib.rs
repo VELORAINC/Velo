@@ -60,6 +60,9 @@ pub enum TokenKind {
     Extension,
     AssociatedType,
     TypeAlias,
+    Extern,
+    PtrType,
+    At,
     Underscore,
     True,
     False,
@@ -128,6 +131,8 @@ pub enum TokenKind {
     DotDotLt,
     DotDotDot,
 
+    Comment,
+    Whitespace,
     Eof,
 }
 
@@ -150,6 +155,7 @@ pub struct Lexer<'a> {
     i: usize,
     line: usize,
     col: usize,
+    with_trivia: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -159,7 +165,13 @@ impl<'a> Lexer<'a> {
             i: 0,
             line: 1,
             col: 1,
+            with_trivia: false,
         }
+    }
+
+    pub fn with_trivia(mut self, enabled: bool) -> Self {
+        self.with_trivia = enabled;
+        self
     }
 
     pub fn tokenize(mut self) -> Result<Vec<Token>, LexError> {
@@ -176,6 +188,52 @@ impl<'a> Lexer<'a> {
     }
 
     fn next_token(&mut self) -> Result<Token, LexError> {
+        if self.with_trivia {
+            let line = self.line;
+            let col = self.col;
+            let start = self.i;
+            if self.is_at_end() {
+                return Ok(self.make_token(TokenKind::Eof, "", line, col, start, start));
+            }
+            if self.peek() == Some(&b'/') && self.peek_next() == Some(&b'/') {
+                while let Some(&c) = self.peek() {
+                    if c == b'\n' {
+                        break;
+                    }
+                    self.advance();
+                }
+                let end = self.i;
+                return Ok(self.make_token(
+                    TokenKind::Comment,
+                    &self.slice(start, end),
+                    line,
+                    col,
+                    start,
+                    end,
+                ));
+            }
+            if matches!(
+                self.peek(),
+                Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n')
+            ) {
+                while let Some(&c) = self.peek() {
+                    if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                let end = self.i;
+                return Ok(self.make_token(
+                    TokenKind::Whitespace,
+                    &self.slice(start, end),
+                    line,
+                    col,
+                    start,
+                    end,
+                ));
+            }
+        }
         self.skip_ws_and_comments()?;
         let line = self.line;
         let col = self.col;
@@ -209,6 +267,7 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'%' => TokenKind::Percent,
+            b'@' => TokenKind::At,
             b'&' => {
                 if self.match_byte(b'&') {
                     TokenKind::AmpAmp
@@ -735,6 +794,8 @@ impl<'a> Lexer<'a> {
             "extension" => TokenKind::Extension,
             "associatedtype" => TokenKind::AssociatedType,
             "typealias" => TokenKind::TypeAlias,
+            "extern" => TokenKind::Extern,
+            "Ptr" => TokenKind::PtrType,
             "_" => TokenKind::Underscore,
             "true" => TokenKind::True,
             "false" => TokenKind::False,
@@ -823,4 +884,28 @@ fn is_ident_start(c: u8) -> bool {
 }
 fn is_ident_continue(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_trivia_when_requested() {
+        let tokens = Lexer::new("// hola\nfn  main")
+            .with_trivia(true)
+            .tokenize()
+            .expect("tokens");
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Comment));
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Whitespace));
+        let significant: Vec<_> = tokens
+            .iter()
+            .filter(|t| !matches!(t.kind, TokenKind::Comment | TokenKind::Whitespace))
+            .map(|t| t.kind.clone())
+            .collect();
+        assert_eq!(
+            significant,
+            vec![TokenKind::Fn, TokenKind::Ident, TokenKind::Eof]
+        );
+    }
 }

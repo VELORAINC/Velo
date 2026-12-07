@@ -2039,7 +2039,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "5\nhola\ntrue\n7\nx\n"
@@ -2086,7 +2090,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "c\n12.0\ns\n9.0\n");
     let _ = fs::remove_dir_all(dir);
 }
@@ -2119,7 +2127,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "9\n");
     let _ = fs::remove_dir_all(dir);
 }
@@ -2158,7 +2170,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "8\n12\n8\n");
     let _ = fs::remove_dir_all(dir);
 }
@@ -2252,8 +2268,199 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "b\nx\n1\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_extern_functions() {
+    let dir = tmp_dir("ffi");
+    let file = write_vl(
+        &dir,
+        "ffi.vl",
+        r#"
+extern fn labs(x: Int) => Int;
+
+fn main() {
+    show(labs(-42));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn builds_c_export_library() {
+    let dir = tmp_dir("ffi-lib");
+    let file = write_vl(
+        &dir,
+        "lib.vl",
+        r#"
+@c_export
+fn velo_sum(a: Int, b: Int) => Int {
+    return a + b;
+}
+"#,
+    );
+    let archive = dir.join("libvelo.a");
+    let out = Command::new(veloc())
+        .arg("build")
+        .arg("--lib")
+        .arg(&file)
+        .arg("-o")
+        .arg(&archive)
+        .env("VELO_RUNTIME", runtime_path())
+        .output()
+        .expect("build library");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(archive.is_file());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_json_reports_diagnostics() {
+    let dir = tmp_dir("json-diag");
+    let file = write_vl(
+        &dir,
+        "bad.vl",
+        r#"
+fn main() {
+    var x: Int = "hola";
+}
+"#,
+    );
+    let out = Command::new(veloc())
+        .arg("check")
+        .arg("--json")
+        .arg(&file)
+        .output()
+        .expect("check json");
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("\"diagnostics\""));
+    assert!(text.contains("\"code\":\"E3003\""));
+    assert!(text.contains("\"line\":3"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn recovers_multiple_parse_errors() {
+    let dir = tmp_dir("parser-recovery");
+    let file = write_vl(
+        &dir,
+        "bad.vl",
+        r#"
+fn main() {
+    var x = ;
+}
+fn other() {
+    var y = ;
+}
+"#,
+    );
+    let out = Command::new(veloc())
+        .arg("check")
+        .arg("--json")
+        .arg(&file)
+        .output()
+        .expect("check json");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.matches("\"code\":\"E2001\"").count(), 2, "{text}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn builds_package_manifest() {
+    let dir = tmp_dir("package");
+    write_vl(
+        &dir,
+        "Package.vl",
+        r#"
+fn package_name() => String { return "Demo"; }
+fn package_entry() => String { return "Main.vl"; }
+fn package_version() => String { return "0.1.0"; }
+"#,
+    );
+    write_vl(
+        &dir,
+        "Main.vl",
+        r#"
+fn main() {
+    show("hola proyecto");
+}
+"#,
+    );
+    let out = Command::new(veloc())
+        .arg("build")
+        .current_dir(&dir)
+        .env("VELO_RUNTIME", runtime_path())
+        .output()
+        .expect("build package");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let binary = dir.join("Main");
+    assert!(binary.is_file());
+    let run = Command::new(&binary).output().expect("run package");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "hola proyecto\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn formats_source() {
+    let dir = tmp_dir("fmt");
+    let file = write_vl(
+        &dir,
+        "fmt.vl",
+        "fn main(){var x:Int=1;if x<2{show(\"si\");}else{show(\"no\");}}\n",
+    );
+    let out = Command::new(veloc())
+        .arg("fmt")
+        .arg(&file)
+        .output()
+        .expect("fmt");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let formatted = fs::read_to_string(&file).expect("formatted");
+    assert!(formatted.contains("fn main() {"));
+    assert!(formatted.contains("    var x: Int = 1;"));
+    assert!(formatted.contains("        show(\"si\");"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn lists_symbols_json() {
+    let dir = tmp_dir("symbols");
+    let file = write_vl(
+        &dir,
+        "symbols.vl",
+        r#"
+// Saluda.
+fn hello(name: String) => String {
+    return name;
+}
+
+struct Point {
+    var x: Int;
+}
+"#,
+    );
+    let out = Command::new(veloc())
+        .arg("symbols")
+        .arg(&file)
+        .output()
+        .expect("symbols");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("\"name\":\"hello\""));
+    assert!(text.contains("\"signature\":\"fn hello(name: String) => String\""));
+    assert!(text.contains("\"docs\":\"Saluda.\""));
+    assert!(text.contains("\"kind\":\"struct\""));
     let _ = fs::remove_dir_all(dir);
 }
 

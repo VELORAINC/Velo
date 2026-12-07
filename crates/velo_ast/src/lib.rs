@@ -37,7 +37,16 @@ pub struct Program {
     pub classes: Vec<ClassDecl>,
     pub protocols: Vec<ProtocolDecl>,
     pub extensions: Vec<ExtensionDecl>,
+    pub extern_functions: Vec<ExternFn>,
     pub functions: Vec<Function>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternFn {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: Type,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -204,6 +213,7 @@ pub struct Function {
     pub params: Vec<Param>,
     pub return_type: Type,
     pub body: Block,
+    pub c_export: bool,
     pub span: Span,
 }
 
@@ -266,6 +276,7 @@ pub enum Type {
     Enum(String),
     ClassRef(String),
     Protocol(String),
+    Ptr,
     TypeParam(String),
 }
 
@@ -368,6 +379,7 @@ impl fmt::Display for Type {
             Type::Enum(name) | Type::ClassRef(name) | Type::Protocol(name) => {
                 write!(f, "{}", name)
             }
+            Type::Ptr => write!(f, "Ptr"),
             Type::Named(name, args) => {
                 write!(f, "{}", name)?;
                 if !args.is_empty() {
@@ -709,6 +721,15 @@ pub struct TypedProgram {
     pub classes: Vec<TypedClass>,
     pub protocols: Vec<TypedProtocol>,
     pub conformances: Vec<Conformance>,
+    pub extern_functions: Vec<TypedExternFn>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedExternFn {
+    pub name: String,
+    pub params: Vec<TypedParam>,
+    pub return_type: Type,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -18,6 +18,7 @@ pub struct Codegen {
     if_count: usize,
     scopes: Vec<HashMap<String, VarInfo>>,
     functions: HashMap<String, TypedFunction>,
+    extern_fns: HashMap<String, TypedExternFn>,
     structs: HashMap<String, TypedStruct>,
     enums: HashMap<String, TypedEnum>,
     classes: HashMap<String, TypedClass>,
@@ -54,6 +55,7 @@ impl Codegen {
             if_count: 0,
             scopes: Vec::new(),
             functions: HashMap::new(),
+            extern_fns: HashMap::new(),
             structs: HashMap::new(),
             enums: HashMap::new(),
             classes: HashMap::new(),
@@ -68,6 +70,9 @@ impl Codegen {
     pub fn generate(mut self, program: &TypedProgram) -> Result<String, CodegenError> {
         for f in &program.functions {
             self.functions.insert(f.name.clone(), f.clone());
+        }
+        for e in &program.extern_functions {
+            self.extern_fns.insert(e.name.clone(), e.clone());
         }
         for s in &program.structs {
             self.structs.insert(s.name.clone(), s.clone());
@@ -177,6 +182,27 @@ impl Codegen {
             self.write_class_metadata(c, &mut pre);
         }
         writeln!(pre).unwrap();
+        for e in &program.extern_functions {
+            let params: Vec<String> = e
+                .params
+                .iter()
+                .map(|p| {
+                    if p.inout {
+                        format!("{}*", llvm_type(&p.ty))
+                    } else {
+                        llvm_type(&p.ty)
+                    }
+                })
+                .collect();
+            writeln!(
+                pre,
+                "declare {} @{}({})",
+                llvm_type(&e.return_type),
+                e.name,
+                params.join(", ")
+            )
+            .unwrap();
+        }
         writeln!(pre, "declare i8* @malloc(i64)").unwrap();
         writeln!(pre, "declare i1 @velo_class_is(i8*, i64)").unwrap();
         writeln!(pre, "declare void @velo_panic_bad_cast()").unwrap();
@@ -3334,12 +3360,17 @@ impl Codegen {
                 self.emit_binary(*op, left, right, &expr.ty, out)
             }
             TypedExprKind::Call { callee, args } => {
-                let f =
-                    self.functions.get(callee).cloned().ok_or_else(|| {
-                        CodegenError::Message(format!("unknown function {callee}"))
-                    })?;
+                let (params, ret) = if let Some(f) = self.functions.get(callee) {
+                    (f.params.clone(), f.return_type.clone())
+                } else if let Some(e) = self.extern_fns.get(callee) {
+                    (e.params.clone(), e.return_type.clone())
+                } else {
+                    return Err(CodegenError::Message(format!(
+                        "unknown function {callee}"
+                    )));
+                };
                 let mut arg_strs = Vec::new();
-                for (a, p) in args.iter().zip(f.params.iter()) {
+                for (a, p) in args.iter().zip(params.iter()) {
                     if p.inout {
                         let ptr = self.emit_lvalue(&a.value, out)?;
                         arg_strs.push(format!("{}* {}", llvm_type(&p.ty), ptr));
@@ -3348,7 +3379,7 @@ impl Codegen {
                         arg_strs.push(format!("{} {}", llvm_type(&p.ty), value));
                     }
                 }
-                if f.return_type == Type::Void {
+                if ret == Type::Void {
                     writeln!(out, "  call void @{}({})", callee, arg_strs.join(", ")).unwrap();
                     Ok("0".into())
                 } else {
@@ -3357,7 +3388,7 @@ impl Codegen {
                         out,
                         "  {} = call {} @{}({})",
                         dst,
-                        llvm_type(&f.return_type),
+                        llvm_type(&ret),
                         callee,
                         arg_strs.join(", ")
                     )
@@ -5631,6 +5662,7 @@ fn llvm_type(t: &Type) -> String {
         Type::Enum(name) => format!("%enum.{name}"),
         Type::ClassRef(name) => format!("%class.{name}*"),
         Type::Protocol(_) => "%velo_proto".into(),
+        Type::Ptr => "i8*".into(),
         Type::Never => "void".into(),
         other => format!("; unsupported type: {other}"),
     }
@@ -5671,7 +5703,13 @@ fn static_size(
         Type::Bool | Type::Int8 | Type::UInt8 => 1,
         Type::Int16 | Type::UInt16 => 2,
         Type::Int32 | Type::UInt32 | Type::Float | Type::Character => 4,
-        Type::Int | Type::Int64 | Type::UInt | Type::UInt64 | Type::Double | Type::ClassRef(_) => 8,
+        Type::Int
+        | Type::Int64
+        | Type::UInt
+        | Type::UInt64
+        | Type::Double
+        | Type::ClassRef(_)
+        | Type::Ptr => 8,
         Type::String => 16,
         Type::Protocol(_) => 16,
         Type::Range(_) => 16,

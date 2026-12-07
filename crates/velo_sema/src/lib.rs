@@ -146,6 +146,7 @@ pub struct Analyzer {
     generic_enums: HashMap<String, EnumDecl>,
     generic_classes: HashMap<String, ClassDecl>,
     generic_functions: HashMap<String, Function>,
+    extern_names: Vec<String>,
     protocols: HashMap<String, ProtocolSig>,
     extensions: Vec<ExtensionDecl>,
     type_subst: Vec<HashMap<String, Type>>,
@@ -167,6 +168,7 @@ pub struct Analyzer {
     type_scopes: Vec<String>,
     in_init: bool,
     next_class_id: usize,
+    require_main: bool,
     aliases: HashMap<String, Type>,
     closures: Vec<TypedClosure>,
     next_closure: usize,
@@ -191,6 +193,7 @@ impl Analyzer {
             generic_enums: HashMap::new(),
             generic_classes: HashMap::new(),
             generic_functions: HashMap::new(),
+            extern_names: Vec::new(),
             protocols: HashMap::new(),
             extensions: Vec::new(),
             type_subst: Vec::new(),
@@ -212,6 +215,7 @@ impl Analyzer {
             type_scopes: Vec::new(),
             in_init: false,
             next_class_id: 0,
+            require_main: true,
             aliases: HashMap::new(),
             closures: Vec::new(),
             next_closure: 0,
@@ -223,6 +227,11 @@ impl Analyzer {
             match_depth: 0,
             labels: Vec::new(),
         }
+    }
+
+    pub fn analyze_library(&mut self, program: &Program) -> Result<TypedProgram, SemaError> {
+        self.require_main = false;
+        self.analyze(program)
     }
 
     pub fn analyze(&mut self, program: &Program) -> Result<TypedProgram, SemaError> {
@@ -446,6 +455,21 @@ impl Analyzer {
             let ret = self.resolve_type(&f.return_type, f.span)?;
             self.functions
                 .insert(f.name.clone(), FuncSig { params, ret });
+        }
+
+        for e in &program.extern_functions {
+            if self.functions.contains_key(&e.name) {
+                return Err(err(e.span, format!("duplicate function '{}'", e.name)));
+            }
+            let params = e
+                .params
+                .iter()
+                .map(|p| self.param_sig(p))
+                .collect::<Result<Vec<_>, SemaError>>()?;
+            let ret = self.resolve_type(&e.return_type, e.span)?;
+            self.functions
+                .insert(e.name.clone(), FuncSig { params, ret });
+            self.extern_names.push(e.name.clone());
         }
 
         for s in &program.structs {
@@ -931,7 +955,7 @@ impl Analyzer {
             .get("main")
             .map(|m| m.params.is_empty() && matches!(m.ret, Type::Void | Type::Int))
             .unwrap_or(false);
-        if !has_main {
+        if self.require_main && !has_main {
             if let Some(f) = program.functions.iter().find(|f| f.name == "main") {
                 return Err(err_code(
                     f.span,
@@ -1235,6 +1259,30 @@ impl Analyzer {
             })
             .collect();
 
+        let mut extern_functions = Vec::new();
+        for e in &program.extern_functions {
+            let sig = self.functions[&e.name].clone();
+            let mut params = Vec::new();
+            for (p, ps) in e.params.iter().zip(sig.params.iter()) {
+                params.push(TypedParam {
+                    label: p.label.clone(),
+                    label_required: p.label_required,
+                    name: p.name.clone(),
+                    ty: ps.ty.clone(),
+                    default: None,
+                    variadic: false,
+                    inout: p.inout,
+                    span: p.span,
+                });
+            }
+            extern_functions.push(TypedExternFn {
+                name: e.name.clone(),
+                params,
+                return_type: sig.ret,
+                span: e.span,
+            });
+        }
+
         Ok(TypedProgram {
             functions,
             closures: std::mem::take(&mut self.closures),
@@ -1243,6 +1291,7 @@ impl Analyzer {
             classes: typed_classes,
             protocols: typed_protocols,
             conformances: self.conformances.clone(),
+            extern_functions,
         })
     }
 
@@ -1853,6 +1902,7 @@ impl Analyzer {
             Type::Bool => "Bool".into(),
             Type::Character => "Char".into(),
             Type::String => "String".into(),
+            Type::Ptr => "Ptr".into(),
             Type::Optional(inner) => format!("Opt_{}", self.mangle_type_name(inner)),
             Type::Range(inner) => format!("Range_{}", self.mangle_type_name(inner)),
             Type::Tuple(items) => format!(
@@ -4664,6 +4714,13 @@ impl Analyzer {
                     });
                 }
                 if let Some(sig) = self.functions.get(name).cloned() {
+                    if self.extern_names.contains(name) {
+                        return Err(err_code(
+                            *span,
+                            "extern functions cannot be used as values",
+                            "E3007",
+                        ));
+                    }
                     if name == "main" {
                         return Err(err_code(
                             *span,
