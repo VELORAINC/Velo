@@ -1205,6 +1205,13 @@ impl Analyzer {
                     });
                 }
                 if let Some(sig) = self.functions.get(name).cloned() {
+                    if name == "main" {
+                        return Err(err_code(
+                            *span,
+                            "'main' is the entry point and cannot be used as a value",
+                            "E3007",
+                        ));
+                    }
                     if sig.params.iter().any(|p| p.inout) {
                         return Err(err_code(
                             *span,

@@ -1302,6 +1302,28 @@ fn main() {
 }
 
 #[test]
+fn rejects_main_as_value() {
+    let dir = tmp_dir("main-value");
+    let file = write_vl(
+        &dir,
+        "main.vl",
+        r#"
+fn main() {
+    var f: () => Void = main;
+    f();
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("'main' is the entry point and cannot be used as a value"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3007]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn runs_file_based_examples() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/vl")
