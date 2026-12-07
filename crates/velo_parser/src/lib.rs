@@ -379,13 +379,40 @@ impl Parser {
 
     fn parse_for(&mut self, label: Option<String>) -> Result<Stmt, ParseError> {
         let kw = self.consume(&TokenKind::For, "expected 'for'")?;
-        let name = self.consume_ident("expected loop variable name")?;
+        let bindings = if self.match_kind(&TokenKind::LParen) {
+            let mut names = Vec::new();
+            if !self.check(&TokenKind::RParen) {
+                loop {
+                    names.push(
+                        self.consume_ident("expected loop variable name")?
+                            .lexeme
+                            .clone(),
+                    );
+                    if !self.match_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                    if self.check(&TokenKind::RParen) {
+                        break;
+                    }
+                }
+            }
+            self.consume(&TokenKind::RParen, "expected ')' after loop variables")?;
+            names
+        } else {
+            vec![self
+                .consume_ident("expected loop variable name")?
+                .lexeme
+                .clone()]
+        };
+        if bindings.is_empty() {
+            return Err(self.err_at(&kw, "for-in requires at least one loop variable"));
+        }
         self.consume(&TokenKind::In, "expected 'in' after loop variable")?;
         let iterable = self.parse_expression()?;
         let body = self.parse_block()?;
         Ok(Stmt::ForIn {
             label,
-            name: name.lexeme.clone(),
+            bindings,
             iterable,
             body,
             span: span_of(&kw),

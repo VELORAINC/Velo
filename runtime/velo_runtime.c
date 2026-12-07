@@ -103,6 +103,42 @@ bool velo_string_eq(velo_string a, velo_string b) {
     return memcmp(a.data, b.data, (size_t)a.len) == 0;
 }
 
+// Decodes the next UTF-8 scalar starting at *cursor and advances the cursor.
+// Malformed sequences yield U+FFFD and advance one byte.
+int32_t velo_string_next_char(velo_string s, int64_t* cursor) {
+    int64_t i = *cursor;
+    if (i < 0 || i >= s.len) {
+        return 0;
+    }
+    const unsigned char* data = (const unsigned char*)s.data;
+    unsigned char c = data[i];
+    int32_t cp;
+    int64_t advance;
+    if (c < 0x80) {
+        cp = (int32_t)c;
+        advance = 1;
+    } else if ((c & 0xE0) == 0xC0 && i + 1 < s.len) {
+        cp = ((int32_t)(c & 0x1F) << 6) | (int32_t)(data[i + 1] & 0x3F);
+        advance = 2;
+    } else if ((c & 0xF0) == 0xE0 && i + 2 < s.len) {
+        cp = ((int32_t)(c & 0x0F) << 12)
+            | ((int32_t)(data[i + 1] & 0x3F) << 6)
+            | (int32_t)(data[i + 2] & 0x3F);
+        advance = 3;
+    } else if ((c & 0xF8) == 0xF0 && i + 3 < s.len) {
+        cp = ((int32_t)(c & 0x07) << 18)
+            | ((int32_t)(data[i + 1] & 0x3F) << 12)
+            | ((int32_t)(data[i + 2] & 0x3F) << 6)
+            | (int32_t)(data[i + 3] & 0x3F);
+        advance = 4;
+    } else {
+        cp = 0xFFFD;
+        advance = 1;
+    }
+    *cursor = i + advance;
+    return cp;
+}
+
 void velo_panic_div_zero(void) {
     fprintf(stderr, "runtime error: division by zero\n");
     exit(1);

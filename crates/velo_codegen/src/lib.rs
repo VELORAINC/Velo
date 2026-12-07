@@ -85,6 +85,11 @@ impl Codegen {
         writeln!(pre, "declare void @velo_show_optional_bool(i1, i1)").unwrap();
         writeln!(pre, "declare void @velo_show_optional_string(i1, %velo_string)").unwrap();
         writeln!(pre, "declare i1 @velo_string_eq(%velo_string, %velo_string)").unwrap();
+        writeln!(
+            pre,
+            "declare i32 @velo_string_next_char(%velo_string, i64*)"
+        )
+        .unwrap();
         writeln!(pre, "declare void @velo_panic_div_zero()").unwrap();
         writeln!(pre, "declare void @velo_panic_nil_unwrap()").unwrap();
         writeln!(pre).unwrap();
@@ -546,12 +551,29 @@ impl Codegen {
             }
             TypedStmt::ForIn {
                 label,
-                name,
-                ty,
+                bindings,
+                binding_tys,
                 iterable,
                 body,
                 ..
             } => {
+                if matches!(iterable.ty, Type::Dictionary(_, _)) {
+                    return self.emit_map_for_in(
+                        label, bindings, binding_tys, iterable, body, ret_ty, is_main, out,
+                    );
+                }
+                if matches!(iterable.ty, Type::String) {
+                    return self.emit_string_for_in(
+                        label, bindings, binding_tys, iterable, body, ret_ty, is_main, out,
+                    );
+                }
+
+                let name = bindings.first().ok_or_else(|| {
+                    CodegenError::Message("for-in requires a loop variable".into())
+                })?;
+                let ty = binding_tys.first().ok_or_else(|| {
+                    CodegenError::Message("for-in is missing a binding type".into())
+                })?;
                 let id = self.loop_count;
                 self.loop_count += 1;
                 let cond_l = format!("forcond{id}");
@@ -2034,6 +2056,306 @@ impl Codegen {
                 ty
             ))),
         }
+    }
+
+    /// Byte size of a type as an i64 SSA value.
+    fn emit_type_size(&mut self, ty: &Type, out: &mut String) -> String {
+        let llty = llvm_type(ty);
+        let gep = self.fresh("%typesize_gep");
+        writeln!(
+            out,
+            "  {} = getelementptr {}, {}* null, i64 1",
+            gep, llty, llty
+        )
+        .unwrap();
+        let size = self.fresh("%typesize");
+        writeln!(out, "  {} = ptrtoint {}* {} to i64", size, llty, gep).unwrap();
+        size
+    }
+
+    fn emit_map_for_in(
+        &mut self,
+        label: &Option<String>,
+        bindings: &[String],
+        binding_tys: &[Type],
+        iterable: &TypedExpr,
+        body: &TypedBlock,
+        ret_ty: &Type,
+        is_main: bool,
+        out: &mut String,
+    ) -> Result<bool, CodegenError> {
+        let (key_ty, val_ty) = match &iterable.ty {
+            Type::Dictionary(key, value) => (key.as_ref().clone(), value.as_ref().clone()),
+            other => {
+                return Err(CodegenError::Message(format!(
+                    "map iteration requires a Map, found '{}'",
+                    other
+                )))
+            }
+        };
+
+        let id = self.loop_count;
+        self.loop_count += 1;
+        let cond_l = format!("mapcond{id}");
+        let body_l = format!("mapbody{id}");
+        let inc_l = format!("mapinc{id}");
+        let end_l = format!("mapend{id}");
+
+        let map_val = self.emit_expr(iterable, out)?;
+        let map_ptr = self.fresh("%formap");
+        writeln!(out, "  {} = alloca %velo_map", map_ptr).unwrap();
+        writeln!(
+            out,
+            "  store %velo_map {}, %velo_map* {}",
+            map_val, map_ptr
+        )
+        .unwrap();
+
+        let current_ptr = self.fresh("%mapcur_ptr");
+        writeln!(out, "  {} = alloca i64", current_ptr).unwrap();
+        writeln!(out, "  store i64 0, i64* {}", current_ptr).unwrap();
+
+        let key_size = self.emit_type_size(&key_ty, out);
+
+        self.scopes.push(HashMap::new());
+        let mut slots = Vec::new();
+        for (name, ty) in bindings.iter().zip(binding_tys.iter()) {
+            let ptr = self.fresh("%forvar");
+            writeln!(out, "  {} = alloca {}", ptr, llvm_type(ty)).unwrap();
+            self.declare(
+                name.clone(),
+                VarInfo {
+                    ptr: ptr.clone(),
+                    ty: ty.clone(),
+                },
+            );
+            slots.push(ptr);
+        }
+
+        writeln!(out, "  br label %{}", cond_l).unwrap();
+        writeln!(out, "{}:", cond_l).unwrap();
+        let current = self.fresh("%mapcur");
+        writeln!(out, "  {} = load i64, i64* {}", current, current_ptr).unwrap();
+        let len = self.fresh("%maplen");
+        writeln!(
+            out,
+            "  {} = call i64 @velo_map_len(%velo_map* {})",
+            len, map_ptr
+        )
+        .unwrap();
+        let in_range = self.fresh("%mapin");
+        writeln!(
+            out,
+            "  {} = icmp slt i64 {}, {}",
+            in_range, current, len
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "  br i1 {}, label %{}, label %{}",
+            in_range, body_l, end_l
+        )
+        .unwrap();
+
+        writeln!(out, "{}:", body_l).unwrap();
+        let key_ptr = self.fresh("%mapkeyptr");
+        writeln!(
+            out,
+            "  {} = call i8* @velo_map_entry_key(%velo_map* {}, i64 {})",
+            key_ptr, map_ptr, current
+        )
+        .unwrap();
+        let val_ptr = self.fresh("%mapvalptr");
+        writeln!(
+            out,
+            "  {} = call i8* @velo_map_entry_val(%velo_map* {}, i64 {}, i64 {})",
+            val_ptr, map_ptr, current, key_size
+        )
+        .unwrap();
+
+        let key_ll = llvm_type(&key_ty);
+        let key_typed = self.fresh("%mapkeytyped");
+        writeln!(out, "  {} = bitcast i8* {} to {}*", key_typed, key_ptr, key_ll).unwrap();
+        let key_val = self.fresh("%mapkey");
+        writeln!(
+            out,
+            "  {} = load {}, {}* {}",
+            key_val, key_ll, key_ll, key_typed
+        )
+        .unwrap();
+
+        let val_ll = llvm_type(&val_ty);
+        let val_typed = self.fresh("%mapvaltyped");
+        writeln!(out, "  {} = bitcast i8* {} to {}*", val_typed, val_ptr, val_ll).unwrap();
+        let val_val = self.fresh("%mapval");
+        writeln!(
+            out,
+            "  {} = load {}, {}* {}",
+            val_val, val_ll, val_ll, val_typed
+        )
+        .unwrap();
+
+        if bindings.len() == 2 {
+            writeln!(
+                out,
+                "  store {} {}, {}* {}",
+                key_ll, key_val, key_ll, slots[0]
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "  store {} {}, {}* {}",
+                val_ll, val_val, val_ll, slots[1]
+            )
+            .unwrap();
+        } else {
+            let pair_ty = Type::Tuple(vec![key_ty.clone(), val_ty.clone()]);
+            let pair_ll = llvm_type(&pair_ty);
+            let pair0 = self.fresh("%forpair");
+            writeln!(
+                out,
+                "  {} = insertvalue {} undef, {} {}, 0",
+                pair0, pair_ll, key_ll, key_val
+            )
+            .unwrap();
+            let pair1 = self.fresh("%forpair");
+            writeln!(
+                out,
+                "  {} = insertvalue {} {}, {} {}, 1",
+                pair1, pair_ll, pair0, val_ll, val_val
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "  store {} {}, {}* {}",
+                pair_ll, pair1, pair_ll, slots[0]
+            )
+            .unwrap();
+        }
+
+        self.control_stack.push(ControlFrame {
+            label: label.clone(),
+            break_target: end_l.clone(),
+            continue_target: Some(inc_l.clone()),
+        });
+        let body_term = self.emit_block(body, out, ret_ty, is_main);
+        self.control_stack.pop();
+        let body_term = body_term?;
+        if !body_term {
+            writeln!(out, "  br label %{}", inc_l).unwrap();
+        }
+
+        writeln!(out, "{}:", inc_l).unwrap();
+        let next = self.fresh("%mapnext");
+        writeln!(out, "  {} = add i64 {}, 1", next, current).unwrap();
+        writeln!(out, "  store i64 {}, i64* {}", next, current_ptr).unwrap();
+        writeln!(out, "  br label %{}", cond_l).unwrap();
+
+        writeln!(out, "{}:", end_l).unwrap();
+        self.scopes.pop();
+        Ok(false)
+    }
+
+    fn emit_string_for_in(
+        &mut self,
+        label: &Option<String>,
+        bindings: &[String],
+        binding_tys: &[Type],
+        iterable: &TypedExpr,
+        body: &TypedBlock,
+        ret_ty: &Type,
+        is_main: bool,
+        out: &mut String,
+    ) -> Result<bool, CodegenError> {
+        let name = bindings.first().ok_or_else(|| {
+            CodegenError::Message("a String loop requires a loop variable".into())
+        })?;
+        let ty = binding_tys.first().ok_or_else(|| {
+            CodegenError::Message("a String loop is missing a binding type".into())
+        })?;
+
+        let id = self.loop_count;
+        self.loop_count += 1;
+        let cond_l = format!("strcond{id}");
+        let body_l = format!("strbody{id}");
+        let inc_l = format!("strinc{id}");
+        let end_l = format!("strend{id}");
+
+        let string_val = self.emit_expr(iterable, out)?;
+        let string_ptr = self.fresh("%forstr");
+        writeln!(out, "  {} = alloca %velo_string", string_ptr).unwrap();
+        writeln!(
+            out,
+            "  store %velo_string {}, %velo_string* {}",
+            string_val, string_ptr
+        )
+        .unwrap();
+
+        let cursor_ptr = self.fresh("%strcursor_ptr");
+        writeln!(out, "  {} = alloca i64", cursor_ptr).unwrap();
+        writeln!(out, "  store i64 0, i64* {}", cursor_ptr).unwrap();
+
+        self.scopes.push(HashMap::new());
+        let slot = self.fresh("%forvar");
+        writeln!(out, "  {} = alloca {}", slot, llvm_type(ty)).unwrap();
+        self.declare(
+            name.clone(),
+            VarInfo {
+                ptr: slot.clone(),
+                ty: ty.clone(),
+            },
+        );
+
+        writeln!(out, "  br label %{}", cond_l).unwrap();
+        writeln!(out, "{}:", cond_l).unwrap();
+        let cursor = self.fresh("%strcursor");
+        writeln!(out, "  {} = load i64, i64* {}", cursor, cursor_ptr).unwrap();
+        let string = self.fresh("%strval");
+        writeln!(out, "  {} = load %velo_string, %velo_string* {}", string, string_ptr).unwrap();
+        let len = self.fresh("%strlen");
+        writeln!(out, "  {} = extractvalue %velo_string {}, 1", len, string).unwrap();
+        let in_range = self.fresh("%strin");
+        writeln!(
+            out,
+            "  {} = icmp slt i64 {}, {}",
+            in_range, cursor, len
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "  br i1 {}, label %{}, label %{}",
+            in_range, body_l, end_l
+        )
+        .unwrap();
+
+        writeln!(out, "{}:", body_l).unwrap();
+        let ch = self.fresh("%strchar");
+        writeln!(
+            out,
+            "  {} = call i32 @velo_string_next_char(%velo_string {}, i64* {})",
+            ch, string, cursor_ptr
+        )
+        .unwrap();
+        writeln!(out, "  store i32 {}, i32* {}", ch, slot).unwrap();
+
+        self.control_stack.push(ControlFrame {
+            label: label.clone(),
+            break_target: end_l.clone(),
+            continue_target: Some(inc_l.clone()),
+        });
+        let body_term = self.emit_block(body, out, ret_ty, is_main);
+        self.control_stack.pop();
+        let body_term = body_term?;
+        if !body_term {
+            writeln!(out, "  br label %{}", inc_l).unwrap();
+        }
+
+        writeln!(out, "{}:", inc_l).unwrap();
+        writeln!(out, "  br label %{}", cond_l).unwrap();
+
+        writeln!(out, "{}:", end_l).unwrap();
+        self.scopes.pop();
+        Ok(false)
     }
 
     fn resolve_break(&self, label: &Option<String>) -> Result<String, CodegenError> {

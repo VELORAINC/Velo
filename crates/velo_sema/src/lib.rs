@@ -177,11 +177,31 @@ impl Analyzer {
         sym: Symbol,
         span: Span,
     ) -> Result<TypedBlock, SemaError> {
+        self.check_block_with_bindings(block, &[(name.to_string(), sym)], span)
+    }
+
+    fn check_block_with_bindings(
+        &mut self,
+        block: &Block,
+        bindings: &[(String, Symbol)],
+        span: Span,
+    ) -> Result<TypedBlock, SemaError> {
         self.push_scope();
-        self.declare(name, sym, span)?;
+        for (name, sym) in bindings {
+            if let Err(e) = self.declare(name, sym.clone(), span) {
+                self.pop_scope();
+                return Err(e);
+            }
+        }
         let mut statements = Vec::new();
         for s in &block.statements {
-            statements.push(self.check_stmt(s)?);
+            match self.check_stmt(s) {
+                Ok(stmt) => statements.push(stmt),
+                Err(e) => {
+                    self.pop_scope();
+                    return Err(e);
+                }
+            }
         }
         self.pop_scope();
         Ok(TypedBlock {
@@ -486,43 +506,83 @@ impl Analyzer {
             }
             Stmt::ForIn {
                 label,
-                name,
+                bindings,
                 iterable,
                 body,
                 span,
             } => {
                 let iterable = self.check_expr(iterable)?;
-                let element_ty = match &iterable.ty {
-                    Type::Range(inner) if inner.as_ref() == &Type::Int => Type::Int,
-                    Type::Array(elem) => elem.as_ref().clone(),
+                let binding_tys = match &iterable.ty {
+                    Type::Range(inner) if inner.as_ref() == &Type::Int => {
+                        if bindings.len() != 1 {
+                            return Err(err_code(
+                                *span,
+                                "a range loop binds exactly one variable",
+                                "E3015",
+                            ));
+                        }
+                        vec![Type::Int]
+                    }
+                    Type::Array(elem) => {
+                        if bindings.len() != 1 {
+                            return Err(err_code(
+                                *span,
+                                "a List loop binds exactly one variable",
+                                "E3015",
+                            ));
+                        }
+                        vec![elem.as_ref().clone()]
+                    }
+                    Type::String => {
+                        if bindings.len() != 1 {
+                            return Err(err_code(
+                                *span,
+                                "a String loop binds exactly one Character",
+                                "E3015",
+                            ));
+                        }
+                        vec![Type::Character]
+                    }
+                    Type::Dictionary(key, value) => match bindings.len() {
+                        2 => vec![key.as_ref().clone(), value.as_ref().clone()],
+                        1 => vec![Type::Tuple(vec![
+                            key.as_ref().clone(),
+                            value.as_ref().clone(),
+                        ])],
+                        _ => {
+                            return Err(err_code(
+                                *span,
+                                "a Map loop binds either one tuple or two variables, e.g. for (key, value) in map",
+                                "E3015",
+                            ))
+                        }
+                    },
                     other => {
                         return Err(err_code(
                             *span,
                             format!(
-                                "'for-in' requires a range of Int or a List, found '{}'",
+                                "'for-in' requires a range of Int, a List, a Map, or a String, found '{}'",
                                 other
                             ),
                             "E3015",
                         ))
                     }
                 };
+                let symbols: Vec<(String, Symbol)> = bindings
+                    .iter()
+                    .cloned()
+                    .zip(binding_tys.iter().cloned())
+                    .map(|(name, ty)| (name, Symbol { ty, mutable: false }))
+                    .collect();
                 self.loop_depth += 1;
                 self.push_label(label, true);
-                let body = self.check_block_with_binding(
-                    body,
-                    name,
-                    Symbol {
-                        ty: element_ty.clone(),
-                        mutable: false,
-                    },
-                    *span,
-                );
+                let body = self.check_block_with_bindings(body, &symbols, *span);
                 self.pop_label(label);
                 self.loop_depth -= 1;
                 Ok(TypedStmt::ForIn {
                     label: label.clone(),
-                    name: name.clone(),
-                    ty: element_ty,
+                    bindings: bindings.clone(),
+                    binding_tys,
                     iterable,
                     body: body?,
                     span: *span,

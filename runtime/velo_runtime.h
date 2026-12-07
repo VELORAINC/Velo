@@ -32,6 +32,7 @@ void velo_show_optional_float(bool has, float value);
 void velo_show_optional_bool(bool has, bool value);
 void velo_show_optional_string(bool has, velo_string value);
 bool velo_string_eq(velo_string a, velo_string b);
+int32_t velo_string_next_char(velo_string s, int64_t* cursor);
 void velo_panic_div_zero(void);
 void velo_panic_nil_unwrap(void);
 

@@ -269,7 +269,7 @@ pub enum Stmt {
     },
     ForIn {
         label: Option<String>,
-        name: String,
+        bindings: Vec<String>,
         iterable: Expr,
         body: Block,
         span: Span,
@@ -528,8 +528,8 @@ pub enum TypedStmt {
     },
     ForIn {
         label: Option<String>,
-        name: String,
-        ty: Type,
+        bindings: Vec<String>,
+        binding_tys: Vec<Type>,
         iterable: TypedExpr,
         body: TypedBlock,
         span: Span,

@@ -840,6 +840,106 @@ fn main() {
 }
 
 #[test]
+fn supports_map_iteration() {
+    let dir = tmp_dir("map-iteration");
+    let file = write_vl(
+        &dir,
+        "map.vl",
+        r#"
+fn main() {
+    var ages: Map[String, Int] = ["ana": 30, "luis": 25];
+    var total = 0;
+    for (name, age) in ages {
+        total = total + age;
+        show("{name}:{age}");
+    }
+    show(total);
+
+    for entry in ages {
+        show("{entry.0}={entry.1}");
+    }
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "ana:30\nluis:25\n55\nana=30\nluis=25\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_string_iteration() {
+    let dir = tmp_dir("string-iteration");
+    let file = write_vl(
+        &dir,
+        "string.vl",
+        r#"
+fn main() {
+    var out = "";
+    for c in "hola" {
+        out = out + String(c);
+    }
+    show(out);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hola\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_string_iteration_with_two_bindings() {
+    let dir = tmp_dir("string-bindings");
+    let file = write_vl(
+        &dir,
+        "string.vl",
+        r#"
+fn main() {
+    for (a, b) in "hola" {
+        show(a);
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("a String loop binds exactly one Character"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3015]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_map_iteration_with_three_bindings() {
+    let dir = tmp_dir("map-bindings");
+    let file = write_vl(
+        &dir,
+        "map.vl",
+        r#"
+fn main() {
+    var ages: Map[String, Int] = ["ana": 30];
+    for (a, b, c) in ages {
+        show(a);
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("binds either one tuple or two variables"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3015]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn rejects_non_exhaustive_match() {
     let dir = tmp_dir("match-exhaustive");
     let file = write_vl(

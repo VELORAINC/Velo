@@ -1,0 +1,37 @@
+fn main() {
+    var ages: Map[String, Int] = ["ana": 30, "luis": 25, "sol": 41];
+
+    var total = 0;
+    var names = "";
+    for (name, age) in ages {
+        total = total + age;
+        names = names + name;
+    }
+    show(total);
+    show(names);
+
+    for entry in ages {
+        show("{entry.0}:{entry.1}");
+    }
+
+    var nums: Map[Int, Bool] = [1: true, 2: false];
+    for (key, value) in nums {
+        show("{key}:{value}");
+    }
+
+    var first = "";
+    for (name, age) in ages {
+        if age < 30 {
+            continue;
+        }
+        first = name;
+        break;
+    }
+    show(first);
+
+    var empty: Map[String, Int] = [:];
+    for (key, value) in empty {
+        show("nunca");
+    }
+    show("fin");
+}
