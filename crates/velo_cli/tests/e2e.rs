@@ -1042,8 +1042,13 @@ fn runs_file_based_examples() {
     files.sort();
     assert!(!files.is_empty(), "no .vl examples found in tests/vl");
 
+    let expected_dir = dir.join("expected");
     for file in files {
-        let expected_path = file.with_extension("out");
+        let stem = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .expect("example file name");
+        let expected_path = expected_dir.join(format!("{stem}.out"));
         let expected = fs::read_to_string(&expected_path).unwrap_or_else(|e| {
             panic!("missing expected output {}: {e}", expected_path.display())
         });
