@@ -14,10 +14,21 @@ pub struct Codegen {
     str_consts: Vec<(String, String)>, // name, value
     str_count: usize,
     loop_count: usize,
+    match_count: usize,
     if_count: usize,
     scopes: Vec<HashMap<String, VarInfo>>,
     functions: HashMap<String, TypedFunction>,
-    loop_stack: Vec<(String, String)>,
+    /// Enclosing loops and matches, used by `break`/`continue` and labels.
+    control_stack: Vec<ControlFrame>,
+    /// For each enclosing match arm, the body label reached by `fallthrough`.
+    fallthrough_stack: Vec<Option<String>>,
+}
+
+#[derive(Clone)]
+struct ControlFrame {
+    label: Option<String>,
+    break_target: String,
+    continue_target: Option<String>,
 }
 
 #[derive(Clone)]
@@ -33,10 +44,12 @@ impl Codegen {
             str_consts: Vec::new(),
             str_count: 0,
             loop_count: 0,
+            match_count: 0,
             if_count: 0,
             scopes: Vec::new(),
             functions: HashMap::new(),
-            loop_stack: Vec::new(),
+            control_stack: Vec::new(),
+            fallthrough_stack: Vec::new(),
         }
     }
 
@@ -137,6 +150,8 @@ impl Codegen {
     ) -> Result<(), CodegenError> {
         self.scopes.clear();
         self.scopes.push(HashMap::new());
+        self.control_stack.clear();
+        self.fallthrough_stack.clear();
         self.tmp = 0;
 
         let is_main = f.name == "main";
@@ -459,7 +474,12 @@ impl Codegen {
                     Ok(true)
                 }
             }
-            TypedStmt::While { cond, body, .. } => {
+            TypedStmt::While {
+                label,
+                cond,
+                body,
+                ..
+            } => {
                 let id = self.loop_count;
                 self.loop_count += 1;
                 let cond_l = format!("loopcond{id}");
@@ -475,10 +495,13 @@ impl Codegen {
                 )
                 .unwrap();
                 writeln!(out, "{}:", body_l).unwrap();
-                self.loop_stack
-                    .push((end_l.clone(), cond_l.clone()));
+                self.control_stack.push(ControlFrame {
+                    label: label.clone(),
+                    break_target: end_l.clone(),
+                    continue_target: Some(cond_l.clone()),
+                });
                 let body_term = self.emit_block(body, out, ret_ty, is_main);
-                self.loop_stack.pop();
+                self.control_stack.pop();
                 let body_term = body_term?;
                 if !body_term {
                     writeln!(out, "  br label %{}", cond_l).unwrap();
@@ -486,7 +509,43 @@ impl Codegen {
                 writeln!(out, "{}:", end_l).unwrap();
                 Ok(false)
             }
+            TypedStmt::RepeatWhile {
+                label,
+                body,
+                cond,
+                ..
+            } => {
+                let id = self.loop_count;
+                self.loop_count += 1;
+                let body_l = format!("repeatbody{id}");
+                let cond_l = format!("repeatcond{id}");
+                let end_l = format!("repeatend{id}");
+                writeln!(out, "  br label %{}", body_l).unwrap();
+                writeln!(out, "{}:", body_l).unwrap();
+                self.control_stack.push(ControlFrame {
+                    label: label.clone(),
+                    break_target: end_l.clone(),
+                    continue_target: Some(cond_l.clone()),
+                });
+                let body_term = self.emit_block(body, out, ret_ty, is_main);
+                self.control_stack.pop();
+                let body_term = body_term?;
+                if !body_term {
+                    writeln!(out, "  br label %{}", cond_l).unwrap();
+                }
+                writeln!(out, "{}:", cond_l).unwrap();
+                let cond_val = self.emit_expr(cond, out)?;
+                writeln!(
+                    out,
+                    "  br i1 {}, label %{}, label %{}",
+                    cond_val, body_l, end_l
+                )
+                .unwrap();
+                writeln!(out, "{}:", end_l).unwrap();
+                Ok(false)
+            }
             TypedStmt::ForIn {
+                label,
                 name,
                 ty,
                 iterable,
@@ -605,10 +664,13 @@ impl Codegen {
                     writeln!(out, "  store i64 {}, i64* {}", current, ptr).unwrap();
                 }
 
-                self.loop_stack
-                    .push((end_l.clone(), inc_l.clone()));
+                self.control_stack.push(ControlFrame {
+                    label: label.clone(),
+                    break_target: end_l.clone(),
+                    continue_target: Some(inc_l.clone()),
+                });
                 let body_term = self.emit_block(body, out, ret_ty, is_main);
-                self.loop_stack.pop();
+                self.control_stack.pop();
                 let body_term = body_term?;
                 if !body_term {
                     writeln!(out, "  br label %{}", inc_l).unwrap();
@@ -624,21 +686,108 @@ impl Codegen {
                 self.scopes.pop();
                 Ok(false)
             }
-            TypedStmt::Break(_) => {
-                let target = self
-                    .loop_stack
-                    .last()
-                    .map(|(end, _)| end.clone())
-                    .ok_or_else(|| CodegenError::Message("'break' outside of a loop".into()))?;
+            TypedStmt::Match {
+                label,
+                subject,
+                arms,
+                ..
+            } => {
+                let subject_val = self.emit_expr(subject, out)?;
+                let subject_ty = subject.ty.clone();
+                let id = self.match_count;
+                self.match_count += 1;
+                let end_l = format!("matchend{id}");
+                let body_labels: Vec<String> = (0..arms.len())
+                    .map(|i| format!("matcharm{id}_{i}"))
+                    .collect();
+                let check_labels: Vec<String> = (0..arms.len())
+                    .map(|i| format!("matchcheck{id}_{i}"))
+                    .collect();
+
+                for (i, arm) in arms.iter().enumerate() {
+                    let next = if i + 1 < arms.len() {
+                        check_labels[i + 1].clone()
+                    } else {
+                        end_l.clone()
+                    };
+                    if i > 0 {
+                        writeln!(out, "{}:", check_labels[i]).unwrap();
+                    }
+                    if arm.is_default {
+                        writeln!(out, "  br label %{}", body_labels[i]).unwrap();
+                        continue;
+                    }
+
+                    let mut conditions = Vec::new();
+                    let mut always = false;
+                    for pattern in &arm.patterns {
+                        match self.emit_pattern_test(pattern, &subject_val, &subject_ty, out)? {
+                            None => {
+                                always = true;
+                                break;
+                            }
+                            Some(cond) => conditions.push(cond),
+                        }
+                    }
+
+                    if always {
+                        writeln!(out, "  br label %{}", body_labels[i]).unwrap();
+                    } else if conditions.is_empty() {
+                        writeln!(out, "  br label %{}", next).unwrap();
+                    } else {
+                        let mut combined = conditions[0].clone();
+                        for cond in &conditions[1..] {
+                            let dst = self.fresh("%matchor");
+                            writeln!(out, "  {} = or i1 {}, {}", dst, combined, cond).unwrap();
+                            combined = dst;
+                        }
+                        writeln!(
+                            out,
+                            "  br i1 {}, label %{}, label %{}",
+                            combined, body_labels[i], next
+                        )
+                        .unwrap();
+                    }
+                }
+
+                for (i, arm) in arms.iter().enumerate() {
+                    writeln!(out, "{}:", body_labels[i]).unwrap();
+                    let fall_target = body_labels.get(i + 1).cloned();
+                    self.fallthrough_stack.push(fall_target);
+                    self.control_stack.push(ControlFrame {
+                        label: label.clone(),
+                        break_target: end_l.clone(),
+                        continue_target: None,
+                    });
+                    let body_term = self.emit_block(&arm.body, out, ret_ty, is_main);
+                    self.control_stack.pop();
+                    self.fallthrough_stack.pop();
+                    let body_term = body_term?;
+                    if !body_term {
+                        writeln!(out, "  br label %{}", end_l).unwrap();
+                    }
+                }
+
+                writeln!(out, "{}:", end_l).unwrap();
+                Ok(false)
+            }
+            TypedStmt::Break { label, .. } => {
+                let target = self.resolve_break(label)?;
                 writeln!(out, "  br label %{}", target).unwrap();
                 Ok(true)
             }
-            TypedStmt::Continue(_) => {
-                let target = self
-                    .loop_stack
-                    .last()
-                    .map(|(_, cont)| cont.clone())
-                    .ok_or_else(|| CodegenError::Message("'continue' outside of a loop".into()))?;
+            TypedStmt::Continue { label, .. } => {
+                let target = self.resolve_continue(label)?;
+                writeln!(out, "  br label %{}", target).unwrap();
+                Ok(true)
+            }
+            TypedStmt::Fallthrough(span) => {
+                let target = self.fallthrough_stack.last().cloned().flatten().ok_or_else(|| {
+                    CodegenError::Message(format!(
+                        "line {}: 'fallthrough' cannot be used in the last match arm",
+                        span.line
+                    ))
+                })?;
                 writeln!(out, "  br label %{}", target).unwrap();
                 Ok(true)
             }
@@ -1884,6 +2033,143 @@ impl Codegen {
                 "cannot compare values of type '{}'",
                 ty
             ))),
+        }
+    }
+
+    fn resolve_break(&self, label: &Option<String>) -> Result<String, CodegenError> {
+        if let Some(name) = label {
+            for frame in self.control_stack.iter().rev() {
+                if frame.label.as_deref() == Some(name.as_str()) {
+                    return Ok(frame.break_target.clone());
+                }
+            }
+            Err(CodegenError::Message(format!(
+                "no enclosing loop or match labeled '{}'",
+                name
+            )))
+        } else {
+            self.control_stack
+                .last()
+                .map(|frame| frame.break_target.clone())
+                .ok_or_else(|| {
+                    CodegenError::Message("'break' outside of a loop or match".into())
+                })
+        }
+    }
+
+    fn resolve_continue(&self, label: &Option<String>) -> Result<String, CodegenError> {
+        if let Some(name) = label {
+            for frame in self.control_stack.iter().rev() {
+                if frame.label.as_deref() == Some(name.as_str()) {
+                    return frame.continue_target.clone().ok_or_else(|| {
+                        CodegenError::Message(format!(
+                            "'continue' target '{}' is not a loop",
+                            name
+                        ))
+                    });
+                }
+            }
+            Err(CodegenError::Message(format!(
+                "no enclosing loop labeled '{}'",
+                name
+            )))
+        } else {
+            for frame in self.control_stack.iter().rev() {
+                if let Some(target) = &frame.continue_target {
+                    return Ok(target.clone());
+                }
+            }
+            Err(CodegenError::Message(
+                "'continue' outside of a loop".into(),
+            ))
+        }
+    }
+
+    /// Emits the test for one `when` pattern against `subject`. Returns
+    /// `None` when the pattern always matches (wildcard).
+    fn emit_pattern_test(
+        &mut self,
+        pattern: &TypedPattern,
+        subject: &str,
+        subject_ty: &Type,
+        out: &mut String,
+    ) -> Result<Option<String>, CodegenError> {
+        match pattern {
+            TypedPattern::Wildcard => Ok(None),
+            TypedPattern::Nil => {
+                let agg = llvm_type(subject_ty);
+                let has = self.fresh("%nilhas");
+                writeln!(out, "  {} = extractvalue {} {}, 0", has, agg, subject).unwrap();
+                let is_nil = self.fresh("%isnil");
+                writeln!(out, "  {} = xor i1 {}, 1", is_nil, has).unwrap();
+                Ok(Some(is_nil))
+            }
+            TypedPattern::Tuple(patterns) => {
+                let elements = match subject_ty {
+                    Type::Tuple(items) => items.clone(),
+                    other => {
+                        return Err(CodegenError::Message(format!(
+                            "tuple pattern applied to '{}'",
+                            other
+                        )))
+                    }
+                };
+                let agg = llvm_type(subject_ty);
+                let mut acc: Option<String> = None;
+                for (index, pattern) in patterns.iter().enumerate() {
+                    let elem_ty = elements.get(index).cloned().unwrap_or(Type::Void);
+                    let elem = self.fresh("%patelem");
+                    writeln!(
+                        out,
+                        "  {} = extractvalue {} {}, {}",
+                        elem, agg, subject, index
+                    )
+                    .unwrap();
+                    if let Some(cond) = self.emit_pattern_test(pattern, &elem, &elem_ty, out)? {
+                        acc = Some(match acc {
+                            None => cond,
+                            Some(prev) => {
+                                let dst = self.fresh("%patand");
+                                writeln!(out, "  {} = and i1 {}, {}", dst, prev, cond).unwrap();
+                                dst
+                            }
+                        });
+                    }
+                }
+                Ok(acc)
+            }
+            TypedPattern::Value(expr) => {
+                if let TypedExprKind::Range {
+                    start,
+                    end,
+                    inclusive,
+                } = &expr.kind
+                {
+                    let start_val = self.emit_expr(start, out)?;
+                    let end_val = self.emit_expr(end, out)?;
+                    let lower = self.fresh("%patlo");
+                    writeln!(
+                        out,
+                        "  {} = icmp sge i64 {}, {}",
+                        lower, subject, start_val
+                    )
+                    .unwrap();
+                    let upper = self.fresh("%pathi");
+                    let pred = if *inclusive { "sle" } else { "slt" };
+                    writeln!(
+                        out,
+                        "  {} = icmp {} i64 {}, {}",
+                        upper, pred, subject, end_val
+                    )
+                    .unwrap();
+                    let dst = self.fresh("%patrange");
+                    writeln!(out, "  {} = and i1 {}, {}", dst, lower, upper).unwrap();
+                    return Ok(Some(dst));
+                }
+                let value = self.emit_expr(expr, out)?;
+                let eq = self.emit_value_eq(subject, &value, subject_ty, out)?;
+                Ok(Some(eq))
+            }
         }
     }
 

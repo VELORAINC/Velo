@@ -168,13 +168,37 @@ impl Parser {
     }
 
     fn parse_statement(&mut self) -> Result<Stmt, ParseError> {
+        // Labeled loop or match: `nombre: while ...`, `nombre: for ...`,
+        // `nombre: repeat ...`, or `nombre: match ...`.
+        if self.check(&TokenKind::Ident) && self.check_at(1, &TokenKind::Colon) {
+            let target = self.peek_at(2).kind.clone();
+            if matches!(
+                target,
+                TokenKind::While | TokenKind::For | TokenKind::Repeat | TokenKind::Match
+            ) {
+                let label_tok = self.advance().clone();
+                self.advance(); // ':'
+                let label = Some(label_tok.lexeme.clone());
+                return match self.peek().kind {
+                    TokenKind::While => self.parse_while(label),
+                    TokenKind::For => self.parse_for(label),
+                    TokenKind::Repeat => self.parse_repeat(label),
+                    TokenKind::Match => self.parse_match(label),
+                    _ => unreachable!(),
+                };
+            }
+        }
+
         if self.check(&TokenKind::Var) { return self.parse_decl(true); }
         if self.check(&TokenKind::Const) { return self.parse_decl(false); }
         if self.check(&TokenKind::If) { return self.parse_if(); }
-        if self.check(&TokenKind::While) { return self.parse_while(); }
-        if self.check(&TokenKind::For) { return self.parse_for(); }
+        if self.check(&TokenKind::While) { return self.parse_while(None); }
+        if self.check(&TokenKind::Repeat) { return self.parse_repeat(None); }
+        if self.check(&TokenKind::For) { return self.parse_for(None); }
+        if self.check(&TokenKind::Match) { return self.parse_match(None); }
         if self.check(&TokenKind::Break) { return self.parse_break(); }
         if self.check(&TokenKind::Continue) { return self.parse_continue(); }
+        if self.check(&TokenKind::Fallthrough) { return self.parse_fallthrough(); }
         if self.check(&TokenKind::Show) { return self.parse_show(); }
         if self.check(&TokenKind::Return) { return self.parse_return(); }
 
@@ -332,20 +356,35 @@ impl Parser {
         }
     }
 
-    fn parse_while(&mut self) -> Result<Stmt, ParseError> {
+    fn parse_while(&mut self, label: Option<String>) -> Result<Stmt, ParseError> {
         let kw = self.consume(&TokenKind::While, "expected 'while'")?;
         let cond = self.parse_expression()?;
         let body = self.parse_block()?;
-        Ok(Stmt::While { cond, body, span: span_of(&kw) })
+        Ok(Stmt::While { label, cond, body, span: span_of(&kw) })
     }
 
-    fn parse_for(&mut self) -> Result<Stmt, ParseError> {
+    fn parse_repeat(&mut self, label: Option<String>) -> Result<Stmt, ParseError> {
+        let kw = self.consume(&TokenKind::Repeat, "expected 'repeat'")?;
+        let body = self.parse_block()?;
+        self.consume(&TokenKind::While, "expected 'while' after 'repeat' block")?;
+        let cond = self.parse_expression()?;
+        self.consume(&TokenKind::Semicolon, "expected ';' after repeat-while")?;
+        Ok(Stmt::RepeatWhile {
+            label,
+            body,
+            cond,
+            span: span_of(&kw),
+        })
+    }
+
+    fn parse_for(&mut self, label: Option<String>) -> Result<Stmt, ParseError> {
         let kw = self.consume(&TokenKind::For, "expected 'for'")?;
         let name = self.consume_ident("expected loop variable name")?;
         self.consume(&TokenKind::In, "expected 'in' after loop variable")?;
         let iterable = self.parse_expression()?;
         let body = self.parse_block()?;
         Ok(Stmt::ForIn {
+            label,
             name: name.lexeme.clone(),
             iterable,
             body,
@@ -353,16 +392,137 @@ impl Parser {
         })
     }
 
+    fn parse_match(&mut self, label: Option<String>) -> Result<Stmt, ParseError> {
+        let kw = self.consume(&TokenKind::Match, "expected 'match'")?;
+        let subject = self.parse_expression()?;
+        self.consume(&TokenKind::LBrace, "expected '{' after match subject")?;
+
+        let mut arms = Vec::new();
+        let mut seen_default = false;
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            if self.match_kind(&TokenKind::Semicolon) {
+                continue;
+            }
+            let arm_tok = self.peek().clone();
+            if self.match_kind(&TokenKind::Default) {
+                if seen_default {
+                    return Err(self.err_at(&arm_tok, "duplicate 'default' arm"));
+                }
+                seen_default = true;
+                self.consume(&TokenKind::Colon, "expected ':' after 'default'")?;
+                let body = self.parse_match_arm_body()?;
+                arms.push(MatchArm {
+                    patterns: Vec::new(),
+                    is_default: true,
+                    body,
+                    span: span_of(&arm_tok),
+                });
+            } else if self.match_kind(&TokenKind::When) {
+                let mut patterns = Vec::new();
+                loop {
+                    patterns.push(self.parse_pattern()?);
+                    if !self.match_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.consume(&TokenKind::Colon, "expected ':' after 'when' patterns")?;
+                let body = self.parse_match_arm_body()?;
+                arms.push(MatchArm {
+                    patterns,
+                    is_default: false,
+                    body,
+                    span: span_of(&arm_tok),
+                });
+            } else {
+                return Err(self.err_here("expected 'when' or 'default' in match"));
+            }
+        }
+        self.consume(&TokenKind::RBrace, "expected '}' after match")?;
+
+        if arms.is_empty() {
+            return Err(self.err_at(&kw, "match requires at least one arm"));
+        }
+
+        Ok(Stmt::Match {
+            label,
+            subject,
+            arms,
+            span: span_of(&kw),
+        })
+    }
+
+    fn parse_match_arm_body(&mut self) -> Result<Block, ParseError> {
+        let start = self.peek().clone();
+        let mut statements = Vec::new();
+        while !self.check(&TokenKind::When)
+            && !self.check(&TokenKind::Default)
+            && !self.check(&TokenKind::RBrace)
+            && !self.check(&TokenKind::Eof)
+        {
+            if self.match_kind(&TokenKind::Semicolon) {
+                continue;
+            }
+            statements.push(self.parse_statement()?);
+        }
+        Ok(Block { statements, span: span_of(&start) })
+    }
+
+    fn parse_pattern(&mut self) -> Result<Pattern, ParseError> {
+        let tok = self.peek().clone();
+        if self.match_kind(&TokenKind::Underscore) {
+            return Ok(Pattern::Wildcard(span_of(&tok)));
+        }
+        if self.check(&TokenKind::Nil) {
+            self.advance();
+            return Ok(Pattern::Nil(span_of(&tok)));
+        }
+        if self.check(&TokenKind::LParen) {
+            self.advance();
+            let mut items = Vec::new();
+            if !self.check(&TokenKind::RParen) {
+                loop {
+                    items.push(self.parse_pattern()?);
+                    if !self.match_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                    if self.check(&TokenKind::RParen) {
+                        break;
+                    }
+                }
+            }
+            self.consume(&TokenKind::RParen, "expected ')' after tuple pattern")?;
+            return Ok(Pattern::Tuple(items, span_of(&tok)));
+        }
+        let expr = self.parse_expression()?;
+        Ok(Pattern::Expr(expr))
+    }
+
     fn parse_break(&mut self) -> Result<Stmt, ParseError> {
         let kw = self.consume(&TokenKind::Break, "expected 'break'")?;
+        let label = if self.check(&TokenKind::Ident) {
+            Some(self.advance().lexeme.clone())
+        } else {
+            None
+        };
         self.consume(&TokenKind::Semicolon, "expected ';' after break")?;
-        Ok(Stmt::Break(span_of(&kw)))
+        Ok(Stmt::Break { label, span: span_of(&kw) })
     }
 
     fn parse_continue(&mut self) -> Result<Stmt, ParseError> {
         let kw = self.consume(&TokenKind::Continue, "expected 'continue'")?;
+        let label = if self.check(&TokenKind::Ident) {
+            Some(self.advance().lexeme.clone())
+        } else {
+            None
+        };
         self.consume(&TokenKind::Semicolon, "expected ';' after continue")?;
-        Ok(Stmt::Continue(span_of(&kw)))
+        Ok(Stmt::Continue { label, span: span_of(&kw) })
+    }
+
+    fn parse_fallthrough(&mut self) -> Result<Stmt, ParseError> {
+        let kw = self.consume(&TokenKind::Fallthrough, "expected 'fallthrough'")?;
+        self.consume(&TokenKind::Semicolon, "expected ';' after fallthrough")?;
+        Ok(Stmt::Fallthrough(span_of(&kw)))
     }
 
     fn parse_show(&mut self) -> Result<Stmt, ParseError> {
@@ -776,9 +936,13 @@ impl Parser {
     }
 
     fn check(&self, kind: &TokenKind) -> bool { &self.peek().kind == kind }
+    fn check_at(&self, offset: usize, kind: &TokenKind) -> bool { &self.peek_at(offset).kind == kind }
     fn advance(&mut self) -> &Token { if !self.is_at_end() { self.pos += 1; } self.previous() }
     fn is_at_end(&self) -> bool { self.peek().kind == TokenKind::Eof }
     fn peek(&self) -> &Token { &self.tokens[self.pos] }
+    fn peek_at(&self, offset: usize) -> &Token {
+        self.tokens.get(self.pos + offset).unwrap_or_else(|| self.tokens.last().unwrap())
+    }
     fn previous(&self) -> &Token { &self.tokens[self.pos - 1] }
 
     fn err_here(&self, msg: &str) -> ParseError { self.err_at(self.peek(), msg) }

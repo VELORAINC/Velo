@@ -256,18 +256,39 @@ pub enum Stmt {
         span: Span,
     },
     While {
+        label: Option<String>,
         cond: Expr,
         body: Block,
         span: Span,
     },
+    RepeatWhile {
+        label: Option<String>,
+        body: Block,
+        cond: Expr,
+        span: Span,
+    },
     ForIn {
+        label: Option<String>,
         name: String,
         iterable: Expr,
         body: Block,
         span: Span,
     },
-    Break(Span),
-    Continue(Span),
+    Match {
+        label: Option<String>,
+        subject: Expr,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
+    Break {
+        label: Option<String>,
+        span: Span,
+    },
+    Continue {
+        label: Option<String>,
+        span: Span,
+    },
+    Fallthrough(Span),
     Show {
         value: Expr,
         span: Span,
@@ -277,6 +298,34 @@ pub enum Stmt {
         span: Span,
     },
     Expr(Expr),
+}
+
+/// One arm of a `match` statement. An empty `patterns` list with
+/// `is_default` set represents `default:`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub patterns: Vec<Pattern>,
+    pub is_default: bool,
+    pub body: Block,
+    pub span: Span,
+}
+
+/// A `when` pattern. Ranges are carried as `Expr::Range` inside `Expr`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    Wildcard(Span),
+    Nil(Span),
+    Tuple(Vec<Pattern>, Span),
+    Expr(Expr),
+}
+
+impl Pattern {
+    pub fn span(&self) -> Span {
+        match self {
+            Pattern::Wildcard(s) | Pattern::Nil(s) | Pattern::Tuple(_, s) => *s,
+            Pattern::Expr(e) => e.span(),
+        }
+    }
 }
 
 /// A piece of an interpolated string literal.
@@ -466,19 +515,40 @@ pub enum TypedStmt {
         span: Span,
     },
     While {
+        label: Option<String>,
         cond: TypedExpr,
         body: TypedBlock,
         span: Span,
     },
+    RepeatWhile {
+        label: Option<String>,
+        body: TypedBlock,
+        cond: TypedExpr,
+        span: Span,
+    },
     ForIn {
+        label: Option<String>,
         name: String,
         ty: Type,
         iterable: TypedExpr,
         body: TypedBlock,
         span: Span,
     },
-    Break(Span),
-    Continue(Span),
+    Match {
+        label: Option<String>,
+        subject: TypedExpr,
+        arms: Vec<TypedMatchArm>,
+        span: Span,
+    },
+    Break {
+        label: Option<String>,
+        span: Span,
+    },
+    Continue {
+        label: Option<String>,
+        span: Span,
+    },
+    Fallthrough(Span),
     Show {
         value: TypedExpr,
         span: Span,
@@ -488,6 +558,22 @@ pub enum TypedStmt {
         span: Span,
     },
     Expr(TypedExpr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedMatchArm {
+    pub patterns: Vec<TypedPattern>,
+    pub is_default: bool,
+    pub body: TypedBlock,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypedPattern {
+    Wildcard,
+    Nil,
+    Tuple(Vec<TypedPattern>),
+    Value(TypedExpr),
 }
 
 #[derive(Debug, Clone, PartialEq)]

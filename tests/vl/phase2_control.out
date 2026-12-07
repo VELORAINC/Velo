@@ -1,0 +1,21 @@
+cero
+pequeno
+mediano
+grande
+vocal
+velo
+no
+sin valor
+tres
+dos
+tres
+fin
+repeat 1
+repeat 2
+repeat 3
+found true
+par 1:1
+par 2:1
+par 3:1
+match cero
+despues

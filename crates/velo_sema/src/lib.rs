@@ -23,12 +23,20 @@ struct FuncSig {
     ret: Type,
 }
 
+#[derive(Clone)]
+struct LabelFrame {
+    name: String,
+    is_loop: bool,
+}
+
 pub struct Analyzer {
     scopes: Vec<HashMap<String, Symbol>>,
     functions: HashMap<String, FuncSig>,
     aliases: HashMap<String, Type>,
     current_ret: Type,
     loop_depth: usize,
+    match_depth: usize,
+    labels: Vec<LabelFrame>,
 }
 
 impl Analyzer {
@@ -39,6 +47,8 @@ impl Analyzer {
             aliases: HashMap::new(),
             current_ret: Type::Void,
             loop_depth: 0,
+            match_depth: 0,
+            labels: Vec::new(),
         }
     }
 
@@ -428,19 +438,54 @@ impl Analyzer {
                     span: *span,
                 })
             }
-            Stmt::While { cond, body, span } => {
+            Stmt::While {
+                label,
+                cond,
+                body,
+                span,
+            } => {
                 let cond = self.check_expr(cond)?;
                 expect_type(Type::Bool, cond.ty.clone(), *span, "while condition must be Bool")?;
                 self.loop_depth += 1;
+                self.push_label(label, true);
                 let body = self.check_block(body);
+                self.pop_label(label);
                 self.loop_depth -= 1;
                 Ok(TypedStmt::While {
+                    label: label.clone(),
                     cond,
                     body: body?,
                     span: *span,
                 })
             }
+            Stmt::RepeatWhile {
+                label,
+                body,
+                cond,
+                span,
+            } => {
+                self.loop_depth += 1;
+                self.push_label(label, true);
+                let body = self.check_block(body);
+                self.pop_label(label);
+                self.loop_depth -= 1;
+                let body = body?;
+                let cond = self.check_expr(cond)?;
+                expect_type(
+                    Type::Bool,
+                    cond.ty.clone(),
+                    *span,
+                    "repeat-while condition must be Bool",
+                )?;
+                Ok(TypedStmt::RepeatWhile {
+                    label: label.clone(),
+                    body,
+                    cond,
+                    span: *span,
+                })
+            }
             Stmt::ForIn {
+                label,
                 name,
                 iterable,
                 body,
@@ -462,6 +507,7 @@ impl Analyzer {
                     }
                 };
                 self.loop_depth += 1;
+                self.push_label(label, true);
                 let body = self.check_block_with_binding(
                     body,
                     name,
@@ -471,8 +517,10 @@ impl Analyzer {
                     },
                     *span,
                 );
+                self.pop_label(label);
                 self.loop_depth -= 1;
                 Ok(TypedStmt::ForIn {
+                    label: label.clone(),
                     name: name.clone(),
                     ty: element_ty,
                     iterable,
@@ -480,17 +528,138 @@ impl Analyzer {
                     span: *span,
                 })
             }
-            Stmt::Break(span) => {
-                if self.loop_depth == 0 {
-                    return Err(err_code(*span, "'break' outside of a loop", "E3016"));
+            Stmt::Match {
+                label,
+                subject,
+                arms,
+                span,
+            } => {
+                let subject = self.check_expr(subject)?;
+                let subject_ty = subject.ty.clone();
+                let arm_count = arms.len();
+
+                self.match_depth += 1;
+                self.push_label(label, false);
+                let mut typed_arms = Vec::new();
+                for (index, arm) in arms.iter().enumerate() {
+                    let mut patterns = Vec::new();
+                    for pattern in &arm.patterns {
+                        match self.check_pattern(pattern, &subject_ty) {
+                            Ok(typed) => patterns.push(typed),
+                            Err(e) => {
+                                self.pop_label(label);
+                                self.match_depth -= 1;
+                                return Err(e);
+                            }
+                        }
+                    }
+                    let body = match self.check_block(&arm.body) {
+                        Ok(body) => body,
+                        Err(e) => {
+                            self.pop_label(label);
+                            self.match_depth -= 1;
+                            return Err(e);
+                        }
+                    };
+                    if index + 1 == arm_count && block_contains_fallthrough(&body) {
+                        self.pop_label(label);
+                        self.match_depth -= 1;
+                        return Err(err_code(
+                            arm.span,
+                            "'fallthrough' cannot appear in the last match arm",
+                            "E3025",
+                        ));
+                    }
+                    typed_arms.push(TypedMatchArm {
+                        patterns,
+                        is_default: arm.is_default,
+                        body,
+                        span: arm.span,
+                    });
                 }
-                Ok(TypedStmt::Break(*span))
+                self.pop_label(label);
+                self.match_depth -= 1;
+
+                if !match_is_exhaustive(&subject_ty, &typed_arms) {
+                    return Err(err_code(
+                        *span,
+                        format!(
+                            "match on '{}' is not exhaustive; add a 'default' arm or a 'when _' catch-all",
+                            subject_ty
+                        ),
+                        "E3027",
+                    ));
+                }
+
+                Ok(TypedStmt::Match {
+                    label: label.clone(),
+                    subject,
+                    arms: typed_arms,
+                    span: *span,
+                })
             }
-            Stmt::Continue(span) => {
-                if self.loop_depth == 0 {
+            Stmt::Break { label, span } => {
+                if let Some(name) = label {
+                    if !self.labels.iter().any(|frame| &frame.name == name) {
+                        return Err(err_code(
+                            *span,
+                            format!("no enclosing loop or match labeled '{}'", name),
+                            "E3016",
+                        ));
+                    }
+                } else if self.loop_depth == 0 && self.match_depth == 0 {
+                    return Err(err_code(
+                        *span,
+                        "'break' outside of a loop or match",
+                        "E3016",
+                    ));
+                }
+                Ok(TypedStmt::Break {
+                    label: label.clone(),
+                    span: *span,
+                })
+            }
+            Stmt::Continue { label, span } => {
+                if let Some(name) = label {
+                    let frame = self
+                        .labels
+                        .iter()
+                        .rev()
+                        .find(|frame| &frame.name == name);
+                    match frame {
+                        Some(frame) if frame.is_loop => {}
+                        Some(_) => {
+                            return Err(err_code(
+                                *span,
+                                format!("'continue' target '{}' is not a loop", name),
+                                "E3016",
+                            ))
+                        }
+                        None => {
+                            return Err(err_code(
+                                *span,
+                                format!("no enclosing loop labeled '{}'", name),
+                                "E3016",
+                            ))
+                        }
+                    }
+                } else if self.loop_depth == 0 {
                     return Err(err_code(*span, "'continue' outside of a loop", "E3016"));
                 }
-                Ok(TypedStmt::Continue(*span))
+                Ok(TypedStmt::Continue {
+                    label: label.clone(),
+                    span: *span,
+                })
+            }
+            Stmt::Fallthrough(span) => {
+                if self.match_depth == 0 {
+                    return Err(err_code(
+                        *span,
+                        "'fallthrough' outside of a match",
+                        "E3025",
+                    ));
+                }
+                Ok(TypedStmt::Fallthrough(*span))
             }
             Stmt::Show { value, span } => {
                 let value = self.check_expr(value)?;
@@ -525,6 +694,120 @@ impl Analyzer {
                 }
             }
             Stmt::Expr(e) => Ok(TypedStmt::Expr(self.check_expr(e)?)),
+        }
+    }
+
+    fn push_label(&mut self, label: &Option<String>, is_loop: bool) {
+        if let Some(name) = label {
+            self.labels.push(LabelFrame {
+                name: name.clone(),
+                is_loop,
+            });
+        }
+    }
+
+    fn pop_label(&mut self, label: &Option<String>) {
+        if label.is_some() {
+            self.labels.pop();
+        }
+    }
+
+    fn check_pattern(
+        &mut self,
+        pattern: &Pattern,
+        subject_ty: &Type,
+    ) -> Result<TypedPattern, SemaError> {
+        match pattern {
+            Pattern::Wildcard(_) => Ok(TypedPattern::Wildcard),
+            Pattern::Nil(span) => {
+                if !subject_ty.is_optional() {
+                    return Err(err_code(
+                        *span,
+                        format!(
+                            "the 'nil' pattern requires an optional subject, found '{}'",
+                            subject_ty
+                        ),
+                        "E3026",
+                    ));
+                }
+                Ok(TypedPattern::Nil)
+            }
+            Pattern::Tuple(patterns, span) => {
+                let elements = match subject_ty {
+                    Type::Tuple(elements) => elements.clone(),
+                    other => {
+                        return Err(err_code(
+                            *span,
+                            format!(
+                                "tuple patterns require a tuple subject, found '{}'",
+                                other
+                            ),
+                            "E3026",
+                        ))
+                    }
+                };
+                if elements.len() != patterns.len() {
+                    return Err(err_code(
+                        *span,
+                        format!(
+                            "tuple pattern has {} elements but subject has {}",
+                            patterns.len(),
+                            elements.len()
+                        ),
+                        "E3026",
+                    ));
+                }
+                let mut typed = Vec::new();
+                for (pattern, ty) in patterns.iter().zip(elements.iter()) {
+                    typed.push(self.check_pattern(pattern, ty)?);
+                }
+                Ok(TypedPattern::Tuple(typed))
+            }
+            Pattern::Expr(expr) => {
+                if let Expr::Range {
+                    start,
+                    end,
+                    inclusive,
+                    span,
+                } = expr
+                {
+                    if subject_ty != &Type::Int {
+                        return Err(err_code(
+                            *span,
+                            format!(
+                                "range patterns currently require an Int subject, found '{}'",
+                                subject_ty
+                            ),
+                            "E3026",
+                        ));
+                    }
+                    let start = self.check_expr_expected(start, Some(&Type::Int))?;
+                    let start = self.coerce_expr(start, &Type::Int)?;
+                    let end = self.check_expr_expected(end, Some(&Type::Int))?;
+                    let end = self.coerce_expr(end, &Type::Int)?;
+                    let typed = TypedExpr {
+                        kind: TypedExprKind::Range {
+                            start: Box::new(start),
+                            end: Box::new(end),
+                            inclusive: *inclusive,
+                        },
+                        ty: Type::Range(Box::new(Type::Int)),
+                        span: *span,
+                    };
+                    return Ok(TypedPattern::Value(typed));
+                }
+
+                if !is_comparable(subject_ty) {
+                    return Err(err_code(
+                        expr.span(),
+                        format!("cannot match values of type '{}'", subject_ty),
+                        "E3026",
+                    ));
+                }
+                let value = self.check_expr_expected(expr, Some(subject_ty))?;
+                let value = self.coerce_expr(value, subject_ty)?;
+                Ok(TypedPattern::Value(value))
+            }
         }
     }
 
@@ -1601,6 +1884,7 @@ fn block_always_returns(block: &Block) -> bool {
             else_block: Some(else_block),
             ..
         }) => block_always_returns(then_block) && block_always_returns(else_block),
+        Some(Stmt::Match { arms, .. }) => arms.iter().all(|arm| block_always_returns(&arm.body)),
         _ => false,
     }
 }
@@ -1628,4 +1912,77 @@ fn err_code(span: Span, message: impl Into<String>, code: &'static str) -> SemaE
         line: span.line,
         col: span.col,
     }
+}
+
+fn block_contains_fallthrough(block: &TypedBlock) -> bool {
+    block.statements.iter().any(stmt_contains_fallthrough)
+}
+
+fn stmt_contains_fallthrough(stmt: &TypedStmt) -> bool {
+    match stmt {
+        TypedStmt::Fallthrough(_) => true,
+        TypedStmt::If {
+            then_block,
+            else_block,
+            ..
+        } => {
+            block_contains_fallthrough(then_block)
+                || else_block
+                    .as_ref()
+                    .map(block_contains_fallthrough)
+                    .unwrap_or(false)
+        }
+        TypedStmt::IfLet {
+            then_block,
+            else_block,
+            ..
+        } => {
+            block_contains_fallthrough(then_block)
+                || else_block
+                    .as_ref()
+                    .map(block_contains_fallthrough)
+                    .unwrap_or(false)
+        }
+        TypedStmt::While { body, .. }
+        | TypedStmt::RepeatWhile { body, .. }
+        | TypedStmt::ForIn { body, .. } => block_contains_fallthrough(body),
+        // A nested match binds its own `fallthrough`; it cannot escape to
+        // the enclosing match arm.
+        TypedStmt::Match { .. } => false,
+        _ => false,
+    }
+}
+
+fn match_is_exhaustive(ty: &Type, arms: &[TypedMatchArm]) -> bool {
+    if arms.iter().any(|arm| arm.is_default) {
+        return true;
+    }
+    if arms.iter().any(|arm| {
+        !arm.is_default
+            && arm
+                .patterns
+                .iter()
+                .any(|pattern| matches!(pattern, TypedPattern::Wildcard))
+    }) {
+        return true;
+    }
+    if ty == &Type::Bool {
+        let mut saw_true = false;
+        let mut saw_false = false;
+        for arm in arms {
+            for pattern in &arm.patterns {
+                if let TypedPattern::Value(expr) = pattern {
+                    if let TypedExprKind::Bool(value) = expr.kind {
+                        if value {
+                            saw_true = true;
+                        } else {
+                            saw_false = true;
+                        }
+                    }
+                }
+            }
+        }
+        return saw_true && saw_false;
+    }
+    false
 }

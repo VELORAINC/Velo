@@ -1,0 +1,90 @@
+fn describe(n: Int) => String {
+    match n {
+        when 0: return "cero";
+        when 1...5: return "pequeno";
+        when 6..<10: return "mediano";
+        when _: return "grande";
+    }
+}
+
+fn main() {
+    show(describe(0));
+    show(describe(3));
+    show(describe(7));
+    show(describe(99));
+
+    var letter: Char = 'e';
+    match letter {
+        when 'a', 'e', 'i', 'o', 'u': show("vocal");
+        when _: show("consonante");
+    }
+
+    var name = "velo";
+    match name {
+        when "swift": show("swift");
+        when "velo": show("velo");
+        default: show("otro");
+    }
+
+    var flag = false;
+    match flag {
+        when true: show("si");
+        when false: show("no");
+    }
+
+    var maybe: Int? = nil;
+    match maybe {
+        when nil: show("sin valor");
+        when _: show("con valor");
+    }
+
+    var pair = (3, "tres");
+    match pair {
+        when (1, "uno"): show("uno");
+        when (3, "tres"): show("tres");
+        default: show("otro par");
+    }
+
+    var x = 2;
+    match x {
+        when 1: show("uno"); fallthrough;
+        when 2: show("dos"); fallthrough;
+        when 3: show("tres"); fallthrough;
+        default: show("fin");
+    }
+
+    var i = 0;
+    repeat {
+        i = i + 1;
+        show("repeat {i}");
+    } while i < 3;
+
+    var found = false;
+    search: for a in 0..<5 {
+        for b in 0..<5 {
+            if a * b == 6 {
+                found = true;
+                break search;
+            }
+        }
+    }
+    show("found {found}");
+
+    var count = 0;
+    outer: while count < 3 {
+        count = count + 1;
+        var inner = 0;
+        while inner < 3 {
+            inner = inner + 1;
+            if inner == 2 { continue outer; }
+            show("par {count}:{inner}");
+        }
+    }
+
+    var stop = 0;
+    tag: match stop {
+        when 0: show("match cero"); break tag;
+        default: show("match otro");
+    }
+    show("despues");
+}

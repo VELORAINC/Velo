@@ -752,6 +752,182 @@ fn main() {
 }
 
 #[test]
+fn supports_match_and_repeat_while() {
+    let dir = tmp_dir("match");
+    let file = write_vl(
+        &dir,
+        "match.vl",
+        r#"
+fn classify(n: Int) => String {
+    match n {
+        when 0: return "cero";
+        when 1...5: return "bajo";
+        when 6..<10: return "medio";
+        when _: return "alto";
+    }
+}
+
+fn main() {
+    show(classify(0));
+    show(classify(3));
+    show(classify(7));
+    show(classify(42));
+
+    var flag = true;
+    match flag {
+        when true: show("si");
+        when false: show("no");
+    }
+
+    var total = 0;
+    repeat {
+        total = total + 1;
+        show("rep {total}");
+    } while total < 2;
+
+    var pair = (2, "dos");
+    match pair {
+        when (1, "uno"): show("uno");
+        when (2, "dos"): show("dos");
+        default: show("otro");
+    }
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "cero\nbajo\nmedio\nalto\nsi\nrep 1\nrep 2\ndos\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_labeled_break_and_continue() {
+    let dir = tmp_dir("labels");
+    let file = write_vl(
+        &dir,
+        "labels.vl",
+        r#"
+fn main() {
+    var visited = 0;
+    outer: for i in 0..<4 {
+        for j in 0..<4 {
+            if j == 2 {
+                continue outer;
+            }
+            if i == 3 {
+                break outer;
+            }
+            visited = visited + 1;
+        }
+    }
+    show(visited);
+
+    var stopped = false;
+    tag: while true {
+        break tag;
+    }
+    show(stopped);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "6\nfalse\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_non_exhaustive_match() {
+    let dir = tmp_dir("match-exhaustive");
+    let file = write_vl(
+        &dir,
+        "match.vl",
+        r#"
+fn main() {
+    var x = 4;
+    match x {
+        when 1: show("uno");
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("is not exhaustive"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3027]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_fallthrough_in_last_match_arm() {
+    let dir = tmp_dir("fallthrough-last");
+    let file = write_vl(
+        &dir,
+        "match.vl",
+        r#"
+fn main() {
+    var x = 1;
+    match x {
+        when 1: show("uno"); fallthrough;
+        default: show("fin"); fallthrough;
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("'fallthrough' cannot appear in the last match arm"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3025]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_unknown_loop_label() {
+    let dir = tmp_dir("label-unknown");
+    let file = write_vl(
+        &dir,
+        "labels.vl",
+        r#"
+fn main() {
+    outer: while true {
+        break missing;
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("no enclosing loop or match labeled 'missing'"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3016]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_continue_to_match_label() {
+    let dir = tmp_dir("continue-match");
+    let file = write_vl(
+        &dir,
+        "labels.vl",
+        r#"
+fn main() {
+    var x = 1;
+    tag: match x {
+        when 1: continue tag;
+        default: show("otro");
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("'continue' target 'tag' is not a loop"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3016]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn runs_file_based_examples() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/vl")
