@@ -1324,6 +1324,190 @@ fn main() {
 }
 
 #[test]
+fn supports_arithmetic_precedence_conversions_and_recursion() {
+    let dir = tmp_dir("basics");
+    let file = write_vl(
+        &dir,
+        "basics.vl",
+        r#"
+fn fact(n: Int) => Int {
+    if n <= 1 {
+        return 1;
+    }
+    return n * fact(n - 1);
+}
+
+fn main() {
+    show(2 + 3 * 4);
+    show((2 + 3) * 4);
+    show(10 % 3);
+    show(Int8(127) +% Int8(1));
+    show(Int(3.9));
+    show(Double(7) / 2.0);
+    show(fact(5));
+
+    var c: Char = 'A';
+    show(c);
+    show(Char(66));
+    show(Int(c));
+    show(String(c));
+
+    var name = "Velo";
+    show("Hola, {name}! {1 + 2}");
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "14\n20\n1\n-128\n3\n3.5\n120\nA\nB\n65\nA\nHola, Velo! 3\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_structs_and_value_semantics() {
+    let dir = tmp_dir("structs");
+    let file = write_vl(
+        &dir,
+        "structs.vl",
+        r#"
+struct Point {
+    var x: Int;
+    var y: Int;
+
+    fn sum(a other: Point) => Point {
+        return Point(x: x + other.x, y: y + other.y);
+    }
+
+    mutating fn move(dx: Int) {
+        x = x + dx;
+    }
+}
+
+fn main() {
+    var p = Point(x: 1, y: 2);
+    var q = p;
+    q.move(dx: 5);
+    show(p.x);
+    show(q.x);
+
+    var r = p.sum(a: q);
+    show(r.x);
+    show(r.y);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n6\n7\n4\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_struct_init_methods_and_captured_self() {
+    let dir = tmp_dir("struct-init");
+    let file = write_vl(
+        &dir,
+        "structs.vl",
+        r#"
+struct Counter {
+    var value: Int;
+
+    init(start: Int = 0) {
+        self.value = start;
+    }
+
+    fn get() => Int {
+        return value;
+    }
+
+    mutating fn add(n: Int) {
+        value = value + n;
+    }
+
+    mutating fn bumper() => () => Void {
+        return { () => value = value + 1; };
+    }
+}
+
+fn main() {
+    var c = Counter(start: 5);
+    c.add(n: 2);
+    var bump = c.bumper();
+    bump();
+    bump();
+    show(c.get());
+
+    var d = Counter();
+    show(d.get());
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "9\n0\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_non_mutating_field_assignment() {
+    let dir = tmp_dir("struct-mutating");
+    let file = write_vl(
+        &dir,
+        "structs.vl",
+        r#"
+struct P {
+    var x: Int;
+    fn bad() => Int {
+        x = 3;
+        return x;
+    }
+}
+
+fn main() {
+    var p = P(x: 1);
+    show(p.bad());
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("cannot mutate field 'x' from a non-mutating method"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3029]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_unknown_struct_field() {
+    let dir = tmp_dir("struct-field");
+    let file = write_vl(
+        &dir,
+        "structs.vl",
+        r#"
+struct P {
+    var x: Int;
+}
+
+fn main() {
+    var p = P(x: 1);
+    show(p.y);
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("struct 'P' has no field 'y'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3028]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn runs_file_based_examples() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/vl")

@@ -1,0 +1,86 @@
+struct Point {
+    var x: Int;
+    var y: Int;
+
+    fn sum(a other: Point) => Point {
+        return Point(x: x + other.x, y: y + other.y);
+    }
+
+    fn norm2() => Int {
+        return x * x + y * y;
+    }
+
+    mutating fn move(dx: Int, dy: Int) {
+        x = x + dx;
+        y = y + dy;
+    }
+}
+
+struct Counter {
+    var value: Int;
+
+    init(start: Int = 0) {
+        self.value = start;
+    }
+
+    fn get() => Int {
+        return value;
+    }
+
+    mutating fn add(n: Int) {
+        value = value + n;
+    }
+
+    mutating fn bumper() => () => Void {
+        return { () => value = value + 1; };
+    }
+}
+
+struct Pair {
+    var left: Point;
+    var right: Point;
+}
+
+fn add_points(a: Point, b: Point) => Point {
+    return a.sum(a: b);
+}
+
+fn main() {
+    var p = Point(x: 1, y: 2);
+    show(p.x);
+    show(p.norm2());
+
+    p.move(dx: 3, dy: 4);
+    show(p.x);
+    show(p.y);
+
+    var q = Point(x: 10, y: 20);
+    var r = add_points(a: p, b: q);
+    show(r.x);
+    show(r.y);
+
+    var c = Counter(start: 5);
+    c.add(n: 2);
+    show(c.get());
+
+    var bump = c.bumper();
+    bump();
+    bump();
+    show(c.get());
+
+    var c2 = c;
+    c2.add(n: 10);
+    show(c.get());
+    show(c2.get());
+
+    var pair = Pair(left: p, right: q);
+    show(pair.left.x);
+    show(pair.right.y);
+
+    var pts: List[Point] = [p, q];
+    show(pts[0].x);
+    show(pts[1].y);
+
+    var by_name: Map[String, Point] = ["p": p];
+    show(by_name["p"]!.x);
+}

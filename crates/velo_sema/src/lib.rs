@@ -43,6 +43,29 @@ struct FuncSig {
 }
 
 #[derive(Clone)]
+struct FieldSig {
+    name: String,
+    ty: Type,
+    mutable: bool,
+    span: Span,
+}
+
+#[derive(Clone)]
+struct MethodSig {
+    func: FuncSig,
+    mutating: bool,
+}
+
+#[derive(Clone)]
+struct StructSig {
+    name: String,
+    fields: Vec<FieldSig>,
+    methods: HashMap<String, MethodSig>,
+    init: Option<FuncSig>,
+    span: Span,
+}
+
+#[derive(Clone)]
 struct LabelFrame {
     name: String,
     is_loop: bool,
@@ -51,6 +74,8 @@ struct LabelFrame {
 pub struct Analyzer {
     scopes: Vec<HashMap<String, Symbol>>,
     functions: HashMap<String, FuncSig>,
+    structs: HashMap<String, StructSig>,
+    current_struct: Option<String>,
     aliases: HashMap<String, Type>,
     closures: Vec<TypedClosure>,
     next_closure: usize,
@@ -68,6 +93,8 @@ impl Analyzer {
         Self {
             scopes: vec![HashMap::new()],
             functions: HashMap::new(),
+            structs: HashMap::new(),
+            current_struct: None,
             aliases: HashMap::new(),
             closures: Vec::new(),
             next_closure: 0,
@@ -82,11 +109,47 @@ impl Analyzer {
     }
 
     pub fn analyze(&mut self, program: &Program) -> Result<TypedProgram, SemaError> {
+        // Register struct names first so fields and aliases can refer to each
+        // other regardless of declaration order.
+        for s in &program.structs {
+            if builtin_type(&s.name).is_some() {
+                return Err(err_code(
+                    s.span,
+                    format!("cannot redefine built-in type '{}'", s.name),
+                    "E3019",
+                ));
+            }
+            if self.structs.contains_key(&s.name) {
+                return Err(err_code(
+                    s.span,
+                    format!("duplicate type '{}'", s.name),
+                    "E3019",
+                ));
+            }
+            self.structs.insert(
+                s.name.clone(),
+                StructSig {
+                    name: s.name.clone(),
+                    fields: Vec::new(),
+                    methods: HashMap::new(),
+                    init: None,
+                    span: s.span,
+                },
+            );
+        }
+
         for a in &program.aliases {
             if builtin_type(&a.name).is_some() {
                 return Err(err_code(
                     a.span,
                     format!("cannot redefine built-in type '{}'", a.name),
+                    "E3019",
+                ));
+            }
+            if self.structs.contains_key(&a.name) {
+                return Err(err_code(
+                    a.span,
+                    format!("duplicate type '{}'", a.name),
                     "E3019",
                 ));
             }
@@ -99,46 +162,133 @@ impl Analyzer {
         }
 
         for f in &program.functions {
-            if self.functions.contains_key(&f.name) {
-                return Err(err(f.span, format!("duplicate function '{}'", f.name)));
+            if self.functions.contains_key(&f.name) || self.structs.contains_key(&f.name) {
+                return Err(err(f.span, format!("duplicate declaration '{}'", f.name)));
             }
             let params = f
                 .params
                 .iter()
-                .map(|p| {
-                    Ok(ParamSig {
-                        label: p.label.clone(),
-                        label_required: p.label_required,
-                        name: p.name.clone(),
-                        ty: self.resolve_type(&p.ty, p.span)?,
-                        default: None,
-                        variadic: p.variadic,
-                        inout: p.inout,
-                    })
-                })
+                .map(|p| self.param_sig(p))
                 .collect::<Result<Vec<_>, SemaError>>()?;
             let ret = self.resolve_type(&f.return_type, f.span)?;
             self.functions.insert(f.name.clone(), FuncSig { params, ret });
+        }
+
+        for s in &program.structs {
+            let mut fields: Vec<FieldSig> = Vec::new();
+            for f in &s.fields {
+                if fields.iter().any(|existing| existing.name == f.name) {
+                    return Err(err_code(
+                        f.span,
+                        format!("duplicate field '{}'", f.name),
+                        "E3019",
+                    ));
+                }
+                let ty = self.resolve_type(&f.ty, f.span)?;
+                if ty == Type::Named(s.name.clone(), Vec::new()) {
+                    return Err(err_code(
+                        f.span,
+                        format!("struct '{}' cannot contain itself by value", s.name),
+                        "E3019",
+                    ));
+                }
+                fields.push(FieldSig {
+                    name: f.name.clone(),
+                    ty,
+                    mutable: f.mutable,
+                    span: f.span,
+                });
+            }
+
+            let mut methods: HashMap<String, MethodSig> = HashMap::new();
+            for m in &s.methods {
+                if methods.contains_key(&m.name) || m.name == "init" {
+                    return Err(err_code(
+                        m.span,
+                        format!("duplicate or reserved method '{}'", m.name),
+                        "E3019",
+                    ));
+                }
+                let params = m
+                    .params
+                    .iter()
+                    .map(|p| self.param_sig(p))
+                    .collect::<Result<Vec<_>, SemaError>>()?;
+                let ret = self.resolve_type(&m.return_type, m.span)?;
+                methods.insert(
+                    m.name.clone(),
+                    MethodSig {
+                        func: FuncSig { params, ret },
+                        mutating: m.mutating,
+                    },
+                );
+            }
+
+            let init = match &s.init {
+                Some(i) => {
+                    let params = i
+                        .params
+                        .iter()
+                        .map(|p| self.param_sig(p))
+                        .collect::<Result<Vec<_>, SemaError>>()?;
+                    Some(FuncSig {
+                        params,
+                        ret: Type::Void,
+                    })
+                }
+                None => None,
+            };
+
+            let sig = self.structs.get_mut(&s.name).expect("struct signature");
+            sig.fields = fields;
+            sig.methods = methods;
+            sig.init = init;
         }
 
         // Defaults are checked after every signature is known, so a default
         // may call other functions regardless of declaration order.
         for f in &program.functions {
             let params = self.functions[&f.name].params.clone();
-            let mut typed_defaults = Vec::with_capacity(params.len());
-            for (p, ps) in f.params.iter().zip(params.iter()) {
-                match &p.default {
-                    Some(expr) => {
-                        let value = self.check_expr_expected(expr, Some(&ps.ty))?;
-                        let value = self.coerce_expr(value, &ps.ty)?;
-                        typed_defaults.push(Some(value));
-                    }
-                    None => typed_defaults.push(None),
+            let defaults = self.check_defaults(&f.params, &params)?;
+            let sig = self.functions.get_mut(&f.name).expect("function signature");
+            for (param, default) in sig.params.iter_mut().zip(defaults) {
+                param.default = default;
+            }
+        }
+        for s in &program.structs {
+            for m in &s.methods {
+                let params = self.structs[&s.name].methods[&m.name].func.params.clone();
+                let defaults = self.check_defaults(&m.params, &params)?;
+                let sig = self
+                    .structs
+                    .get_mut(&s.name)
+                    .expect("struct")
+                    .methods
+                    .get_mut(&m.name)
+                    .expect("method");
+                for (param, default) in sig.func.params.iter_mut().zip(defaults) {
+                    param.default = default;
                 }
             }
-            let sig = self.functions.get_mut(&f.name).expect("function signature");
-            for (param, default) in sig.params.iter_mut().zip(typed_defaults) {
-                param.default = default;
+            if let Some(i) = &s.init {
+                let params = self.structs[&s.name]
+                    .init
+                    .as_ref()
+                    .expect("init signature")
+                    .params
+                    .clone();
+                let defaults = self.check_defaults(&i.params, &params)?;
+                let sig = self.structs.get_mut(&s.name).expect("struct");
+                for (param, default) in sig
+                    .init
+                    .as_mut()
+                    .expect("init signature")
+                    .params
+                    .iter_mut()
+                    .zip(defaults)
+                {
+                    param.default = default;
+                }
             }
         }
 
@@ -167,9 +317,232 @@ impl Analyzer {
         for f in &program.functions {
             functions.push(self.check_function(f)?);
         }
+
+        let mut typed_structs = Vec::new();
+        for s in &program.structs {
+            let mut methods = Vec::new();
+            for m in &s.methods {
+                methods.push(self.check_method(&s.name, m)?);
+            }
+            let init = match &s.init {
+                Some(i) => Some(self.check_init(&s.name, i)?),
+                None => None,
+            };
+            let sig = self.structs.get(&s.name).expect("struct signature").clone();
+            typed_structs.push(TypedStruct {
+                name: s.name.clone(),
+                fields: sig
+                    .fields
+                    .iter()
+                    .map(|f| TypedField {
+                        name: f.name.clone(),
+                        ty: f.ty.clone(),
+                        mutable: f.mutable,
+                        span: f.span,
+                    })
+                    .collect(),
+                methods,
+                init,
+                span: s.span,
+            });
+        }
+
         Ok(TypedProgram {
             functions,
             closures: std::mem::take(&mut self.closures),
+            structs: typed_structs,
+        })
+    }
+
+    fn param_sig(&self, p: &Param) -> Result<ParamSig, SemaError> {
+        Ok(ParamSig {
+            label: p.label.clone(),
+            label_required: p.label_required,
+            name: p.name.clone(),
+            ty: self.resolve_type(&p.ty, p.span)?,
+            default: None,
+            variadic: p.variadic,
+            inout: p.inout,
+        })
+    }
+
+    fn check_defaults(
+        &mut self,
+        decls: &[Param],
+        sigs: &[ParamSig],
+    ) -> Result<Vec<Option<TypedExpr>>, SemaError> {
+        let mut typed_defaults = Vec::with_capacity(sigs.len());
+        for (p, ps) in decls.iter().zip(sigs.iter()) {
+            match &p.default {
+                Some(expr) => {
+                    let value = self.check_expr_expected(expr, Some(&ps.ty))?;
+                    let value = self.coerce_expr(value, &ps.ty)?;
+                    typed_defaults.push(Some(value));
+                }
+                None => typed_defaults.push(None),
+            }
+        }
+        Ok(typed_defaults)
+    }
+
+    fn constructor_sig(&self, name: &str) -> Option<FuncSig> {
+        let s = self.structs.get(name)?;
+        if let Some(init) = &s.init {
+            return Some(init.clone());
+        }
+        let params = s
+            .fields
+            .iter()
+            .map(|f| ParamSig {
+                label: Some(f.name.clone()),
+                label_required: true,
+                name: f.name.clone(),
+                ty: f.ty.clone(),
+                default: None,
+                variadic: false,
+                inout: false,
+            })
+            .collect();
+        Some(FuncSig {
+            params,
+            ret: Type::Named(name.to_string(), Vec::new()),
+        })
+    }
+
+    fn check_method(
+        &mut self,
+        struct_name: &str,
+        m: &MethodDecl,
+    ) -> Result<TypedMethod, SemaError> {
+        let sig = self.structs[struct_name].methods[&m.name].func.clone();
+        let mut params = Vec::new();
+        for (p, ps) in m.params.iter().zip(sig.params.iter()) {
+            params.push(TypedParam {
+                label: p.label.clone(),
+                label_required: p.label_required,
+                name: p.name.clone(),
+                ty: ps.ty.clone(),
+                default: ps.default.clone(),
+                variadic: p.variadic,
+                inout: p.inout,
+                span: p.span,
+            });
+        }
+
+        let saved_ret = self.current_ret.clone();
+        let saved_infer = self.infer_ret;
+        let saved_inferred = self.inferred_ret.clone();
+        let saved_struct = self.current_struct.clone();
+
+        self.push_scope();
+        self.current_ret = sig.ret.clone();
+        self.infer_ret = false;
+        self.inferred_ret = None;
+        self.current_struct = Some(struct_name.to_string());
+        self.declare(
+            "self",
+            Symbol {
+                ty: Type::Named(struct_name.to_string(), Vec::new()),
+                mutable: m.mutating,
+            },
+            m.span,
+        )?;
+        for p in &params {
+            self.declare(
+                &p.name,
+                Symbol {
+                    ty: p.ty.clone(),
+                    mutable: p.inout,
+                },
+                p.span,
+            )?;
+        }
+        let body = self.check_block(&m.body)?;
+        if sig.ret != Type::Void && !block_always_returns(&m.body) {
+            return Err(err_code(
+                m.span,
+                format!(
+                    "method '{}.{}' must return a value of type '{}' on every path",
+                    struct_name, m.name, sig.ret
+                ),
+                "E3009",
+            ));
+        }
+        self.pop_scope();
+        self.current_ret = saved_ret;
+        self.infer_ret = saved_infer;
+        self.inferred_ret = saved_inferred;
+        self.current_struct = saved_struct;
+
+        Ok(TypedMethod {
+            name: m.name.clone(),
+            params,
+            return_type: sig.ret,
+            body,
+            mutating: m.mutating,
+            span: m.span,
+        })
+    }
+
+    fn check_init(&mut self, struct_name: &str, i: &InitDecl) -> Result<TypedInit, SemaError> {
+        let sig = self.structs[struct_name]
+            .init
+            .as_ref()
+            .expect("init signature")
+            .clone();
+        let mut params = Vec::new();
+        for (p, ps) in i.params.iter().zip(sig.params.iter()) {
+            params.push(TypedParam {
+                label: p.label.clone(),
+                label_required: p.label_required,
+                name: p.name.clone(),
+                ty: ps.ty.clone(),
+                default: ps.default.clone(),
+                variadic: p.variadic,
+                inout: p.inout,
+                span: p.span,
+            });
+        }
+
+        let saved_ret = self.current_ret.clone();
+        let saved_infer = self.infer_ret;
+        let saved_inferred = self.inferred_ret.clone();
+        let saved_struct = self.current_struct.clone();
+
+        self.push_scope();
+        self.current_ret = Type::Void;
+        self.infer_ret = false;
+        self.inferred_ret = None;
+        self.current_struct = Some(struct_name.to_string());
+        self.declare(
+            "self",
+            Symbol {
+                ty: Type::Named(struct_name.to_string(), Vec::new()),
+                mutable: true,
+            },
+            i.span,
+        )?;
+        for p in &params {
+            self.declare(
+                &p.name,
+                Symbol {
+                    ty: p.ty.clone(),
+                    mutable: p.inout,
+                },
+                p.span,
+            )?;
+        }
+        let body = self.check_block(&i.body)?;
+        self.pop_scope();
+        self.current_ret = saved_ret;
+        self.infer_ret = saved_infer;
+        self.inferred_ret = saved_inferred;
+        self.current_struct = saved_struct;
+
+        Ok(TypedInit {
+            params,
+            body,
+            span: i.span,
         })
     }
 
@@ -190,10 +563,12 @@ impl Analyzer {
             });
         }
 
+        let saved_struct = self.current_struct.clone();
         self.push_scope();
         self.current_ret = return_type.clone();
         self.infer_ret = false;
         self.inferred_ret = None;
+        self.current_struct = None;
         for p in &params {
             self.declare(
                 &p.name,
@@ -216,6 +591,7 @@ impl Analyzer {
             ));
         }
         self.pop_scope();
+        self.current_struct = saved_struct;
         Ok(TypedFunction {
             name: f.name.clone(),
             params,
@@ -392,23 +768,130 @@ impl Analyzer {
                 })
             }
             Stmt::Assign { name, value, span } => {
+                if let Some(sym) = self.lookup(name).cloned() {
+                    if !sym.mutable {
+                        return Err(err_code(
+                            *span,
+                            format!("cannot assign to const '{}'", name),
+                            "E3004",
+                        ));
+                    }
+                    let value = self.check_expr_expected(value, Some(&sym.ty))?;
+                    let value = self.coerce_expr(value, &sym.ty)?;
+                    return Ok(TypedStmt::Assign {
+                        name: name.clone(),
+                        value,
+                        span: *span,
+                    });
+                }
+
+                // Inside a method, an unqualified name may refer to a field.
+                if let Some(struct_name) = self.current_struct.clone() {
+                    let found = self.structs.get(&struct_name).and_then(|s| {
+                        s.fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| &f.name == name)
+                            .map(|(i, f)| (i, f.ty.clone(), f.mutable))
+                    });
+                    if let Some((index, field_ty, field_mutable)) = found {
+                        let self_sym = self.lookup("self").cloned().ok_or_else(|| {
+                            err_code(
+                                *span,
+                                "'self' is not available in this context",
+                                "E3002",
+                            )
+                        })?;
+                        if !self_sym.mutable {
+                            return Err(err_code(
+                                *span,
+                                format!("cannot mutate field '{}' from a non-mutating method", name),
+                                "E3029",
+                            ));
+                        }
+                        if !field_mutable {
+                            return Err(err_code(
+                                *span,
+                                format!("cannot assign to const field '{}.{}'", struct_name, name),
+                                "E3004",
+                            ));
+                        }
+                        let value = self.check_expr_expected(value, Some(&field_ty))?;
+                        let value = self.coerce_expr(value, &field_ty)?;
+                        return Ok(TypedStmt::FieldAssign {
+                            base: "self".into(),
+                            struct_name,
+                            field: name.clone(),
+                            index,
+                            value,
+                            span: *span,
+                        });
+                    }
+                }
+
+                Err(err_code(
+                    *span,
+                    format!("undefined variable '{}'", name),
+                    "E3002",
+                ))
+            }
+            Stmt::FieldAssign {
+                base,
+                field,
+                value,
+                span,
+            } => {
                 let sym = self
-                    .lookup(name)
+                    .lookup(base)
                     .ok_or_else(|| {
-                        err_code(*span, format!("undefined variable '{}'", name), "E3002")
+                        err_code(*span, format!("undefined variable '{}'", base), "E3002")
                     })?
                     .clone();
                 if !sym.mutable {
                     return Err(err_code(
                         *span,
-                        format!("cannot assign to const '{}'", name),
+                        format!("cannot assign to const '{}'", base),
                         "E3004",
                     ));
                 }
-                let value = self.check_expr_expected(value, Some(&sym.ty))?;
-                let value = self.coerce_expr(value, &sym.ty)?;
-                Ok(TypedStmt::Assign {
-                    name: name.clone(),
+                let struct_name = match &sym.ty {
+                    Type::Named(name, args) if args.is_empty() => name.clone(),
+                    other => {
+                        return Err(err_code(
+                            *span,
+                            format!("cannot assign field '{}' on type '{}'", field, other),
+                            "E3028",
+                        ))
+                    }
+                };
+                let found = self.structs.get(&struct_name).and_then(|s| {
+                    s.fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, f)| &f.name == field)
+                        .map(|(i, f)| (i, f.ty.clone(), f.mutable))
+                });
+                let (index, field_ty, field_mutable) = found.ok_or_else(|| {
+                    err_code(
+                        *span,
+                        format!("struct '{}' has no field '{}'", struct_name, field),
+                        "E3028",
+                    )
+                })?;
+                if !field_mutable {
+                    return Err(err_code(
+                        *span,
+                        format!("cannot assign to const field '{}.{}'", struct_name, field),
+                        "E3004",
+                    ));
+                }
+                let value = self.check_expr_expected(value, Some(&field_ty))?;
+                let value = self.coerce_expr(value, &field_ty)?;
+                Ok(TypedStmt::FieldAssign {
+                    base: base.clone(),
+                    struct_name,
+                    field: field.clone(),
+                    index,
                     value,
                     span: *span,
                 })
@@ -1229,6 +1712,36 @@ impl Analyzer {
                         span: *span,
                     });
                 }
+                if let Some(struct_name) = self.current_struct.clone() {
+                    let found = self.structs.get(&struct_name).and_then(|s| {
+                        s.fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| &f.name == name)
+                            .map(|(i, f)| (i, f.name.clone(), f.ty.clone()))
+                    });
+                    if let Some((index, field_name, field_ty)) = found {
+                        let self_ty = Type::Named(struct_name.clone(), Vec::new());
+                        if let Some((depth, _)) = self.lookup_var("self") {
+                            self.note_capture("self", depth, &self_ty);
+                        }
+                        let base = typed(
+                            TypedExprKind::Ident("self".into()),
+                            self_ty,
+                            *span,
+                        );
+                        return Ok(typed(
+                            TypedExprKind::Field {
+                                base: Box::new(base),
+                                struct_name,
+                                field: field_name,
+                                index,
+                            },
+                            field_ty,
+                            *span,
+                        ));
+                    }
+                }
                 Err(err_code(
                     *span,
                     format!("undefined variable '{}'", name),
@@ -1455,6 +1968,17 @@ impl Analyzer {
                         span: *span,
                     });
                 }
+                if let Some(sig) = self.constructor_sig(callee) {
+                    let typed_args = self.check_call_args(callee, &sig, args, *span)?;
+                    return Ok(typed(
+                        TypedExprKind::Construct {
+                            struct_name: callee.clone(),
+                            args: typed_args,
+                        },
+                        Type::Named(callee.clone(), Vec::new()),
+                        *span,
+                    ));
+                }
                 if let Some(target) = builtin_type(callee) {
                     return self.check_conversion(target, args, *span);
                 }
@@ -1548,6 +2072,128 @@ impl Analyzer {
                     ty: sig.ret,
                     span: *span,
                 })
+            }
+            Expr::FieldAccess {
+                base,
+                field,
+                span,
+            } => {
+                let base = self.check_expr(base)?;
+                let struct_name = match &base.ty {
+                    Type::Named(name, args) if args.is_empty() => name.clone(),
+                    other => {
+                        return Err(err_code(
+                            *span,
+                            format!("cannot access field '{}' on type '{}'", field, other),
+                            "E3028",
+                        ))
+                    }
+                };
+                let found = self.structs.get(&struct_name).and_then(|s| {
+                    s.fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, f)| &f.name == field)
+                        .map(|(i, f)| (i, f.ty.clone()))
+                });
+                let (index, field_ty) = found.ok_or_else(|| {
+                    err_code(
+                        *span,
+                        format!("struct '{}' has no field '{}'", struct_name, field),
+                        "E3028",
+                    )
+                })?;
+                Ok(typed(
+                    TypedExprKind::Field {
+                        base: Box::new(base),
+                        struct_name,
+                        field: field.clone(),
+                        index,
+                    },
+                    field_ty,
+                    *span,
+                ))
+            }
+            Expr::MethodCall {
+                base,
+                method,
+                args,
+                span,
+            } => {
+                let base = self.check_expr(base)?;
+                let struct_name = match &base.ty {
+                    Type::Named(name, args) if args.is_empty() => name.clone(),
+                    other => {
+                        return Err(err_code(
+                            *span,
+                            format!(
+                                "cannot call method '{}' on type '{}'",
+                                method, other
+                            ),
+                            "E3028",
+                        ))
+                    }
+                };
+                let method_sig = self
+                    .structs
+                    .get(&struct_name)
+                    .and_then(|s| s.methods.get(method))
+                    .cloned()
+                    .ok_or_else(|| {
+                        err_code(
+                            *span,
+                            format!(
+                                "struct '{}' has no method '{}'",
+                                struct_name, method
+                            ),
+                            "E3028",
+                        )
+                    })?;
+                if method_sig.mutating {
+                    match &base.kind {
+                        TypedExprKind::Ident(name) => {
+                            let symbol = self.lookup(name).ok_or_else(|| {
+                                err_code(
+                                    *span,
+                                    format!("undefined variable '{}'", name),
+                                    "E3002",
+                                )
+                            })?;
+                            if !symbol.mutable {
+                                return Err(err_code(
+                                    *span,
+                                    format!(
+                                        "mutating method '{}' requires a mutable variable",
+                                        method
+                                    ),
+                                    "E3029",
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(err_code(
+                                *span,
+                                format!(
+                                    "mutating method '{}' requires a mutable variable",
+                                    method
+                                ),
+                                "E3029",
+                            ))
+                        }
+                    }
+                }
+                let typed_args =
+                    self.check_call_args(method, &method_sig.func, args, *span)?;
+                Ok(typed(
+                    TypedExprKind::MethodCall {
+                        base: Box::new(base),
+                        struct_name,
+                        method: method.clone(),
+                        args: typed_args,
+                    },
+                    method_sig.func.ret,
+                    *span,
+                ))
             }
         }
     }
@@ -2343,17 +2989,24 @@ impl Analyzer {
         }
         match ty {
             Type::Named(name, args) => {
-                let alias = self.aliases.get(name).ok_or_else(|| {
-                    err_code(span, format!("unknown type '{}'", name), "E3019")
-                })?;
-                if !args.is_empty() {
-                    return Err(err_code(
-                        span,
-                        format!("type alias '{}' does not take type arguments", name),
-                        "E3019",
-                    ));
+                if let Some(alias) = self.aliases.get(name) {
+                    if !args.is_empty() {
+                        return Err(err_code(
+                            span,
+                            format!("type alias '{}' does not take type arguments", name),
+                            "E3019",
+                        ));
+                    }
+                    return self.resolve_type_depth(alias, span, depth + 1);
                 }
-                self.resolve_type_depth(alias, span, depth + 1)
+                if args.is_empty() && self.structs.contains_key(name) {
+                    return Ok(Type::Named(name.clone(), Vec::new()));
+                }
+                Err(err_code(
+                    span,
+                    format!("unknown type '{}'", name),
+                    "E3019",
+                ))
             }
             Type::Optional(inner) => Ok(Type::Optional(Box::new(
                 self.resolve_type_depth(inner, span, depth)?,

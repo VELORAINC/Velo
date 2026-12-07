@@ -18,6 +18,7 @@ pub struct Codegen {
     if_count: usize,
     scopes: Vec<HashMap<String, VarInfo>>,
     functions: HashMap<String, TypedFunction>,
+    structs: HashMap<String, TypedStruct>,
     /// Enclosing loops and matches, used by `break`/`continue` and labels.
     control_stack: Vec<ControlFrame>,
     /// For each enclosing match arm, the body label reached by `fallthrough`.
@@ -48,6 +49,7 @@ impl Codegen {
             if_count: 0,
             scopes: Vec::new(),
             functions: HashMap::new(),
+            structs: HashMap::new(),
             control_stack: Vec::new(),
             fallthrough_stack: Vec::new(),
         }
@@ -57,6 +59,9 @@ impl Codegen {
         for f in &program.functions {
             self.functions.insert(f.name.clone(), f.clone());
         }
+        for s in &program.structs {
+            self.structs.insert(s.name.clone(), s.clone());
+        }
 
         let mut body = String::new();
         for f in &program.functions {
@@ -64,6 +69,14 @@ impl Codegen {
         }
         for closure in &program.closures {
             self.emit_closure(closure, &mut body)?;
+        }
+        for s in &program.structs {
+            for m in &s.methods {
+                self.emit_method(s, m, &mut body)?;
+            }
+            if let Some(init) = &s.init {
+                self.emit_init(s, init, &mut body)?;
+            }
         }
         for f in &program.functions {
             if f.name != "main" {
@@ -79,6 +92,15 @@ impl Codegen {
         writeln!(pre, "%velo_list = type {{ i8*, i64, i64, i64 }}").unwrap();
         writeln!(pre, "%velo_map = type {{ i8*, i64, i64, i64 }}").unwrap();
         writeln!(pre, "%velo_closure = type {{ i8*, i8* }}").unwrap();
+        for s in &program.structs {
+            let fields = s
+                .fields
+                .iter()
+                .map(|f| llvm_type(&f.ty))
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(pre, "%struct.{} = type {{ {} }}", s.name, fields).unwrap();
+        }
         writeln!(pre).unwrap();
         writeln!(pre, "declare i8* @malloc(i64)").unwrap();
         writeln!(pre, "declare void @velo_show_int(i64)").unwrap();
@@ -375,6 +397,132 @@ impl Codegen {
         Ok(())
     }
 
+    fn reset_function_state(&mut self) {
+        self.scopes.clear();
+        self.scopes.push(HashMap::new());
+        self.control_stack.clear();
+        self.fallthrough_stack.clear();
+        self.tmp = 0;
+    }
+
+    fn emit_method(
+        &mut self,
+        s: &TypedStruct,
+        m: &TypedMethod,
+        out: &mut String,
+    ) -> Result<(), CodegenError> {
+        self.reset_function_state();
+        let mut params = vec![format!("%struct.{}* %self", s.name)];
+        for p in &m.params {
+            if p.inout {
+                params.push(format!("{}* %{}", llvm_type(&p.ty), p.name));
+            } else {
+                params.push(format!("{} %{}", llvm_type(&p.ty), p.name));
+            }
+        }
+        writeln!(
+            out,
+            "define {} @{}_{}({}) {{",
+            llvm_type(&m.return_type),
+            s.name,
+            m.name,
+            params.join(", ")
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        self.declare(
+            "self".to_string(),
+            VarInfo {
+                ptr: "%self".into(),
+                ty: Type::Named(s.name.clone(), Vec::new()),
+            },
+        );
+        for p in &m.params {
+            if p.inout {
+                self.declare(
+                    p.name.clone(),
+                    VarInfo {
+                        ptr: format!("%{}", p.name),
+                        ty: p.ty.clone(),
+                    },
+                );
+            } else {
+                let ptr = self.emit_box(&p.ty, &format!("%{}", p.name), out);
+                self.declare(p.name.clone(), VarInfo { ptr, ty: p.ty.clone() });
+            }
+        }
+        let terminated = self.emit_block(&m.body, out, &m.return_type, false)?;
+        if !terminated {
+            if m.return_type == Type::Void {
+                writeln!(out, "  ret void").unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "  ret {} {}",
+                    llvm_type(&m.return_type),
+                    default_value(&m.return_type)
+                )
+                .unwrap();
+            }
+        }
+        writeln!(out, "}}").unwrap();
+        writeln!(out).unwrap();
+        Ok(())
+    }
+
+    fn emit_init(
+        &mut self,
+        s: &TypedStruct,
+        init: &TypedInit,
+        out: &mut String,
+    ) -> Result<(), CodegenError> {
+        self.reset_function_state();
+        let mut params = vec![format!("%struct.{}* %self", s.name)];
+        for p in &init.params {
+            if p.inout {
+                params.push(format!("{}* %{}", llvm_type(&p.ty), p.name));
+            } else {
+                params.push(format!("{} %{}", llvm_type(&p.ty), p.name));
+            }
+        }
+        writeln!(
+            out,
+            "define void @__velo_init_{}({}) {{",
+            s.name,
+            params.join(", ")
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        self.declare(
+            "self".to_string(),
+            VarInfo {
+                ptr: "%self".into(),
+                ty: Type::Named(s.name.clone(), Vec::new()),
+            },
+        );
+        for p in &init.params {
+            if p.inout {
+                self.declare(
+                    p.name.clone(),
+                    VarInfo {
+                        ptr: format!("%{}", p.name),
+                        ty: p.ty.clone(),
+                    },
+                );
+            } else {
+                let ptr = self.emit_box(&p.ty, &format!("%{}", p.name), out);
+                self.declare(p.name.clone(), VarInfo { ptr, ty: p.ty.clone() });
+            }
+        }
+        let terminated = self.emit_block(&init.body, out, &Type::Void, false)?;
+        if !terminated {
+            writeln!(out, "  ret void").unwrap();
+        }
+        writeln!(out, "}}").unwrap();
+        writeln!(out).unwrap();
+        Ok(())
+    }
+
     fn emit_block(
         &mut self,
         block: &TypedBlock,
@@ -456,6 +604,48 @@ impl Codegen {
                     .ok_or_else(|| CodegenError::Message(format!("unknown var {name}")))?;
                 let lty = llvm_type(&var.ty);
                 writeln!(out, "  store {} {}, {}* {}", lty, val, lty, var.ptr).unwrap();
+                Ok(false)
+            }
+            TypedStmt::FieldAssign {
+                base,
+                struct_name,
+                index,
+                value,
+                ..
+            } => {
+                let val = self.emit_expr(value, out)?;
+                let var_ptr = self
+                    .lookup(base)
+                    .map(|var| var.ptr.clone())
+                    .ok_or_else(|| CodegenError::Message(format!("unknown var {base}")))?;
+                let field_ty = self
+                    .structs
+                    .get(struct_name)
+                    .and_then(|s| s.fields.get(*index))
+                    .map(|f| f.ty.clone())
+                    .ok_or_else(|| {
+                        CodegenError::Message(format!(
+                            "struct '{}' has no field index {}",
+                            struct_name, index
+                        ))
+                    })?;
+                let lty = llvm_type(&Type::Named(struct_name.clone(), Vec::new()));
+                let field_ptr = self.fresh("%fieldptr");
+                writeln!(
+                    out,
+                    "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
+                    field_ptr, lty, lty, var_ptr, index
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "  store {} {}, {}* {}",
+                    llvm_type(&field_ty),
+                    val,
+                    llvm_type(&field_ty),
+                    field_ptr
+                )
+                .unwrap();
                 Ok(false)
             }
             TypedStmt::IndexAssign {
@@ -1956,6 +2146,164 @@ impl Codegen {
                     Ok(dst)
                 }
             }
+            TypedExprKind::Construct { struct_name, args } => {
+                let s = self.structs.get(struct_name).cloned().ok_or_else(|| {
+                    CodegenError::Message(format!("unknown struct {struct_name}"))
+                })?;
+                let lty = llvm_type(&expr.ty);
+                if let Some(init) = &s.init {
+                    let ptr = self.fresh("%init");
+                    writeln!(out, "  {} = alloca {}", ptr, lty).unwrap();
+                    writeln!(
+                        out,
+                        "  store {} zeroinitializer, {}* {}",
+                        lty, lty, ptr
+                    )
+                    .unwrap();
+                    let mut arg_strs = vec![format!("{}* {}", lty, ptr)];
+                    for (a, p) in args.iter().zip(init.params.iter()) {
+                        if p.inout {
+                            let target = self.emit_lvalue(&a.value, out)?;
+                            arg_strs.push(format!("{}* {}", llvm_type(&p.ty), target));
+                        } else {
+                            let value = self.emit_expr(&a.value, out)?;
+                            arg_strs.push(format!("{} {}", llvm_type(&p.ty), value));
+                        }
+                    }
+                    writeln!(
+                        out,
+                        "  call void @__velo_init_{}({})",
+                        s.name,
+                        arg_strs.join(", ")
+                    )
+                    .unwrap();
+                    let value = self.fresh("%initv");
+                    writeln!(out, "  {} = load {}, {}* {}", value, lty, lty, ptr).unwrap();
+                    Ok(value)
+                } else {
+                    if s.fields.is_empty() {
+                        return Ok("zeroinitializer".into());
+                    }
+                    let mut aggregate = "undef".to_string();
+                    for (i, (arg, field)) in args.iter().zip(s.fields.iter()).enumerate() {
+                        let value = self.emit_expr(&arg.value, out)?;
+                        let next = self.fresh("%agg");
+                        writeln!(
+                            out,
+                            "  {} = insertvalue {} {}, {} {}, {}",
+                            next,
+                            lty,
+                            aggregate,
+                            llvm_type(&field.ty),
+                            value,
+                            i
+                        )
+                        .unwrap();
+                        aggregate = next;
+                    }
+                    Ok(aggregate)
+                }
+            }
+            TypedExprKind::Field {
+                base,
+                struct_name,
+                index,
+                ..
+            } => {
+                let s = self.structs.get(struct_name).cloned().ok_or_else(|| {
+                    CodegenError::Message(format!("unknown struct {struct_name}"))
+                })?;
+                let field_ty = s
+                    .fields
+                    .get(*index)
+                    .map(|f| f.ty.clone())
+                    .ok_or_else(|| {
+                        CodegenError::Message(format!(
+                            "struct '{}' has no field index {}",
+                            struct_name, index
+                        ))
+                    })?;
+                let value = self.emit_expr(base, out)?;
+                let slot = self.store_temp_value(&base.ty, &value, out);
+                let lty = llvm_type(&base.ty);
+                let field_ptr = self.fresh("%fieldptr");
+                writeln!(
+                    out,
+                    "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
+                    field_ptr, lty, lty, slot, index
+                )
+                .unwrap();
+                let dst = self.fresh("%field");
+                writeln!(
+                    out,
+                    "  {} = load {}, {}* {}",
+                    dst,
+                    llvm_type(&field_ty),
+                    llvm_type(&field_ty),
+                    field_ptr
+                )
+                .unwrap();
+                Ok(dst)
+            }
+            TypedExprKind::MethodCall {
+                base,
+                struct_name,
+                method,
+                args,
+            } => {
+                let s = self.structs.get(struct_name).cloned().ok_or_else(|| {
+                    CodegenError::Message(format!("unknown struct {struct_name}"))
+                })?;
+                let m = s
+                    .methods
+                    .iter()
+                    .find(|m| &m.name == method)
+                    .cloned()
+                    .ok_or_else(|| {
+                        CodegenError::Message(format!(
+                            "struct '{}' has no method '{}'",
+                            struct_name, method
+                        ))
+                    })?;
+                let self_ptr = if m.mutating {
+                    self.emit_lvalue(base, out)?
+                } else {
+                    let value = self.emit_expr(base, out)?;
+                    self.store_temp_value(&base.ty, &value, out)
+                };
+                let mut arg_strs = vec![format!(
+                    "{}* {}",
+                    llvm_type(&base.ty),
+                    self_ptr
+                )];
+                for (a, p) in args.iter().zip(m.params.iter()) {
+                    if p.inout {
+                        let target = self.emit_lvalue(&a.value, out)?;
+                        arg_strs.push(format!("{}* {}", llvm_type(&p.ty), target));
+                    } else {
+                        let value = self.emit_expr(&a.value, out)?;
+                        arg_strs.push(format!("{} {}", llvm_type(&p.ty), value));
+                    }
+                }
+                let callee = format!("{}_{}", s.name, m.name);
+                if m.return_type == Type::Void {
+                    writeln!(out, "  call void @{}({})", callee, arg_strs.join(", "))
+                        .unwrap();
+                    Ok("0".into())
+                } else {
+                    let dst = self.fresh("%call");
+                    writeln!(
+                        out,
+                        "  {} = call {} @{}({})",
+                        dst,
+                        llvm_type(&m.return_type),
+                        callee,
+                        arg_strs.join(", ")
+                    )
+                    .unwrap();
+                    Ok(dst)
+                }
+            }
             TypedExprKind::ForceUnwrap(inner) => {
                 let opt = self.emit_expr(inner, out)?;
                 let opt_ty = llvm_type(&inner.ty);
@@ -3023,6 +3371,7 @@ fn llvm_type(t: &Type) -> String {
         Type::Array(_) => "%velo_list".into(),
         Type::Dictionary(_, _) => "%velo_map".into(),
         Type::Function(_, _) => "%velo_closure".into(),
+        Type::Named(name, _) => format!("%struct.{name}"),
         Type::Never => "void".into(),
         other => format!("; unsupported type: {other}"),
     }

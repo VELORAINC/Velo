@@ -23,6 +23,7 @@ impl Parser {
     pub fn parse_program(mut self) -> Result<Program, ParseError> {
         let mut imports = Vec::new();
         let mut aliases = Vec::new();
+        let mut structs = Vec::new();
         let mut functions = Vec::new();
         while !self.check(&TokenKind::Eof) {
             if self.match_kind(&TokenKind::Semicolon) {
@@ -32,6 +33,8 @@ impl Parser {
                 imports.push(self.parse_import()?);
             } else if self.check(&TokenKind::Alias) {
                 aliases.push(self.parse_alias()?);
+            } else if self.check(&TokenKind::Struct) {
+                structs.push(self.parse_struct()?);
             } else {
                 functions.push(self.parse_function()?);
             }
@@ -39,6 +42,7 @@ impl Parser {
         Ok(Program {
             imports,
             aliases,
+            structs,
             functions,
         })
     }
@@ -63,6 +67,112 @@ impl Parser {
             path: path.lexeme.clone(),
             span: span_of(&kw),
         })
+    }
+
+    fn parse_struct(&mut self) -> Result<StructDecl, ParseError> {
+        let kw = self.consume(&TokenKind::Struct, "expected 'struct'")?;
+        let name = self.consume_ident("expected struct name")?;
+        self.consume(&TokenKind::LBrace, "expected '{' after struct name")?;
+
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        let mut init = None;
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            if self.match_kind(&TokenKind::Semicolon) {
+                continue;
+            }
+            if self.check(&TokenKind::Var) || self.check(&TokenKind::Const) {
+                let mutable = self.check(&TokenKind::Var);
+                let field_kw = self.advance().clone();
+                let field_name = self.consume_ident("expected field name")?;
+                self.consume(&TokenKind::Colon, "expected ':' after field name")?;
+                let ty = self.parse_type()?;
+                self.consume(&TokenKind::Semicolon, "expected ';' after field declaration")?;
+                fields.push(FieldDecl {
+                    name: field_name.lexeme.clone(),
+                    ty,
+                    mutable,
+                    span: span_of(&field_kw),
+                });
+            } else if self.check(&TokenKind::Mutating) || self.check(&TokenKind::Fn) {
+                let mutating = self.match_kind(&TokenKind::Mutating);
+                let fn_tok = self.consume(&TokenKind::Fn, "expected 'fn' after 'mutating'")?;
+                methods.push(self.parse_method(fn_tok, mutating)?);
+            } else if self.check(&TokenKind::Init) {
+                let init_tok = self.consume(&TokenKind::Init, "expected 'init'")?;
+                if init.is_some() {
+                    return Err(ParseError {
+                        message: "a struct can have only one 'init'".into(),
+                        line: init_tok.line,
+                        col: init_tok.col,
+                    });
+                }
+                self.consume(&TokenKind::LParen, "expected '(' after 'init'")?;
+                let params = self.parse_params_until_rparen()?;
+                let body = self.parse_block()?;
+                init = Some(InitDecl {
+                    params,
+                    body,
+                    span: span_of(&init_tok),
+                });
+            } else {
+                return Err(self.err_here("expected a field, method, or 'init' in struct body"));
+            }
+        }
+        self.consume(&TokenKind::RBrace, "expected '}' after struct body")?;
+        Ok(StructDecl {
+            name: name.lexeme.clone(),
+            fields,
+            methods,
+            init,
+            span: span_of(&kw),
+        })
+    }
+
+    fn parse_method(&mut self, fn_tok: Token, mutating: bool) -> Result<MethodDecl, ParseError> {
+        let name = self.consume_ident("expected method name")?;
+        self.consume(&TokenKind::LParen, "expected '(' after method name")?;
+        let params = self.parse_params_until_rparen()?;
+        let return_type = if self.match_kind(&TokenKind::FatArrow) {
+            self.parse_type()?
+        } else {
+            Type::Void
+        };
+        let body = self.parse_block()?;
+        Ok(MethodDecl {
+            name: name.lexeme.clone(),
+            params,
+            return_type,
+            body,
+            mutating,
+            span: span_of(&fn_tok),
+        })
+    }
+
+    fn parse_params_until_rparen(&mut self) -> Result<Vec<Param>, ParseError> {
+        let mut params = Vec::new();
+        if !self.check(&TokenKind::RParen) {
+            loop {
+                params.push(self.parse_param()?);
+                if !self.match_kind(&TokenKind::Comma) {
+                    break;
+                }
+                if self.check(&TokenKind::RParen) {
+                    break;
+                }
+            }
+        }
+        self.consume(&TokenKind::RParen, "expected ')' after parameters")?;
+        let variadic_count = params.iter().filter(|p| p.variadic).count();
+        if variadic_count > 1 {
+            return Err(self.err_here("a function can have at most one variadic parameter"));
+        }
+        if let Some(pos) = params.iter().position(|p| p.variadic) {
+            if pos + 1 != params.len() {
+                return Err(self.err_here("the variadic parameter must be the last one"));
+            }
+        }
+        Ok(params)
     }
 
     fn parse_alias(&mut self) -> Result<Alias, ParseError> {
@@ -347,6 +457,20 @@ impl Parser {
                             ))
                         }
                     },
+                    Expr::FieldAccess { base, field, span } => match *base {
+                        Expr::Ident(name, _) => statements.push(Stmt::FieldAssign {
+                            base: name,
+                            field,
+                            value,
+                            span,
+                        }),
+                        _ => {
+                            return Err(self.err_at(
+                                &self.previous().clone(),
+                                "field assignment target must be a variable",
+                            ))
+                        }
+                    },
                     _ => {
                         return Err(self.err_at(
                             &self.previous().clone(),
@@ -355,7 +479,7 @@ impl Parser {
                     }
                 }
             } else if self.match_kind(&TokenKind::Semicolon) {
-                if let Expr::Call { .. } = &expr {
+                if matches!(expr, Expr::Call { .. } | Expr::MethodCall { .. }) {
                     statements.push(Stmt::Expr(expr));
                 } else {
                     return Err(ParseError {
@@ -512,7 +636,7 @@ impl Parser {
         if self.check(&TokenKind::Fn) { return self.parse_local_function(); }
 
         // Assignment, subscript assignment, or an expression statement.
-        if self.check(&TokenKind::Ident) {
+        if self.check(&TokenKind::Ident) || self.check(&TokenKind::SelfKw) {
             let expr = self.parse_expression()?;
             if self.match_kind(&TokenKind::Eq) {
                 let value = self.parse_expression()?;
@@ -532,6 +656,19 @@ impl Parser {
                             col: span.col,
                         }),
                     },
+                    Expr::FieldAccess { base, field, span } => match *base {
+                        Expr::Ident(name, _) => Ok(Stmt::FieldAssign {
+                            base: name,
+                            field,
+                            value,
+                            span,
+                        }),
+                        _ => Err(ParseError {
+                            message: "field assignment target must be a variable".into(),
+                            line: span.line,
+                            col: span.col,
+                        }),
+                    },
                     other => Err(ParseError {
                         message: "invalid assignment target".into(),
                         line: other.span().line,
@@ -539,7 +676,7 @@ impl Parser {
                     }),
                 };
             }
-            if let Expr::Call { .. } = &expr {
+            if matches!(expr, Expr::Call { .. } | Expr::MethodCall { .. }) {
                 self.consume(&TokenKind::Semicolon, "expected ';' after expression statement")?;
                 return Ok(Stmt::Expr(expr));
             }
@@ -551,7 +688,7 @@ impl Parser {
         }
 
         let expr = self.parse_expression()?;
-        if let Expr::Call { .. } = &expr {
+        if matches!(expr, Expr::Call { .. } | Expr::MethodCall { .. }) {
             self.consume(&TokenKind::Semicolon, "expected ';' after expression statement")?;
             Ok(Stmt::Expr(expr))
         } else {
@@ -1032,20 +1169,50 @@ impl Parser {
                     span,
                 };
             } else if self.match_kind(&TokenKind::Dot) {
-                let idx_tok = self.advance().clone();
-                if idx_tok.kind != TokenKind::Int {
-                    return Err(self.err_at(&idx_tok, "expected a tuple index such as '.0' after '.'"));
+                let member = self.advance().clone();
+                if member.kind == TokenKind::Int {
+                    let index: usize = member
+                        .lexeme
+                        .parse()
+                        .map_err(|_| self.err_at(&member, "invalid tuple index"))?;
+                    let span = expr.span();
+                    expr = Expr::TupleIndex {
+                        base: Box::new(expr),
+                        index,
+                        span,
+                    };
+                } else if member.kind == TokenKind::Ident {
+                    let span = expr.span();
+                    if self.check(&TokenKind::LParen) {
+                        let mut args = self.parse_call_args()?;
+                        if self.looks_like_closure() {
+                            let brace = self.advance().clone();
+                            let closure = self.parse_closure(&brace, None)?;
+                            args.push(CallArg {
+                                label: None,
+                                value: closure,
+                                inout: false,
+                            });
+                        }
+                        expr = Expr::MethodCall {
+                            base: Box::new(expr),
+                            method: member.lexeme.clone(),
+                            args,
+                            span,
+                        };
+                    } else {
+                        expr = Expr::FieldAccess {
+                            base: Box::new(expr),
+                            field: member.lexeme.clone(),
+                            span,
+                        };
+                    }
+                } else {
+                    return Err(self.err_at(
+                        &member,
+                        "expected a field name or tuple index after '.'",
+                    ));
                 }
-                let index: usize = idx_tok
-                    .lexeme
-                    .parse()
-                    .map_err(|_| self.err_at(&idx_tok, "invalid tuple index"))?;
-                let span = expr.span();
-                expr = Expr::TupleIndex {
-                    base: Box::new(expr),
-                    index,
-                    span,
-                };
             } else if self.match_kind(&TokenKind::Bang) {
                 let tok = self.previous().clone();
                 expr = Expr::ForceUnwrap(Box::new(expr), span_of(&tok));
@@ -1087,6 +1254,7 @@ impl Parser {
                     .ok_or_else(|| self.err_at(&tok, "invalid character literal"))?;
                 Ok(Expr::Char(ch, span_of(&tok)))
             }
+            TokenKind::SelfKw => Ok(Expr::Ident("self".into(), span_of(&tok))),
             TokenKind::True => Ok(Expr::Bool(true, span_of(&tok))),
             TokenKind::False => Ok(Expr::Bool(false, span_of(&tok))),
             TokenKind::Nil => Ok(Expr::Nil(span_of(&tok))),
@@ -1290,6 +1458,7 @@ impl Parser {
                 | TokenKind::String
                 | TokenKind::InterpolatedString
                 | TokenKind::Ident
+                | TokenKind::SelfKw
                 | TokenKind::LParen
                 | TokenKind::LBracket
                 | TokenKind::LBrace

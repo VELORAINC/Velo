@@ -32,7 +32,42 @@ impl Span {
 pub struct Program {
     pub imports: Vec<Import>,
     pub aliases: Vec<Alias>,
+    pub structs: Vec<StructDecl>,
     pub functions: Vec<Function>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructDecl {
+    pub name: String,
+    pub fields: Vec<FieldDecl>,
+    pub methods: Vec<MethodDecl>,
+    pub init: Option<InitDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldDecl {
+    pub name: String,
+    pub ty: Type,
+    pub mutable: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MethodDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: Type,
+    pub body: Block,
+    pub mutating: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InitDecl {
+    pub params: Vec<Param>,
+    pub body: Block,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -263,6 +298,12 @@ pub enum Stmt {
         value: Expr,
         span: Span,
     },
+    FieldAssign {
+        base: String,
+        field: String,
+        value: Expr,
+        span: Span,
+    },
     IndexAssign {
         base: String,
         index: Expr,
@@ -402,6 +443,17 @@ pub enum Expr {
         args: Vec<CallArg>,
         span: Span,
     },
+    FieldAccess {
+        base: Box<Expr>,
+        field: String,
+        span: Span,
+    },
+    MethodCall {
+        base: Box<Expr>,
+        method: String,
+        args: Vec<CallArg>,
+        span: Span,
+    },
     /// A closure literal: `{ [captures] (params) => body }`.
     Closure {
         captures: Option<Vec<String>>,
@@ -443,6 +495,8 @@ impl Expr {
             | Expr::Unary { span: s, .. }
             | Expr::Binary { span: s, .. }
             | Expr::Call { span: s, .. }
+            | Expr::FieldAccess { span: s, .. }
+            | Expr::MethodCall { span: s, .. }
             | Expr::Closure { span: s, .. }
             | Expr::Group(_, s)
             | Expr::ForceUnwrap(_, s)
@@ -486,6 +540,41 @@ pub enum BinaryOp {
 pub struct TypedProgram {
     pub functions: Vec<TypedFunction>,
     pub closures: Vec<TypedClosure>,
+    pub structs: Vec<TypedStruct>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedStruct {
+    pub name: String,
+    pub fields: Vec<TypedField>,
+    pub methods: Vec<TypedMethod>,
+    pub init: Option<TypedInit>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedField {
+    pub name: String,
+    pub ty: Type,
+    pub mutable: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedMethod {
+    pub name: String,
+    pub params: Vec<TypedParam>,
+    pub return_type: Type,
+    pub body: TypedBlock,
+    pub mutating: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedInit {
+    pub params: Vec<TypedParam>,
+    pub body: TypedBlock,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -551,6 +640,14 @@ pub enum TypedStmt {
     },
     Assign {
         name: String,
+        value: TypedExpr,
+        span: Span,
+    },
+    FieldAssign {
+        base: String,
+        struct_name: String,
+        field: String,
+        index: usize,
         value: TypedExpr,
         span: Span,
     },
@@ -698,6 +795,22 @@ pub enum TypedExprKind {
     },
     CallValue {
         callee: Box<TypedExpr>,
+        args: Vec<TypedCallArg>,
+    },
+    Field {
+        base: Box<TypedExpr>,
+        struct_name: String,
+        field: String,
+        index: usize,
+    },
+    MethodCall {
+        base: Box<TypedExpr>,
+        struct_name: String,
+        method: String,
+        args: Vec<TypedCallArg>,
+    },
+    Construct {
+        struct_name: String,
         args: Vec<TypedCallArg>,
     },
     Group(Box<TypedExpr>),
