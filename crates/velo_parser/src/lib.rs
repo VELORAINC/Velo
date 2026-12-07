@@ -13,17 +13,28 @@ pub struct ParseError {
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    extra_structs: Vec<StructDecl>,
+    extra_enums: Vec<EnumDecl>,
+    extra_classes: Vec<ClassDecl>,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            extra_structs: Vec::new(),
+            extra_enums: Vec::new(),
+            extra_classes: Vec::new(),
+        }
     }
 
     pub fn parse_program(mut self) -> Result<Program, ParseError> {
         let mut imports = Vec::new();
         let mut aliases = Vec::new();
         let mut structs = Vec::new();
+        let mut enums = Vec::new();
+        let mut classes = Vec::new();
         let mut functions = Vec::new();
         while !self.check(&TokenKind::Eof) {
             if self.match_kind(&TokenKind::Semicolon) {
@@ -34,15 +45,24 @@ impl Parser {
             } else if self.check(&TokenKind::Alias) {
                 aliases.push(self.parse_alias()?);
             } else if self.check(&TokenKind::Struct) {
-                structs.push(self.parse_struct()?);
+                structs.push(self.parse_struct_with_prefix(None)?);
+            } else if self.check(&TokenKind::Enum) {
+                enums.push(self.parse_enum_with_prefix(None)?);
+            } else if self.check(&TokenKind::Class) {
+                classes.push(self.parse_class_with_prefix(None)?);
             } else {
                 functions.push(self.parse_function()?);
             }
         }
+        structs.extend(self.extra_structs);
+        enums.extend(self.extra_enums);
+        classes.extend(self.extra_classes);
         Ok(Program {
             imports,
             aliases,
             structs,
+            enums,
+            classes,
             functions,
         })
     }
@@ -70,18 +90,44 @@ impl Parser {
     }
 
     fn parse_struct(&mut self) -> Result<StructDecl, ParseError> {
+        self.parse_struct_with_prefix(None)
+    }
+
+    fn parse_struct_with_prefix(
+        &mut self,
+        prefix: Option<String>,
+    ) -> Result<StructDecl, ParseError> {
         let kw = self.consume(&TokenKind::Struct, "expected 'struct'")?;
-        let name = self.consume_ident("expected struct name")?;
+        let name_tok = self.consume_ident("expected struct name")?;
+        let name = match prefix {
+            Some(prefix) => format!("{}.{}", prefix, name_tok.lexeme),
+            None => name_tok.lexeme.clone(),
+        };
         self.consume(&TokenKind::LBrace, "expected '{' after struct name")?;
 
         let mut fields = Vec::new();
         let mut methods = Vec::new();
         let mut init = None;
+        let mut subscript = None;
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             if self.match_kind(&TokenKind::Semicolon) {
                 continue;
             }
-            if self.check(&TokenKind::Var) || self.check(&TokenKind::Const) {
+            if self.check(&TokenKind::Struct) {
+                let nested = self.parse_struct_with_prefix(Some(name.clone()))?;
+                self.extra_structs.push(nested);
+            } else if self.check(&TokenKind::Enum) {
+                let nested = self.parse_enum_with_prefix(Some(name.clone()))?;
+                self.extra_enums.push(nested);
+            } else if self.check(&TokenKind::Class) {
+                let nested = self.parse_class_with_prefix(Some(name.clone()))?;
+                self.extra_classes.push(nested);
+            } else if self.check(&TokenKind::Subscript) {
+                if subscript.is_some() {
+                    return Err(self.err_here("a type can have only one subscript"));
+                }
+                subscript = Some(self.parse_subscript()?);
+            } else if self.check(&TokenKind::Var) || self.check(&TokenKind::Const) {
                 let mutable = self.check(&TokenKind::Var);
                 let field_kw = self.advance().clone();
                 let field_name = self.consume_ident("expected field name")?;
@@ -97,7 +143,7 @@ impl Parser {
             } else if self.check(&TokenKind::Mutating) || self.check(&TokenKind::Fn) {
                 let mutating = self.match_kind(&TokenKind::Mutating);
                 let fn_tok = self.consume(&TokenKind::Fn, "expected 'fn' after 'mutating'")?;
-                methods.push(self.parse_method(fn_tok, mutating)?);
+                methods.push(self.parse_method(fn_tok, mutating, false)?);
             } else if self.check(&TokenKind::Init) {
                 let init_tok = self.consume(&TokenKind::Init, "expected 'init'")?;
                 if init.is_some() {
@@ -121,15 +167,232 @@ impl Parser {
         }
         self.consume(&TokenKind::RBrace, "expected '}' after struct body")?;
         Ok(StructDecl {
-            name: name.lexeme.clone(),
+            name,
             fields,
             methods,
             init,
+            subscript,
             span: span_of(&kw),
         })
     }
 
-    fn parse_method(&mut self, fn_tok: Token, mutating: bool) -> Result<MethodDecl, ParseError> {
+    fn parse_subscript(&mut self) -> Result<SubscriptDecl, ParseError> {
+        let kw = self.consume(&TokenKind::Subscript, "expected 'subscript'")?;
+        self.consume(&TokenKind::LParen, "expected '(' after 'subscript'")?;
+        let param = self.parse_param()?;
+        self.consume(&TokenKind::RParen, "expected ')' after subscript parameter")?;
+        self.consume(&TokenKind::FatArrow, "expected '=>' after subscript parameter")?;
+        let return_type = self.parse_type()?;
+        self.consume(&TokenKind::LBrace, "expected '{' after subscript return type")?;
+
+        let get_tok = self.consume_ident("expected 'get' in subscript")?;
+        if get_tok.lexeme != "get" {
+            return Err(ParseError {
+                message: "expected 'get' in subscript".into(),
+                line: get_tok.line,
+                col: get_tok.col,
+            });
+        }
+        let get_body = self.parse_block()?;
+        let set_body = if self.check(&TokenKind::Ident) && self.peek().lexeme == "set" {
+            self.advance();
+            Some(self.parse_block()?)
+        } else {
+            None
+        };
+        self.consume(&TokenKind::RBrace, "expected '}' after subscript")?;
+        Ok(SubscriptDecl {
+            param,
+            return_type,
+            get_body,
+            set_body,
+            span: span_of(&kw),
+        })
+    }
+
+    fn parse_enum(&mut self) -> Result<EnumDecl, ParseError> {
+        self.parse_enum_with_prefix(None)
+    }
+
+    fn parse_enum_with_prefix(
+        &mut self,
+        prefix: Option<String>,
+    ) -> Result<EnumDecl, ParseError> {
+        let kw = self.consume(&TokenKind::Enum, "expected 'enum'")?;
+        let name_tok = self.consume_ident("expected enum name")?;
+        let name = match prefix {
+            Some(prefix) => format!("{}.{}", prefix, name_tok.lexeme),
+            None => name_tok.lexeme.clone(),
+        };
+        self.consume(&TokenKind::LBrace, "expected '{' after enum name")?;
+
+        let mut cases = Vec::new();
+        let mut methods = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            if self.match_kind(&TokenKind::Semicolon) {
+                continue;
+            }
+            if self.check(&TokenKind::Struct) {
+                let nested = self.parse_struct_with_prefix(Some(name.clone()))?;
+                self.extra_structs.push(nested);
+            } else if self.check(&TokenKind::Enum) {
+                let nested = self.parse_enum_with_prefix(Some(name.clone()))?;
+                self.extra_enums.push(nested);
+            } else if self.check(&TokenKind::Class) {
+                let nested = self.parse_class_with_prefix(Some(name.clone()))?;
+                self.extra_classes.push(nested);
+            } else if self.check(&TokenKind::Case) {
+                let case_kw = self.consume(&TokenKind::Case, "expected 'case'")?;
+                let case_name = self.consume_ident("expected case name")?;
+                let mut associated = Vec::new();
+                if self.match_kind(&TokenKind::LParen) {
+                    if !self.check(&TokenKind::RParen) {
+                        loop {
+                            associated.push(self.parse_type()?);
+                            if !self.match_kind(&TokenKind::Comma) {
+                                break;
+                            }
+                            if self.check(&TokenKind::RParen) {
+                                break;
+                            }
+                        }
+                    }
+                    self.consume(&TokenKind::RParen, "expected ')' after case types")?;
+                }
+                self.consume(&TokenKind::Semicolon, "expected ';' after enum case")?;
+                cases.push(EnumCaseDecl {
+                    name: case_name.lexeme.clone(),
+                    associated,
+                    span: span_of(&case_kw),
+                });
+            } else if self.check(&TokenKind::Fn) || self.check(&TokenKind::Mutating) {
+                let mutating = self.match_kind(&TokenKind::Mutating);
+                let fn_tok = self.consume(&TokenKind::Fn, "expected 'fn'")?;
+                methods.push(self.parse_method(fn_tok, mutating, false)?);
+            } else {
+                return Err(self.err_here("expected 'case' or a method in enum body"));
+            }
+        }
+        self.consume(&TokenKind::RBrace, "expected '}' after enum body")?;
+        Ok(EnumDecl {
+            name,
+            cases,
+            methods,
+            span: span_of(&kw),
+        })
+    }
+
+    fn parse_class(&mut self) -> Result<ClassDecl, ParseError> {
+        self.parse_class_with_prefix(None)
+    }
+
+    fn parse_class_with_prefix(
+        &mut self,
+        prefix: Option<String>,
+    ) -> Result<ClassDecl, ParseError> {
+        let kw = self.consume(&TokenKind::Class, "expected 'class'")?;
+        let name_tok = self.consume_ident("expected class name")?;
+        let name = match prefix {
+            Some(prefix) => format!("{}.{}", prefix, name_tok.lexeme),
+            None => name_tok.lexeme.clone(),
+        };
+        let superclass = if self.match_kind(&TokenKind::Colon) {
+            Some(self.consume_ident("expected superclass name")?.lexeme.clone())
+        } else {
+            None
+        };
+        self.consume(&TokenKind::LBrace, "expected '{' after class name")?;
+
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        let mut init = None;
+        let mut deinit = None;
+        let mut subscript = None;
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            if self.match_kind(&TokenKind::Semicolon) {
+                continue;
+            }
+            if self.check(&TokenKind::Struct) {
+                let nested = self.parse_struct_with_prefix(Some(name.clone()))?;
+                self.extra_structs.push(nested);
+            } else if self.check(&TokenKind::Enum) {
+                let nested = self.parse_enum_with_prefix(Some(name.clone()))?;
+                self.extra_enums.push(nested);
+            } else if self.check(&TokenKind::Class) {
+                let nested = self.parse_class_with_prefix(Some(name.clone()))?;
+                self.extra_classes.push(nested);
+            } else if self.check(&TokenKind::Subscript) {
+                if subscript.is_some() {
+                    return Err(self.err_here("a type can have only one subscript"));
+                }
+                subscript = Some(self.parse_subscript()?);
+            } else if self.check(&TokenKind::Var) || self.check(&TokenKind::Const) {
+                let mutable = self.check(&TokenKind::Var);
+                let field_kw = self.advance().clone();
+                let field_name = self.consume_ident("expected field name")?;
+                self.consume(&TokenKind::Colon, "expected ':' after field name")?;
+                let ty = self.parse_type()?;
+                self.consume(&TokenKind::Semicolon, "expected ';' after field declaration")?;
+                fields.push(FieldDecl {
+                    name: field_name.lexeme.clone(),
+                    ty,
+                    mutable,
+                    span: span_of(&field_kw),
+                });
+            } else if self.check(&TokenKind::Override) {
+                self.advance();
+                let fn_tok = self.consume(&TokenKind::Fn, "expected 'fn' after 'override'")?;
+                methods.push(self.parse_method(fn_tok, false, true)?);
+            } else if self.check(&TokenKind::Fn) {
+                let fn_tok = self.consume(&TokenKind::Fn, "expected 'fn'")?;
+                methods.push(self.parse_method(fn_tok, false, false)?);
+            } else if self.check(&TokenKind::Init) {
+                let init_tok = self.consume(&TokenKind::Init, "expected 'init'")?;
+                if init.is_some() {
+                    return Err(ParseError {
+                        message: "a class can have only one 'init'".into(),
+                        line: init_tok.line,
+                        col: init_tok.col,
+                    });
+                }
+                self.consume(&TokenKind::LParen, "expected '(' after 'init'")?;
+                let params = self.parse_params_until_rparen()?;
+                let body = self.parse_block()?;
+                init = Some(InitDecl {
+                    params,
+                    body,
+                    span: span_of(&init_tok),
+                });
+            } else if self.check(&TokenKind::Deinit) {
+                let deinit_tok = self.consume(&TokenKind::Deinit, "expected 'deinit'")?;
+                let body = self.parse_block()?;
+                deinit = Some(DeinitDecl {
+                    body,
+                    span: span_of(&deinit_tok),
+                });
+            } else {
+                return Err(self.err_here("expected a field, method, 'init', or 'deinit' in class body"));
+            }
+        }
+        self.consume(&TokenKind::RBrace, "expected '}' after class body")?;
+        Ok(ClassDecl {
+            name,
+            superclass,
+            fields,
+            methods,
+            init,
+            deinit,
+            subscript,
+            span: span_of(&kw),
+        })
+    }
+
+    fn parse_method(
+        &mut self,
+        fn_tok: Token,
+        mutating: bool,
+        is_override: bool,
+    ) -> Result<MethodDecl, ParseError> {
         let name = self.consume_ident("expected method name")?;
         self.consume(&TokenKind::LParen, "expected '(' after method name")?;
         let params = self.parse_params_until_rparen()?;
@@ -145,6 +408,7 @@ impl Parser {
             return_type,
             body,
             mutating,
+            is_override,
             span: span_of(&fn_tok),
         })
     }
@@ -479,7 +743,7 @@ impl Parser {
                     }
                 }
             } else if self.match_kind(&TokenKind::Semicolon) {
-                if matches!(expr, Expr::Call { .. } | Expr::MethodCall { .. }) {
+                if matches!(expr, Expr::Call { .. } | Expr::MethodCall { .. } | Expr::OptionalMethodCall { .. }) {
                     statements.push(Stmt::Expr(expr));
                 } else {
                     return Err(ParseError {
@@ -566,7 +830,15 @@ impl Parser {
                     Type::Tuple(items)
                 }
             }
-            TokenKind::Ident => Type::Named(tok.lexeme.clone(), Vec::new()),
+            TokenKind::Ident => {
+                let mut name = tok.lexeme.clone();
+                while self.match_kind(&TokenKind::Dot) {
+                    let part = self.consume_ident("expected nested type name after '.'")?;
+                    name.push('.');
+                    name.push_str(&part.lexeme);
+                }
+                Type::Named(name, Vec::new())
+            }
             _ => {
                 return Err(self.err_at(
                     &tok,
@@ -636,7 +908,10 @@ impl Parser {
         if self.check(&TokenKind::Fn) { return self.parse_local_function(); }
 
         // Assignment, subscript assignment, or an expression statement.
-        if self.check(&TokenKind::Ident) || self.check(&TokenKind::SelfKw) {
+        if self.check(&TokenKind::Ident)
+            || self.check(&TokenKind::SelfKw)
+            || self.check(&TokenKind::Super)
+        {
             let expr = self.parse_expression()?;
             if self.match_kind(&TokenKind::Eq) {
                 let value = self.parse_expression()?;
@@ -676,7 +951,7 @@ impl Parser {
                     }),
                 };
             }
-            if matches!(expr, Expr::Call { .. } | Expr::MethodCall { .. }) {
+            if matches!(expr, Expr::Call { .. } | Expr::MethodCall { .. } | Expr::OptionalMethodCall { .. }) {
                 self.consume(&TokenKind::Semicolon, "expected ';' after expression statement")?;
                 return Ok(Stmt::Expr(expr));
             }
@@ -688,7 +963,7 @@ impl Parser {
         }
 
         let expr = self.parse_expression()?;
-        if matches!(expr, Expr::Call { .. } | Expr::MethodCall { .. }) {
+        if matches!(expr, Expr::Call { .. } | Expr::MethodCall { .. } | Expr::OptionalMethodCall { .. }) {
             self.consume(&TokenKind::Semicolon, "expected ';' after expression statement")?;
             Ok(Stmt::Expr(expr))
         } else {
@@ -949,6 +1224,32 @@ impl Parser {
             self.advance();
             return Ok(Pattern::Nil(span_of(&tok)));
         }
+        if self.check(&TokenKind::Ident) && self.check_at(1, &TokenKind::Dot) {
+            let enum_name = self.advance().lexeme.clone();
+            self.advance(); // '.'
+            let case_name = self.consume_ident("expected case name after '.'")?;
+            let mut args = Vec::new();
+            if self.match_kind(&TokenKind::LParen) {
+                if !self.check(&TokenKind::RParen) {
+                    loop {
+                        args.push(self.parse_pattern()?);
+                        if !self.match_kind(&TokenKind::Comma) {
+                            break;
+                        }
+                        if self.check(&TokenKind::RParen) {
+                            break;
+                        }
+                    }
+                }
+                self.consume(&TokenKind::RParen, "expected ')' after enum pattern")?;
+            }
+            return Ok(Pattern::Enum {
+                enum_name,
+                case_name: case_name.lexeme.clone(),
+                args,
+                span: span_of(&tok),
+            });
+        }
         if self.check(&TokenKind::LParen) {
             self.advance();
             let mut items = Vec::new();
@@ -1087,11 +1388,45 @@ impl Parser {
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, ParseError> {
-        let mut expr = self.parse_nil_coalesce()?;
+        let mut expr = self.parse_cast()?;
         while let Some(op) = self.match_binary(&[TokenKind::Lt, TokenKind::Lte, TokenKind::Gt, TokenKind::Gte]) {
-            let right = self.parse_nil_coalesce()?;
+            let right = self.parse_cast()?;
             let span = expr.span();
             expr = Expr::Binary { op, left: Box::new(expr), right: Box::new(right), span };
+        }
+        Ok(expr)
+    }
+
+    fn parse_cast(&mut self) -> Result<Expr, ParseError> {
+        let mut expr = self.parse_nil_coalesce()?;
+        loop {
+            if self.match_kind(&TokenKind::Is) {
+                let ty = self.parse_type()?;
+                let span = expr.span();
+                expr = Expr::Is {
+                    value: Box::new(expr),
+                    ty,
+                    span,
+                };
+            } else if self.match_kind(&TokenKind::As) {
+                let mode = if self.match_kind(&TokenKind::Question) {
+                    CastMode::Optional
+                } else if self.match_kind(&TokenKind::Bang) {
+                    CastMode::Forced
+                } else {
+                    CastMode::Static
+                };
+                let ty = self.parse_type()?;
+                let span = expr.span();
+                expr = Expr::Cast {
+                    value: Box::new(expr),
+                    ty,
+                    mode,
+                    span,
+                };
+            } else {
+                break;
+            }
         }
         Ok(expr)
     }
@@ -1168,6 +1503,39 @@ impl Parser {
                     index: Box::new(index),
                     span,
                 };
+            } else if self.match_kind(&TokenKind::QuestionDot) {
+                let member = self.advance().clone();
+                if member.kind != TokenKind::Ident {
+                    return Err(self.err_at(
+                        &member,
+                        "expected a field name or method after '?.'",
+                    ));
+                }
+                let span = expr.span();
+                if self.check(&TokenKind::LParen) {
+                    let mut args = self.parse_call_args()?;
+                    if self.looks_like_closure() {
+                        let brace = self.advance().clone();
+                        let closure = self.parse_closure(&brace, None)?;
+                        args.push(CallArg {
+                            label: None,
+                            value: closure,
+                            inout: false,
+                        });
+                    }
+                    expr = Expr::OptionalMethodCall {
+                        base: Box::new(expr),
+                        method: member.lexeme.clone(),
+                        args,
+                        span,
+                    };
+                } else {
+                    expr = Expr::OptionalFieldAccess {
+                        base: Box::new(expr),
+                        field: member.lexeme.clone(),
+                        span,
+                    };
+                }
             } else if self.match_kind(&TokenKind::Dot) {
                 let member = self.advance().clone();
                 if member.kind == TokenKind::Int {
@@ -1181,7 +1549,7 @@ impl Parser {
                         index,
                         span,
                     };
-                } else if member.kind == TokenKind::Ident {
+                } else if matches!(member.kind, TokenKind::Ident | TokenKind::Init) {
                     let span = expr.span();
                     if self.check(&TokenKind::LParen) {
                         let mut args = self.parse_call_args()?;
@@ -1255,6 +1623,7 @@ impl Parser {
                 Ok(Expr::Char(ch, span_of(&tok)))
             }
             TokenKind::SelfKw => Ok(Expr::Ident("self".into(), span_of(&tok))),
+            TokenKind::Super => Ok(Expr::Ident("super".into(), span_of(&tok))),
             TokenKind::True => Ok(Expr::Bool(true, span_of(&tok))),
             TokenKind::False => Ok(Expr::Bool(false, span_of(&tok))),
             TokenKind::Nil => Ok(Expr::Nil(span_of(&tok))),
@@ -1459,6 +1828,7 @@ impl Parser {
                 | TokenKind::InterpolatedString
                 | TokenKind::Ident
                 | TokenKind::SelfKw
+                | TokenKind::Super
                 | TokenKind::LParen
                 | TokenKind::LBracket
                 | TokenKind::LBrace

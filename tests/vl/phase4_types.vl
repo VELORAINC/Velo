@@ -1,0 +1,117 @@
+enum Token {
+    case number(Int);
+    case word(String);
+    case end;
+
+    fn describe() => String {
+        match self {
+            when Token.number(n): return "numero {n}";
+            when Token.word(w): return "palabra " + w;
+            when Token.end: return "fin";
+        }
+    }
+}
+
+struct Vec2 {
+    var x: Int;
+    var y: Int;
+
+    subscript(index: Int) => Int {
+        get {
+            if index == 0 { return x; }
+            return y;
+        }
+        set {
+            if index == 0 { x = newValue; } else { y = newValue; }
+        }
+    }
+}
+
+struct Warehouse {
+    struct Slot {
+        var count: Int;
+    }
+
+    var slot: Slot;
+}
+
+class Animal {
+    var name: String;
+
+    init(name: String) {
+        self.name = name;
+    }
+
+    fn speak() => String {
+        return "...";
+    }
+
+    fn describe() => String {
+        return name + " dice " + speak();
+    }
+
+    deinit {
+        // ARC arrives in Phase 6; this is compiled but not invoked yet.
+        show("deinit");
+    }
+}
+
+class Dog: Animal {
+    var tricks: Int;
+
+    init(name: String, tricks: Int) {
+        super.init(name: name);
+        self.tricks = tricks;
+    }
+
+    override fn speak() => String {
+        return "guau";
+    }
+}
+
+class Cat: Animal {
+    init(name: String) {
+        super.init(name: name);
+    }
+
+    override fn speak() => String {
+        return "miau";
+    }
+}
+
+fn main() {
+    var tokens: List[Token] = [Token.number(42), Token.word("hola"), Token.end];
+    for token in tokens {
+        show(token);
+        show(token.describe());
+    }
+
+    var v = Vec2(x: 1, y: 2);
+    show(v[0]);
+    show(v[1]);
+    v[1] = 9;
+    show(v.y);
+
+    var w = Warehouse(slot: Warehouse.Slot(count: 3));
+    show(w.slot.count);
+
+    var animals: List[Animal] = [
+        Dog(name: "Rex", tricks: 3),
+        Cat(name: "Mishi"),
+    ];
+    for animal in animals {
+        show(animal.describe());
+        if animal is Dog {
+            var dog = animal as! Dog;
+            show(dog.tricks);
+        }
+    }
+
+    var maybe: Animal? = animals[0];
+    show(maybe?.name);
+    show(maybe?.speak());
+    show(maybe is Dog);
+
+    var none: Animal? = nil;
+    show(none?.name);
+}

@@ -33,7 +33,42 @@ pub struct Program {
     pub imports: Vec<Import>,
     pub aliases: Vec<Alias>,
     pub structs: Vec<StructDecl>,
+    pub enums: Vec<EnumDecl>,
+    pub classes: Vec<ClassDecl>,
     pub functions: Vec<Function>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDecl {
+    pub name: String,
+    pub cases: Vec<EnumCaseDecl>,
+    pub methods: Vec<MethodDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumCaseDecl {
+    pub name: String,
+    pub associated: Vec<Type>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassDecl {
+    pub name: String,
+    pub superclass: Option<String>,
+    pub fields: Vec<FieldDecl>,
+    pub methods: Vec<MethodDecl>,
+    pub init: Option<InitDecl>,
+    pub deinit: Option<DeinitDecl>,
+    pub subscript: Option<SubscriptDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeinitDecl {
+    pub body: Block,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +77,16 @@ pub struct StructDecl {
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<MethodDecl>,
     pub init: Option<InitDecl>,
+    pub subscript: Option<SubscriptDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubscriptDecl {
+    pub param: Param,
+    pub return_type: Type,
+    pub get_body: Block,
+    pub set_body: Option<Block>,
     pub span: Span,
 }
 
@@ -60,6 +105,7 @@ pub struct MethodDecl {
     pub return_type: Type,
     pub body: Block,
     pub mutating: bool,
+    pub is_override: bool,
     pub span: Span,
 }
 
@@ -148,6 +194,8 @@ pub enum Type {
     Dictionary(Box<Type>, Box<Type>),
     Function(Vec<Type>, Box<Type>),
     Named(String, Vec<Type>),
+    Enum(String),
+    ClassRef(String),
     TypeParam(String),
 }
 
@@ -247,6 +295,7 @@ impl fmt::Display for Type {
                 }
                 write!(f, ") => {}", ret)
             }
+            Type::Enum(name) | Type::ClassRef(name) => write!(f, "{}", name),
             Type::Named(name, args) => {
                 write!(f, "{}", name)?;
                 if !args.is_empty() {
@@ -385,13 +434,22 @@ pub enum Pattern {
     Wildcard(Span),
     Nil(Span),
     Tuple(Vec<Pattern>, Span),
+    Enum {
+        enum_name: String,
+        case_name: String,
+        args: Vec<Pattern>,
+        span: Span,
+    },
     Expr(Expr),
 }
 
 impl Pattern {
     pub fn span(&self) -> Span {
         match self {
-            Pattern::Wildcard(s) | Pattern::Nil(s) | Pattern::Tuple(_, s) => *s,
+            Pattern::Wildcard(s)
+            | Pattern::Nil(s)
+            | Pattern::Tuple(_, s)
+            | Pattern::Enum { span: s, .. } => *s,
             Pattern::Expr(e) => e.span(),
         }
     }
@@ -454,6 +512,28 @@ pub enum Expr {
         args: Vec<CallArg>,
         span: Span,
     },
+    OptionalFieldAccess {
+        base: Box<Expr>,
+        field: String,
+        span: Span,
+    },
+    OptionalMethodCall {
+        base: Box<Expr>,
+        method: String,
+        args: Vec<CallArg>,
+        span: Span,
+    },
+    Is {
+        value: Box<Expr>,
+        ty: Type,
+        span: Span,
+    },
+    Cast {
+        value: Box<Expr>,
+        ty: Type,
+        mode: CastMode,
+        span: Span,
+    },
     /// A closure literal: `{ [captures] (params) => body }`.
     Closure {
         captures: Option<Vec<String>>,
@@ -497,6 +577,10 @@ impl Expr {
             | Expr::Call { span: s, .. }
             | Expr::FieldAccess { span: s, .. }
             | Expr::MethodCall { span: s, .. }
+            | Expr::OptionalFieldAccess { span: s, .. }
+            | Expr::OptionalMethodCall { span: s, .. }
+            | Expr::Is { span: s, .. }
+            | Expr::Cast { span: s, .. }
             | Expr::Closure { span: s, .. }
             | Expr::Group(_, s)
             | Expr::ForceUnwrap(_, s)
@@ -504,6 +588,13 @@ impl Expr {
             | Expr::Range { span: s, .. } => *s,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastMode {
+    Static,
+    Optional,
+    Forced,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -541,6 +632,45 @@ pub struct TypedProgram {
     pub functions: Vec<TypedFunction>,
     pub closures: Vec<TypedClosure>,
     pub structs: Vec<TypedStruct>,
+    pub enums: Vec<TypedEnum>,
+    pub classes: Vec<TypedClass>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedEnum {
+    pub name: String,
+    pub cases: Vec<TypedEnumCase>,
+    pub methods: Vec<TypedMethod>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedEnumCase {
+    pub name: String,
+    pub associated: Vec<Type>,
+    pub tag: usize,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedClass {
+    pub name: String,
+    pub superclass: Option<String>,
+    pub fields: Vec<TypedField>,
+    pub methods: Vec<TypedMethod>,
+    pub init: Option<TypedInit>,
+    pub deinit: Option<TypedDeinit>,
+    pub subscript: Option<TypedSubscript>,
+    pub class_id: usize,
+    /// Includes inherited fields first.
+    pub all_fields: Vec<TypedField>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedDeinit {
+    pub body: TypedBlock,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -549,6 +679,16 @@ pub struct TypedStruct {
     pub fields: Vec<TypedField>,
     pub methods: Vec<TypedMethod>,
     pub init: Option<TypedInit>,
+    pub subscript: Option<TypedSubscript>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedSubscript {
+    pub param: TypedParam,
+    pub return_type: Type,
+    pub get_body: TypedBlock,
+    pub set_body: Option<TypedBlock>,
     pub span: Span,
 }
 
@@ -567,6 +707,7 @@ pub struct TypedMethod {
     pub return_type: Type,
     pub body: TypedBlock,
     pub mutating: bool,
+    pub is_override: bool,
     pub span: Span,
 }
 
@@ -648,12 +789,21 @@ pub enum TypedStmt {
         struct_name: String,
         field: String,
         index: usize,
+        is_class: bool,
         value: TypedExpr,
         span: Span,
     },
     IndexAssign {
         base: String,
         base_ty: Type,
+        index: TypedExpr,
+        value: TypedExpr,
+        span: Span,
+    },
+    ObjectIndexAssign {
+        base: String,
+        container: String,
+        is_class: bool,
         index: TypedExpr,
         value: TypedExpr,
         span: Span,
@@ -732,6 +882,13 @@ pub enum TypedPattern {
     Wildcard,
     Nil,
     Tuple(Vec<TypedPattern>),
+    Enum {
+        enum_name: String,
+        case_name: String,
+        tag: usize,
+        payload_types: Vec<Type>,
+        bindings: Vec<Option<(String, Type)>>,
+    },
     Value(TypedExpr),
 }
 
@@ -774,6 +931,12 @@ pub enum TypedExprKind {
         base: Box<TypedExpr>,
         index: Box<TypedExpr>,
     },
+    ObjectSubscript {
+        base: Box<TypedExpr>,
+        container: String,
+        index: Box<TypedExpr>,
+        is_class: bool,
+    },
     Convert(Box<TypedExpr>),
     Count(Box<TypedExpr>),
     Append {
@@ -802,16 +965,63 @@ pub enum TypedExprKind {
         struct_name: String,
         field: String,
         index: usize,
+        is_class: bool,
     },
     MethodCall {
         base: Box<TypedExpr>,
         struct_name: String,
         method: String,
         args: Vec<TypedCallArg>,
+        is_class: bool,
     },
     Construct {
         struct_name: String,
         args: Vec<TypedCallArg>,
+    },
+    EnumValue {
+        enum_name: String,
+        case_name: String,
+        tag: usize,
+        args: Vec<TypedExpr>,
+    },
+    ConstructClass {
+        class_name: String,
+        args: Vec<TypedCallArg>,
+        class_id: usize,
+    },
+    OptionalField {
+        base: Box<TypedExpr>,
+        struct_name: String,
+        field: String,
+        index: usize,
+        is_class: bool,
+    },
+    OptionalMethodCall {
+        base: Box<TypedExpr>,
+        struct_name: String,
+        method: String,
+        args: Vec<TypedCallArg>,
+        is_class: bool,
+    },
+    SuperMethodCall {
+        parent: String,
+        method: String,
+        args: Vec<TypedCallArg>,
+    },
+    SuperInit {
+        parent: String,
+        args: Vec<TypedCallArg>,
+    },
+    IsClass {
+        value: Box<TypedExpr>,
+        target_name: String,
+        target_id: usize,
+    },
+    CastClass {
+        value: Box<TypedExpr>,
+        target_name: String,
+        target_id: usize,
+        mode: CastMode,
     },
     Group(Box<TypedExpr>),
     ForceUnwrap(Box<TypedExpr>),

@@ -149,6 +149,27 @@ void velo_panic_nil_unwrap(void) {
     exit(1);
 }
 
+typedef struct {
+    int64_t class_id;
+    void* parent;
+} velo_class_meta;
+
+bool velo_class_is(void* meta, int64_t target_id) {
+    while (meta != NULL) {
+        velo_class_meta* info = (velo_class_meta*)meta;
+        if (info->class_id == target_id) {
+            return true;
+        }
+        meta = info->parent;
+    }
+    return false;
+}
+
+void velo_panic_bad_cast(void) {
+    fprintf(stderr, "runtime error: invalid class cast\n");
+    exit(1);
+}
+
 // ---------------------------------------------------------------------------
 // String formatting helpers used by interpolation and collection printing.
 // ---------------------------------------------------------------------------

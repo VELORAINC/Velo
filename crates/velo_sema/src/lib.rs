@@ -54,6 +54,45 @@ struct FieldSig {
 struct MethodSig {
     func: FuncSig,
     mutating: bool,
+    is_override: bool,
+}
+
+#[derive(Clone)]
+struct EnumCaseSig {
+    name: String,
+    associated: Vec<Type>,
+    tag: usize,
+    span: Span,
+}
+
+#[derive(Clone)]
+struct EnumSig {
+    name: String,
+    cases: Vec<EnumCaseSig>,
+    methods: HashMap<String, MethodSig>,
+    span: Span,
+}
+
+#[derive(Clone)]
+struct ClassSig {
+    name: String,
+    superclass: Option<String>,
+    fields: Vec<FieldSig>,
+    all_fields: Vec<FieldSig>,
+    methods: HashMap<String, MethodSig>,
+    init: Option<FuncSig>,
+    subscript: Option<SubscriptSig>,
+    has_deinit: bool,
+    class_id: usize,
+    span: Span,
+}
+
+#[derive(Clone)]
+struct SubscriptSig {
+    param: ParamSig,
+    ret: Type,
+    has_setter: bool,
+    span: Span,
 }
 
 #[derive(Clone)]
@@ -62,6 +101,7 @@ struct StructSig {
     fields: Vec<FieldSig>,
     methods: HashMap<String, MethodSig>,
     init: Option<FuncSig>,
+    subscript: Option<SubscriptSig>,
     span: Span,
 }
 
@@ -75,7 +115,14 @@ pub struct Analyzer {
     scopes: Vec<HashMap<String, Symbol>>,
     functions: HashMap<String, FuncSig>,
     structs: HashMap<String, StructSig>,
+    enums: HashMap<String, EnumSig>,
+    classes: HashMap<String, ClassSig>,
     current_struct: Option<String>,
+    current_class: Option<String>,
+    current_enum: Option<String>,
+    type_scopes: Vec<String>,
+    in_init: bool,
+    next_class_id: usize,
     aliases: HashMap<String, Type>,
     closures: Vec<TypedClosure>,
     next_closure: usize,
@@ -94,7 +141,14 @@ impl Analyzer {
             scopes: vec![HashMap::new()],
             functions: HashMap::new(),
             structs: HashMap::new(),
+            enums: HashMap::new(),
+            classes: HashMap::new(),
             current_struct: None,
+            current_class: None,
+            current_enum: None,
+            type_scopes: Vec::new(),
+            in_init: false,
+            next_class_id: 0,
             aliases: HashMap::new(),
             closures: Vec::new(),
             next_closure: 0,
@@ -133,7 +187,71 @@ impl Analyzer {
                     fields: Vec::new(),
                     methods: HashMap::new(),
                     init: None,
+                    subscript: None,
                     span: s.span,
+                },
+            );
+        }
+
+        for e in &program.enums {
+            if builtin_type(&e.name).is_some() {
+                return Err(err_code(
+                    e.span,
+                    format!("cannot redefine built-in type '{}'", e.name),
+                    "E3019",
+                ));
+            }
+            if self.structs.contains_key(&e.name) || self.enums.contains_key(&e.name) {
+                return Err(err_code(
+                    e.span,
+                    format!("duplicate type '{}'", e.name),
+                    "E3019",
+                ));
+            }
+            self.enums.insert(
+                e.name.clone(),
+                EnumSig {
+                    name: e.name.clone(),
+                    cases: Vec::new(),
+                    methods: HashMap::new(),
+                    span: e.span,
+                },
+            );
+        }
+
+        for c in &program.classes {
+            if builtin_type(&c.name).is_some() {
+                return Err(err_code(
+                    c.span,
+                    format!("cannot redefine built-in type '{}'", c.name),
+                    "E3019",
+                ));
+            }
+            if self.structs.contains_key(&c.name)
+                || self.enums.contains_key(&c.name)
+                || self.classes.contains_key(&c.name)
+            {
+                return Err(err_code(
+                    c.span,
+                    format!("duplicate type '{}'", c.name),
+                    "E3019",
+                ));
+            }
+            let class_id = self.next_class_id;
+            self.next_class_id += 1;
+            self.classes.insert(
+                c.name.clone(),
+                ClassSig {
+                    name: c.name.clone(),
+                    superclass: c.superclass.clone(),
+                    fields: Vec::new(),
+                    all_fields: Vec::new(),
+                    methods: HashMap::new(),
+                    init: None,
+                    subscript: None,
+                    has_deinit: c.deinit.is_some(),
+                    class_id,
+                    span: c.span,
                 },
             );
         }
@@ -146,7 +264,10 @@ impl Analyzer {
                     "E3019",
                 ));
             }
-            if self.structs.contains_key(&a.name) {
+            if self.structs.contains_key(&a.name)
+                || self.enums.contains_key(&a.name)
+                || self.classes.contains_key(&a.name)
+            {
                 return Err(err_code(
                     a.span,
                     format!("duplicate type '{}'", a.name),
@@ -162,7 +283,11 @@ impl Analyzer {
         }
 
         for f in &program.functions {
-            if self.functions.contains_key(&f.name) || self.structs.contains_key(&f.name) {
+            if self.functions.contains_key(&f.name)
+                || self.structs.contains_key(&f.name)
+                || self.enums.contains_key(&f.name)
+                || self.classes.contains_key(&f.name)
+            {
                 return Err(err(f.span, format!("duplicate declaration '{}'", f.name)));
             }
             let params = f
@@ -175,6 +300,7 @@ impl Analyzer {
         }
 
         for s in &program.structs {
+            self.type_scopes.push(s.name.clone());
             let mut fields: Vec<FieldSig> = Vec::new();
             for f in &s.fields {
                 if fields.iter().any(|existing| existing.name == f.name) {
@@ -220,6 +346,7 @@ impl Analyzer {
                     MethodSig {
                         func: FuncSig { params, ret },
                         mutating: m.mutating,
+                        is_override: false,
                     },
                 );
             }
@@ -238,11 +365,266 @@ impl Analyzer {
                 }
                 None => None,
             };
+            let subscript = match &s.subscript {
+                Some(sub) => Some(SubscriptSig {
+                    param: self.param_sig(&sub.param)?,
+                    ret: self.resolve_type(&sub.return_type, sub.span)?,
+                    has_setter: sub.set_body.is_some(),
+                    span: sub.span,
+                }),
+                None => None,
+            };
 
             let sig = self.structs.get_mut(&s.name).expect("struct signature");
             sig.fields = fields;
             sig.methods = methods;
             sig.init = init;
+            sig.subscript = subscript;
+            self.type_scopes.pop();
+        }
+
+        for e in &program.enums {
+            self.type_scopes.push(e.name.clone());
+            let mut cases: Vec<EnumCaseSig> = Vec::new();
+            for (tag, c) in e.cases.iter().enumerate() {
+                if cases.iter().any(|existing| existing.name == c.name) {
+                    return Err(err_code(
+                        c.span,
+                        format!("duplicate enum case '{}'", c.name),
+                        "E3019",
+                    ));
+                }
+                let associated = c
+                    .associated
+                    .iter()
+                    .map(|t| self.resolve_type(t, c.span))
+                    .collect::<Result<Vec<_>, _>>()?;
+                cases.push(EnumCaseSig {
+                    name: c.name.clone(),
+                    associated,
+                    tag,
+                    span: c.span,
+                });
+            }
+
+            let mut methods: HashMap<String, MethodSig> = HashMap::new();
+            for m in &e.methods {
+                if methods.contains_key(&m.name) || m.name == "init" {
+                    return Err(err_code(
+                        m.span,
+                        format!("duplicate or reserved method '{}'", m.name),
+                        "E3019",
+                    ));
+                }
+                let params = m
+                    .params
+                    .iter()
+                    .map(|p| self.param_sig(p))
+                    .collect::<Result<Vec<_>, SemaError>>()?;
+                let ret = self.resolve_type(&m.return_type, m.span)?;
+                methods.insert(
+                    m.name.clone(),
+                    MethodSig {
+                        func: FuncSig { params, ret },
+                        mutating: m.mutating,
+                        is_override: false,
+                    },
+                );
+            }
+
+            let sig = self.enums.get_mut(&e.name).expect("enum signature");
+            sig.cases = cases;
+            sig.methods = methods;
+            self.type_scopes.pop();
+        }
+
+        let mut own_class_fields: HashMap<String, Vec<FieldSig>> = HashMap::new();
+        for c in &program.classes {
+            self.type_scopes.push(c.name.clone());
+            if let Some(parent) = &c.superclass {
+                if !self.classes.contains_key(parent) {
+                    return Err(err_code(
+                        c.span,
+                        format!("unknown superclass '{}'", parent),
+                        "E3019",
+                    ));
+                }
+            }
+            let mut fields = Vec::new();
+            for f in &c.fields {
+                if fields.iter().any(|existing: &FieldSig| existing.name == f.name) {
+                    return Err(err_code(
+                        f.span,
+                        format!("duplicate field '{}'", f.name),
+                        "E3019",
+                    ));
+                }
+                fields.push(FieldSig {
+                    name: f.name.clone(),
+                    ty: self.resolve_type(&f.ty, f.span)?,
+                    mutable: f.mutable,
+                    span: f.span,
+                });
+            }
+            own_class_fields.insert(c.name.clone(), fields);
+            self.type_scopes.pop();
+        }
+
+        let mut all_fields: HashMap<String, Vec<FieldSig>> = HashMap::new();
+        for _ in 0..program.classes.len() + 1 {
+            for c in &program.classes {
+                if all_fields.contains_key(&c.name) {
+                    continue;
+                }
+                match &c.superclass {
+                    Some(parent) => {
+                        if let Some(parent_fields) = all_fields.get(parent) {
+                            let mut combined = parent_fields.clone();
+                            combined.extend(
+                                own_class_fields
+                                    .get(&c.name)
+                                    .expect("own class fields")
+                                    .clone(),
+                            );
+                            all_fields.insert(c.name.clone(), combined);
+                        }
+                    }
+                    None => {
+                        all_fields.insert(
+                            c.name.clone(),
+                            own_class_fields
+                                .get(&c.name)
+                                .expect("own class fields")
+                                .clone(),
+                        );
+                    }
+                }
+            }
+        }
+        if all_fields.len() != program.classes.len() {
+            return Err(err_code(
+                program
+                    .classes
+                    .first()
+                    .map(|c| c.span)
+                    .unwrap_or(Span::dummy()),
+                "class inheritance cycle detected",
+                "E3019",
+            ));
+        }
+
+        for c in &program.classes {
+            self.type_scopes.push(c.name.clone());
+            let mut methods: HashMap<String, MethodSig> = HashMap::new();
+            for m in &c.methods {
+                if methods.contains_key(&m.name) || m.name == "init" {
+                    return Err(err_code(
+                        m.span,
+                        format!("duplicate or reserved method '{}'", m.name),
+                        "E3019",
+                    ));
+                }
+                let params = m
+                    .params
+                    .iter()
+                    .map(|p| self.param_sig(p))
+                    .collect::<Result<Vec<_>, SemaError>>()?;
+                let ret = self.resolve_type(&m.return_type, m.span)?;
+                methods.insert(
+                    m.name.clone(),
+                    MethodSig {
+                        func: FuncSig { params, ret },
+                        mutating: false,
+                        is_override: m.is_override,
+                    },
+                );
+            }
+            let init = match &c.init {
+                Some(i) => {
+                    let params = i
+                        .params
+                        .iter()
+                        .map(|p| self.param_sig(p))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Some(FuncSig {
+                        params,
+                        ret: Type::Void,
+                    })
+                }
+                None => None,
+            };
+            let subscript = match &c.subscript {
+                Some(sub) => Some(SubscriptSig {
+                    param: self.param_sig(&sub.param)?,
+                    ret: self.resolve_type(&sub.return_type, sub.span)?,
+                    has_setter: sub.set_body.is_some(),
+                    span: sub.span,
+                }),
+                None => None,
+            };
+            let sig = self.classes.get_mut(&c.name).expect("class signature");
+            sig.fields = own_class_fields
+                .get(&c.name)
+                .expect("own class fields")
+                .clone();
+            sig.all_fields = all_fields.get(&c.name).expect("all fields").clone();
+            sig.methods = methods;
+            sig.init = init;
+            sig.subscript = subscript;
+            self.type_scopes.pop();
+        }
+
+        // Validate overrides now that every class method table is known.
+        for c in &program.classes {
+            let mut ancestors = Vec::new();
+            let mut cursor = c.superclass.clone();
+            while let Some(name) = cursor {
+                ancestors.push(name.clone());
+                cursor = self
+                    .classes
+                    .get(&name)
+                    .and_then(|sig| sig.superclass.clone());
+            }
+            for m in &c.methods {
+                let own = self.classes[&c.name].methods[&m.name].clone();
+                let inherited = ancestors
+                    .iter()
+                    .find_map(|a| self.classes[a].methods.get(&m.name).cloned());
+                match (m.is_override, inherited) {
+                    (true, None) => {
+                        return Err(err_code(
+                            m.span,
+                            format!("method '{}' does not override anything", m.name),
+                            "E3031",
+                        ))
+                    }
+                    (false, Some(_)) => {
+                        return Err(err_code(
+                            m.span,
+                            format!("method '{}' overrides a superclass method; add 'override'", m.name),
+                            "E3031",
+                        ))
+                    }
+                    (true, Some(parent_method)) => {
+                        if own.func.params.len() != parent_method.func.params.len()
+                            || own.func.ret != parent_method.func.ret
+                            || own
+                                .func
+                                .params
+                                .iter()
+                                .zip(parent_method.func.params.iter())
+                                .any(|(a, b)| a.ty != b.ty)
+                        {
+                            return Err(err_code(
+                                m.span,
+                                format!("override of '{}' has a different signature", m.name),
+                                "E3031",
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
 
         // Defaults are checked after every signature is known, so a default
@@ -292,6 +674,60 @@ impl Analyzer {
             }
         }
 
+        for e in &program.enums {
+            for m in &e.methods {
+                let params = self.enums[&e.name].methods[&m.name].func.params.clone();
+                let defaults = self.check_defaults(&m.params, &params)?;
+                let sig = self
+                    .enums
+                    .get_mut(&e.name)
+                    .expect("enum")
+                    .methods
+                    .get_mut(&m.name)
+                    .expect("method");
+                for (param, default) in sig.func.params.iter_mut().zip(defaults) {
+                    param.default = default;
+                }
+            }
+        }
+
+        for c in &program.classes {
+            for m in &c.methods {
+                let params = self.classes[&c.name].methods[&m.name].func.params.clone();
+                let defaults = self.check_defaults(&m.params, &params)?;
+                let sig = self
+                    .classes
+                    .get_mut(&c.name)
+                    .expect("class")
+                    .methods
+                    .get_mut(&m.name)
+                    .expect("method");
+                for (param, default) in sig.func.params.iter_mut().zip(defaults) {
+                    param.default = default;
+                }
+            }
+            if let Some(i) = &c.init {
+                let params = self.classes[&c.name]
+                    .init
+                    .as_ref()
+                    .expect("init signature")
+                    .params
+                    .clone();
+                let defaults = self.check_defaults(&i.params, &params)?;
+                let sig = self.classes.get_mut(&c.name).expect("class");
+                for (param, default) in sig
+                    .init
+                    .as_mut()
+                    .expect("init signature")
+                    .params
+                    .iter_mut()
+                    .zip(defaults)
+                {
+                    param.default = default;
+                }
+            }
+        }
+
         let has_main = self
             .functions
             .get("main")
@@ -328,6 +764,10 @@ impl Analyzer {
                 Some(i) => Some(self.check_init(&s.name, i)?),
                 None => None,
             };
+            let subscript = match &s.subscript {
+                Some(sub) => Some(self.check_subscript(&s.name, false, sub)?),
+                None => None,
+            };
             let sig = self.structs.get(&s.name).expect("struct signature").clone();
             typed_structs.push(TypedStruct {
                 name: s.name.clone(),
@@ -343,7 +783,83 @@ impl Analyzer {
                     .collect(),
                 methods,
                 init,
+                subscript,
                 span: s.span,
+            });
+        }
+
+        let mut typed_enums = Vec::new();
+        for e in &program.enums {
+            let mut methods = Vec::new();
+            for m in &e.methods {
+                methods.push(self.check_enum_method(&e.name, m)?);
+            }
+            let sig = self.enums.get(&e.name).expect("enum signature").clone();
+            typed_enums.push(TypedEnum {
+                name: e.name.clone(),
+                cases: sig
+                    .cases
+                    .iter()
+                    .map(|c| TypedEnumCase {
+                        name: c.name.clone(),
+                        associated: c.associated.clone(),
+                        tag: c.tag,
+                        span: c.span,
+                    })
+                    .collect(),
+                methods,
+                span: e.span,
+            });
+        }
+
+        let mut typed_classes = Vec::new();
+        for c in &program.classes {
+            let mut methods = Vec::new();
+            for m in &c.methods {
+                methods.push(self.check_class_method(&c.name, m)?);
+            }
+            let init = match &c.init {
+                Some(i) => Some(self.check_class_init(&c.name, i)?),
+                None => None,
+            };
+            let deinit = match &c.deinit {
+                Some(d) => Some(self.check_class_deinit(&c.name, d)?),
+                None => None,
+            };
+            let subscript = match &c.subscript {
+                Some(sub) => Some(self.check_subscript(&c.name, true, sub)?),
+                None => None,
+            };
+            let sig = self.classes.get(&c.name).expect("class signature").clone();
+            typed_classes.push(TypedClass {
+                name: c.name.clone(),
+                superclass: c.superclass.clone(),
+                fields: sig
+                    .fields
+                    .iter()
+                    .map(|f| TypedField {
+                        name: f.name.clone(),
+                        ty: f.ty.clone(),
+                        mutable: f.mutable,
+                        span: f.span,
+                    })
+                    .collect(),
+                methods,
+                init,
+                deinit,
+                subscript,
+                class_id: sig.class_id,
+                all_fields: sig
+                    .all_fields
+                    .iter()
+                    .map(|f| TypedField {
+                        name: f.name.clone(),
+                        ty: f.ty.clone(),
+                        mutable: f.mutable,
+                        span: f.span,
+                    })
+                    .collect(),
+                span: c.span,
             });
         }
 
@@ -351,6 +867,8 @@ impl Analyzer {
             functions,
             closures: std::mem::take(&mut self.closures),
             structs: typed_structs,
+            enums: typed_enums,
+            classes: typed_classes,
         })
     }
 
@@ -407,6 +925,109 @@ impl Analyzer {
             params,
             ret: Type::Named(name.to_string(), Vec::new()),
         })
+    }
+
+    fn class_constructor_sig(&self, name: &str) -> Option<FuncSig> {
+        let c = self.classes.get(name)?;
+        if let Some(init) = &c.init {
+            return Some(init.clone());
+        }
+        let mut cursor = c.superclass.clone();
+        while let Some(parent) = cursor {
+            let sig = self.classes.get(&parent)?;
+            if let Some(init) = &sig.init {
+                return Some(FuncSig {
+                    params: init.params.clone(),
+                    ret: Type::ClassRef(name.to_string()),
+                });
+            }
+            cursor = sig.superclass.clone();
+        }
+        Some(FuncSig {
+            params: Vec::new(),
+            ret: Type::ClassRef(name.to_string()),
+        })
+    }
+
+    fn make_enum_value(
+        &mut self,
+        enum_name: &str,
+        case_name: &str,
+        args: &[CallArg],
+        span: Span,
+    ) -> Result<TypedExpr, SemaError> {
+        let e = self.enums.get(enum_name).cloned().ok_or_else(|| {
+            err_code(span, format!("unknown enum '{}'", enum_name), "E3032")
+        })?;
+        let case = e.cases.iter().find(|c| c.name == case_name).ok_or_else(|| {
+            err_code(
+                span,
+                format!("enum '{}' has no case '{}'", enum_name, case_name),
+                "E3032",
+            )
+        })?;
+        if args.len() != case.associated.len() {
+            return Err(err_code(
+                span,
+                format!(
+                    "case '{}.{}' expects {} associated value(s), got {}",
+                    enum_name,
+                    case_name,
+                    case.associated.len(),
+                    args.len()
+                ),
+                "E3032",
+            ));
+        }
+        let mut typed_args = Vec::new();
+        for (arg, ty) in args.iter().zip(case.associated.iter()) {
+            if arg.label.is_some() || arg.inout {
+                return Err(err_code(
+                    span,
+                    "enum associated values are passed without labels or '&'",
+                    "E3032",
+                ));
+            }
+            let value = self.check_expr_expected(&arg.value, Some(ty))?;
+            typed_args.push(self.coerce_expr(value, ty)?);
+        }
+        Ok(typed(
+            TypedExprKind::EnumValue {
+                enum_name: enum_name.to_string(),
+                case_name: case_name.to_string(),
+                tag: case.tag,
+                args: typed_args,
+            },
+            Type::Enum(enum_name.to_string()),
+            span,
+        ))
+    }
+
+    fn is_subclass(&self, child: &str, parent: &str) -> bool {
+        let mut cursor = Some(child.to_string());
+        while let Some(name) = cursor {
+            if name == parent {
+                return true;
+            }
+            cursor = self.classes.get(&name).and_then(|c| c.superclass.clone());
+        }
+        false
+    }
+
+    fn lookup_class_method(
+        &self,
+        class_name: &str,
+        method: &str,
+    ) -> Option<(String, MethodSig)> {
+        let mut cursor = Some(class_name.to_string());
+        while let Some(name) = cursor {
+            let sig = self.classes.get(&name)?;
+            if let Some(m) = sig.methods.get(method) {
+                return Some((name, m.clone()));
+            }
+            cursor = sig.superclass.clone();
+        }
+        None
     }
 
     fn check_method(
@@ -480,6 +1101,7 @@ impl Analyzer {
             return_type: sig.ret,
             body,
             mutating: m.mutating,
+            is_override: false,
             span: m.span,
         })
     }
@@ -543,6 +1165,429 @@ impl Analyzer {
             params,
             body,
             span: i.span,
+        })
+    }
+
+    fn check_enum_method(
+        &mut self,
+        enum_name: &str,
+        m: &MethodDecl,
+    ) -> Result<TypedMethod, SemaError> {
+        let sig = self.enums[enum_name].methods[&m.name].func.clone();
+        let mut params = Vec::new();
+        for (p, ps) in m.params.iter().zip(sig.params.iter()) {
+            params.push(TypedParam {
+                label: p.label.clone(),
+                label_required: p.label_required,
+                name: p.name.clone(),
+                ty: ps.ty.clone(),
+                default: ps.default.clone(),
+                variadic: p.variadic,
+                inout: p.inout,
+                span: p.span,
+            });
+        }
+
+        let saved_ret = self.current_ret.clone();
+        let saved_infer = self.infer_ret;
+        let saved_inferred = self.inferred_ret.clone();
+        let saved_struct = self.current_struct.clone();
+        let saved_class = self.current_class.clone();
+        let saved_enum = self.current_enum.clone();
+        let saved_in_init = self.in_init;
+
+        self.push_scope();
+        self.current_ret = sig.ret.clone();
+        self.infer_ret = false;
+        self.inferred_ret = None;
+        self.current_struct = None;
+        self.current_class = None;
+        self.current_enum = Some(enum_name.to_string());
+        self.in_init = false;
+        self.declare(
+            "self",
+            Symbol {
+                ty: Type::Enum(enum_name.to_string()),
+                mutable: m.mutating,
+            },
+            m.span,
+        )?;
+        for p in &params {
+            self.declare(
+                &p.name,
+                Symbol {
+                    ty: p.ty.clone(),
+                    mutable: p.inout,
+                },
+                p.span,
+            )?;
+        }
+        let body = self.check_block(&m.body)?;
+        if sig.ret != Type::Void && !block_always_returns(&m.body) {
+            return Err(err_code(
+                m.span,
+                format!(
+                    "method '{}.{}' must return a value of type '{}' on every path",
+                    enum_name, m.name, sig.ret
+                ),
+                "E3009",
+            ));
+        }
+        self.pop_scope();
+        self.current_ret = saved_ret;
+        self.infer_ret = saved_infer;
+        self.inferred_ret = saved_inferred;
+        self.current_struct = saved_struct;
+        self.current_class = saved_class;
+        self.current_enum = saved_enum;
+        self.in_init = saved_in_init;
+
+        Ok(TypedMethod {
+            name: m.name.clone(),
+            params,
+            return_type: sig.ret,
+            body,
+            mutating: m.mutating,
+            is_override: false,
+            span: m.span,
+        })
+    }
+
+    fn check_class_method(
+        &mut self,
+        class_name: &str,
+        m: &MethodDecl,
+    ) -> Result<TypedMethod, SemaError> {
+        let sig = self.classes[class_name].methods[&m.name].func.clone();
+        let mut params = Vec::new();
+        for (p, ps) in m.params.iter().zip(sig.params.iter()) {
+            params.push(TypedParam {
+                label: p.label.clone(),
+                label_required: p.label_required,
+                name: p.name.clone(),
+                ty: ps.ty.clone(),
+                default: ps.default.clone(),
+                variadic: p.variadic,
+                inout: p.inout,
+                span: p.span,
+            });
+        }
+
+        let saved_ret = self.current_ret.clone();
+        let saved_infer = self.infer_ret;
+        let saved_inferred = self.inferred_ret.clone();
+        let saved_struct = self.current_struct.clone();
+        let saved_class = self.current_class.clone();
+        let saved_in_init = self.in_init;
+
+        self.push_scope();
+        self.current_ret = sig.ret.clone();
+        self.infer_ret = false;
+        self.inferred_ret = None;
+        self.current_struct = None;
+        self.current_class = Some(class_name.to_string());
+        self.in_init = false;
+        self.declare(
+            "self",
+            Symbol {
+                ty: Type::ClassRef(class_name.to_string()),
+                mutable: true,
+            },
+            m.span,
+        )?;
+        for p in &params {
+            self.declare(
+                &p.name,
+                Symbol {
+                    ty: p.ty.clone(),
+                    mutable: p.inout,
+                },
+                p.span,
+            )?;
+        }
+        let body = self.check_block(&m.body)?;
+        if sig.ret != Type::Void && !block_always_returns(&m.body) {
+            return Err(err_code(
+                m.span,
+                format!(
+                    "method '{}.{}' must return a value of type '{}' on every path",
+                    class_name, m.name, sig.ret
+                ),
+                "E3009",
+            ));
+        }
+        self.pop_scope();
+        self.current_ret = saved_ret;
+        self.infer_ret = saved_infer;
+        self.inferred_ret = saved_inferred;
+        self.current_struct = saved_struct;
+        self.current_class = saved_class;
+        self.in_init = saved_in_init;
+
+        Ok(TypedMethod {
+            name: m.name.clone(),
+            params,
+            return_type: sig.ret,
+            body,
+            mutating: false,
+            is_override: m.is_override,
+            span: m.span,
+        })
+    }
+
+    fn check_class_init(
+        &mut self,
+        class_name: &str,
+        i: &InitDecl,
+    ) -> Result<TypedInit, SemaError> {
+        let sig = self.classes[class_name]
+            .init
+            .as_ref()
+            .expect("class init signature")
+            .clone();
+        let mut params = Vec::new();
+        for (p, ps) in i.params.iter().zip(sig.params.iter()) {
+            params.push(TypedParam {
+                label: p.label.clone(),
+                label_required: p.label_required,
+                name: p.name.clone(),
+                ty: ps.ty.clone(),
+                default: ps.default.clone(),
+                variadic: p.variadic,
+                inout: p.inout,
+                span: p.span,
+            });
+        }
+
+        let saved_ret = self.current_ret.clone();
+        let saved_infer = self.infer_ret;
+        let saved_inferred = self.inferred_ret.clone();
+        let saved_struct = self.current_struct.clone();
+        let saved_class = self.current_class.clone();
+        let saved_in_init = self.in_init;
+
+        self.push_scope();
+        self.current_ret = Type::Void;
+        self.infer_ret = false;
+        self.inferred_ret = None;
+        self.current_struct = None;
+        self.current_class = Some(class_name.to_string());
+        self.in_init = true;
+        self.declare(
+            "self",
+            Symbol {
+                ty: Type::ClassRef(class_name.to_string()),
+                mutable: true,
+            },
+            i.span,
+        )?;
+        for p in &params {
+            self.declare(
+                &p.name,
+                Symbol {
+                    ty: p.ty.clone(),
+                    mutable: p.inout,
+                },
+                p.span,
+            )?;
+        }
+        let body = self.check_block(&i.body)?;
+        self.pop_scope();
+        self.current_ret = saved_ret;
+        self.infer_ret = saved_infer;
+        self.inferred_ret = saved_inferred;
+        self.current_struct = saved_struct;
+        self.current_class = saved_class;
+        self.in_init = saved_in_init;
+
+        Ok(TypedInit {
+            params,
+            body,
+            span: i.span,
+        })
+    }
+
+    fn check_class_deinit(
+        &mut self,
+        class_name: &str,
+        d: &DeinitDecl,
+    ) -> Result<TypedDeinit, SemaError> {
+        let saved_ret = self.current_ret.clone();
+        let saved_struct = self.current_struct.clone();
+        let saved_class = self.current_class.clone();
+        let saved_in_init = self.in_init;
+
+        self.push_scope();
+        self.current_ret = Type::Void;
+        self.current_struct = None;
+        self.current_class = Some(class_name.to_string());
+        self.in_init = false;
+        self.declare(
+            "self",
+            Symbol {
+                ty: Type::ClassRef(class_name.to_string()),
+                mutable: true,
+            },
+            d.span,
+        )?;
+        let body = self.check_block(&d.body)?;
+        self.pop_scope();
+        self.current_ret = saved_ret;
+        self.current_struct = saved_struct;
+        self.current_class = saved_class;
+        self.in_init = saved_in_init;
+
+        Ok(TypedDeinit {
+            body,
+            span: d.span,
+        })
+    }
+
+    fn check_subscript(
+        &mut self,
+        owner_name: &str,
+        is_class: bool,
+        sub: &SubscriptDecl,
+    ) -> Result<TypedSubscript, SemaError> {
+        let sig = if is_class {
+            self.classes[owner_name]
+                .subscript
+                .as_ref()
+                .expect("class subscript")
+                .clone()
+        } else {
+            self.structs[owner_name]
+                .subscript
+                .as_ref()
+                .expect("struct subscript")
+                .clone()
+        };
+        let self_ty = if is_class {
+            Type::ClassRef(owner_name.to_string())
+        } else {
+            Type::Named(owner_name.to_string(), Vec::new())
+        };
+        let param = TypedParam {
+            label: sub.param.label.clone(),
+            label_required: sub.param.label_required,
+            name: sub.param.name.clone(),
+            ty: sig.param.ty.clone(),
+            default: None,
+            variadic: false,
+            inout: false,
+            span: sub.param.span,
+        };
+
+        let saved_ret = self.current_ret.clone();
+        let saved_infer = self.infer_ret;
+        let saved_inferred = self.inferred_ret.clone();
+        let saved_struct = self.current_struct.clone();
+        let saved_class = self.current_class.clone();
+
+        self.push_scope();
+        self.current_ret = sig.ret.clone();
+        self.infer_ret = false;
+        self.inferred_ret = None;
+        self.current_struct = if is_class {
+            None
+        } else {
+            Some(owner_name.to_string())
+        };
+        self.current_class = if is_class {
+            Some(owner_name.to_string())
+        } else {
+            None
+        };
+        self.declare(
+            "self",
+            Symbol {
+                ty: self_ty,
+                mutable: true,
+            },
+            sub.span,
+        )?;
+        self.declare(
+            &param.name,
+            Symbol {
+                ty: param.ty.clone(),
+                mutable: false,
+            },
+            param.span,
+        )?;
+        let get_body = self.check_block(&sub.get_body)?;
+        if sig.ret != Type::Void && !block_always_returns(&sub.get_body) {
+            return Err(err_code(
+                sub.span,
+                format!(
+                    "subscript getter for '{}' must return a value on every path",
+                    owner_name
+                ),
+                "E3009",
+            ));
+        }
+        self.pop_scope();
+
+        let set_body = match &sub.set_body {
+            Some(body) => {
+                self.push_scope();
+                self.current_ret = Type::Void;
+                self.current_struct = if is_class {
+                    None
+                } else {
+                    Some(owner_name.to_string())
+                };
+                self.current_class = if is_class {
+                    Some(owner_name.to_string())
+                } else {
+                    None
+                };
+                self.declare(
+                    "self",
+                    Symbol {
+                        ty: if is_class {
+                            Type::ClassRef(owner_name.to_string())
+                        } else {
+                            Type::Named(owner_name.to_string(), Vec::new())
+                        },
+                        mutable: true,
+                    },
+                    sub.span,
+                )?;
+                self.declare(
+                    &param.name,
+                    Symbol {
+                        ty: param.ty.clone(),
+                        mutable: false,
+                    },
+                    param.span,
+                )?;
+                let typed = self.check_block_with_binding(
+                    body,
+                    "newValue",
+                    Symbol {
+                        ty: sig.ret.clone(),
+                        mutable: false,
+                    },
+                    sub.span,
+                )?;
+                self.pop_scope();
+                Some(typed)
+            }
+            None => None,
+        };
+
+        self.current_ret = saved_ret;
+        self.infer_ret = saved_infer;
+        self.inferred_ret = saved_inferred;
+        self.current_struct = saved_struct;
+        self.current_class = saved_class;
+
+        Ok(TypedSubscript {
+            param,
+            return_type: sig.ret,
+            get_body,
+            set_body,
+            span: sub.span,
         })
     }
 
@@ -823,6 +1868,30 @@ impl Analyzer {
                             struct_name,
                             field: name.clone(),
                             index,
+                            is_class: false,
+                            value,
+                            span: *span,
+                        });
+                    }
+                }
+
+                if let Some(class_name) = self.current_class.clone() {
+                    let found = self.classes.get(&class_name).and_then(|c| {
+                        c.all_fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| &f.name == name)
+                            .map(|(i, f)| (i, f.ty.clone()))
+                    });
+                    if let Some((index, field_ty)) = found {
+                        let value = self.check_expr_expected(value, Some(&field_ty))?;
+                        let value = self.coerce_expr(value, &field_ty)?;
+                        return Ok(TypedStmt::FieldAssign {
+                            base: "self".into(),
+                            struct_name: class_name,
+                            field: name.clone(),
+                            index,
+                            is_class: true,
                             value,
                             span: *span,
                         });
@@ -847,54 +1916,82 @@ impl Analyzer {
                         err_code(*span, format!("undefined variable '{}'", base), "E3002")
                     })?
                     .clone();
-                if !sym.mutable {
+                let is_class = matches!(sym.ty, Type::ClassRef(_));
+                if !sym.mutable && !is_class {
                     return Err(err_code(
                         *span,
                         format!("cannot assign to const '{}'", base),
                         "E3004",
                     ));
                 }
-                let struct_name = match &sym.ty {
-                    Type::Named(name, args) if args.is_empty() => name.clone(),
-                    other => {
-                        return Err(err_code(
-                            *span,
-                            format!("cannot assign field '{}' on type '{}'", field, other),
-                            "E3028",
-                        ))
+                match sym.ty.clone() {
+                    Type::Named(struct_name, type_args) if type_args.is_empty() => {
+                        let found = self.structs.get(&struct_name).and_then(|s| {
+                            s.fields
+                                .iter()
+                                .enumerate()
+                                .find(|(_, f)| &f.name == field)
+                                .map(|(i, f)| (i, f.ty.clone(), f.mutable))
+                        });
+                        let (index, field_ty, field_mutable) = found.ok_or_else(|| {
+                            err_code(
+                                *span,
+                                format!("struct '{}' has no field '{}'", struct_name, field),
+                                "E3028",
+                            )
+                        })?;
+                        if !field_mutable {
+                            return Err(err_code(
+                                *span,
+                                format!("cannot assign to const field '{}.{}'", struct_name, field),
+                                "E3004",
+                            ));
+                        }
+                        let value = self.check_expr_expected(value, Some(&field_ty))?;
+                        let value = self.coerce_expr(value, &field_ty)?;
+                        Ok(TypedStmt::FieldAssign {
+                            base: base.clone(),
+                            struct_name,
+                            field: field.clone(),
+                            index,
+                            is_class: false,
+                            value,
+                            span: *span,
+                        })
                     }
-                };
-                let found = self.structs.get(&struct_name).and_then(|s| {
-                    s.fields
-                        .iter()
-                        .enumerate()
-                        .find(|(_, f)| &f.name == field)
-                        .map(|(i, f)| (i, f.ty.clone(), f.mutable))
-                });
-                let (index, field_ty, field_mutable) = found.ok_or_else(|| {
-                    err_code(
+                    Type::ClassRef(class_name) => {
+                        let found = self.classes.get(&class_name).and_then(|c| {
+                            c.all_fields
+                                .iter()
+                                .enumerate()
+                                .find(|(_, f)| &f.name == field)
+                                .map(|(i, f)| (i, f.ty.clone()))
+                        });
+                        let (index, field_ty) = found.ok_or_else(|| {
+                            err_code(
+                                *span,
+                                format!("class '{}' has no field '{}'", class_name, field),
+                                "E3028",
+                            )
+                        })?;
+                        let value = self.check_expr_expected(value, Some(&field_ty))?;
+                        let value = self.coerce_expr(value, &field_ty)?;
+                        Ok(TypedStmt::FieldAssign {
+                            base: base.clone(),
+                            struct_name: class_name,
+                            field: field.clone(),
+                            index,
+                            is_class: true,
+                            value,
+                            span: *span,
+                        })
+                    }
+                    other => Err(err_code(
                         *span,
-                        format!("struct '{}' has no field '{}'", struct_name, field),
+                        format!("cannot assign field '{}' on type '{}'", field, other),
                         "E3028",
-                    )
-                })?;
-                if !field_mutable {
-                    return Err(err_code(
-                        *span,
-                        format!("cannot assign to const field '{}.{}'", struct_name, field),
-                        "E3004",
-                    ));
+                    )),
                 }
-                let value = self.check_expr_expected(value, Some(&field_ty))?;
-                let value = self.coerce_expr(value, &field_ty)?;
-                Ok(TypedStmt::FieldAssign {
-                    base: base.clone(),
-                    struct_name,
-                    field: field.clone(),
-                    index,
-                    value,
-                    span: *span,
-                })
             }
             Stmt::IndexAssign {
                 base,
@@ -908,7 +2005,7 @@ impl Analyzer {
                         err_code(*span, format!("undefined variable '{}'", base), "E3002")
                     })?
                     .clone();
-                if !sym.mutable {
+                if !sym.mutable && !matches!(sym.ty, Type::ClassRef(_)) {
                     return Err(err_code(
                         *span,
                         format!("cannot assign to const '{}'", base),
@@ -917,6 +2014,60 @@ impl Analyzer {
                 }
                 let base_ty = sym.ty.clone();
                 let raw_index = self.check_expr(index)?;
+                if let Type::Named(name, type_args) = &base_ty {
+                    if type_args.is_empty() {
+                        if let Some(sub) = self
+                            .structs
+                            .get(name)
+                            .and_then(|s| s.subscript.clone())
+                        {
+                            if !sub.has_setter {
+                                return Err(err_code(
+                                    *span,
+                                    format!("subscript of '{}' is read-only", name),
+                                    "E3021",
+                                ));
+                            }
+                            let idx = self.coerce_expr(raw_index, &sub.param.ty)?;
+                            let value = self.check_expr_expected(value, Some(&sub.ret))?;
+                            let value = self.coerce_expr(value, &sub.ret)?;
+                            return Ok(TypedStmt::ObjectIndexAssign {
+                                base: base.clone(),
+                                container: name.clone(),
+                                is_class: false,
+                                index: idx,
+                                value,
+                                span: *span,
+                            });
+                        }
+                    }
+                }
+                if let Type::ClassRef(name) = &base_ty {
+                    if let Some(sub) = self
+                        .classes
+                        .get(name)
+                        .and_then(|c| c.subscript.clone())
+                    {
+                        if !sub.has_setter {
+                            return Err(err_code(
+                                *span,
+                                format!("subscript of '{}' is read-only", name),
+                                "E3021",
+                            ));
+                        }
+                        let idx = self.coerce_expr(raw_index, &sub.param.ty)?;
+                        let value = self.check_expr_expected(value, Some(&sub.ret))?;
+                        let value = self.coerce_expr(value, &sub.ret)?;
+                        return Ok(TypedStmt::ObjectIndexAssign {
+                            base: base.clone(),
+                            container: name.clone(),
+                            is_class: true,
+                            index: idx,
+                            value,
+                            span: *span,
+                        });
+                    }
+                }
                 let (index, value) = match &base_ty {
                     Type::Array(elem) => {
                         let idx = self.coerce_expr(raw_index, &Type::Int)?;
@@ -1164,7 +2315,25 @@ impl Analyzer {
                             }
                         }
                     }
-                    let body = match self.check_block(&arm.body) {
+                    let mut bindings: Vec<(String, Symbol)> = Vec::new();
+                    for pattern in &patterns {
+                        if let TypedPattern::Enum { bindings: names, .. } = pattern {
+                            for binding in names.iter().flatten() {
+                                bindings.push((
+                                    binding.0.clone(),
+                                    Symbol {
+                                        ty: binding.1.clone(),
+                                        mutable: false,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    let body = match self.check_block_with_bindings(
+                        &arm.body,
+                        &bindings,
+                        arm.span,
+                    ) {
                         Ok(body) => body,
                         Err(e) => {
                             self.pop_label(label);
@@ -1191,7 +2360,7 @@ impl Analyzer {
                 self.pop_label(label);
                 self.match_depth -= 1;
 
-                if !match_is_exhaustive(&subject_ty, &typed_arms) {
+                if !self.match_is_exhaustive(&subject_ty, &typed_arms) {
                     return Err(err_code(
                         *span,
                         format!(
@@ -1382,6 +2551,84 @@ impl Analyzer {
                     ));
                 }
                 Ok(TypedPattern::Nil)
+            }
+            Pattern::Enum {
+                enum_name,
+                case_name,
+                args,
+                span,
+            } => {
+                let subject_enum = match subject_ty {
+                    Type::Enum(name) => name.clone(),
+                    other => {
+                        return Err(err_code(
+                            *span,
+                            format!(
+                                "enum pattern requires an enum subject, found '{}'",
+                                other
+                            ),
+                            "E3032",
+                        ))
+                    }
+                };
+                if enum_name != &subject_enum {
+                    return Err(err_code(
+                        *span,
+                        format!(
+                            "pattern for enum '{}' cannot match subject '{}'",
+                            enum_name, subject_enum
+                        ),
+                        "E3032",
+                    ));
+                }
+                let case = self
+                    .enums
+                    .get(&subject_enum)
+                    .and_then(|e| e.cases.iter().find(|c| &c.name == case_name))
+                    .cloned()
+                    .ok_or_else(|| {
+                        err_code(
+                            *span,
+                            format!("enum '{}' has no case '{}'", subject_enum, case_name),
+                            "E3032",
+                        )
+                    })?;
+                if args.len() != case.associated.len() {
+                    return Err(err_code(
+                        *span,
+                        format!(
+                            "case '{}.{}' has {} associated value(s), pattern has {}",
+                            subject_enum,
+                            case_name,
+                            case.associated.len(),
+                            args.len()
+                        ),
+                        "E3032",
+                    ));
+                }
+                let mut bindings = Vec::new();
+                for (arg, ty) in args.iter().zip(case.associated.iter()) {
+                    match arg {
+                        Pattern::Wildcard(_) => bindings.push(None),
+                        Pattern::Expr(Expr::Ident(name, _)) => {
+                            bindings.push(Some((name.clone(), ty.clone())))
+                        }
+                        other => {
+                            return Err(err_code(
+                                other.span(),
+                                "enum payload patterns must be a name or '_'",
+                                "E3032",
+                            ))
+                        }
+                    }
+                }
+                Ok(TypedPattern::Enum {
+                    enum_name: subject_enum,
+                    case_name: case_name.clone(),
+                    tag: case.tag,
+                    payload_types: case.associated.clone(),
+                    bindings,
+                })
             }
             Pattern::Tuple(patterns, span) => {
                 let elements = match subject_ty {
@@ -1736,6 +2983,38 @@ impl Analyzer {
                                 struct_name,
                                 field: field_name,
                                 index,
+                                is_class: false,
+                            },
+                            field_ty,
+                            *span,
+                        ));
+                    }
+                }
+                if let Some(class_name) = self.current_class.clone() {
+                    let found = self.classes.get(&class_name).and_then(|c| {
+                        c.all_fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| &f.name == name)
+                            .map(|(i, f)| (i, f.name.clone(), f.ty.clone()))
+                    });
+                    if let Some((index, field_name, field_ty)) = found {
+                        let self_ty = Type::ClassRef(class_name.clone());
+                        if let Some((depth, _)) = self.lookup_var("self") {
+                            self.note_capture("self", depth, &self_ty);
+                        }
+                        let base = typed(
+                            TypedExprKind::Ident("self".into()),
+                            self_ty,
+                            *span,
+                        );
+                        return Ok(typed(
+                            TypedExprKind::Field {
+                                base: Box::new(base),
+                                struct_name: class_name,
+                                field: field_name,
+                                index,
+                                is_class: true,
                             },
                             field_ty,
                             *span,
@@ -1811,6 +3090,58 @@ impl Analyzer {
                             ty: Type::Optional(Box::new(val_ty)),
                             span: *span,
                         })
+                    }
+                    Type::Named(name, type_args) if type_args.is_empty() => {
+                        let sub = self
+                            .structs
+                            .get(name)
+                            .and_then(|s| s.subscript.clone())
+                            .ok_or_else(|| {
+                                err_code(
+                                    *span,
+                                    format!("type '{}' does not support subscripting", name),
+                                    "E3021",
+                                )
+                            })?;
+                        let index = self.check_expr_expected(index, Some(&sub.param.ty))?;
+                        let index = self.coerce_expr(index, &sub.param.ty)?;
+                        let container = name.clone();
+                        Ok(typed(
+                            TypedExprKind::ObjectSubscript {
+                                base: Box::new(base),
+                                container,
+                                index: Box::new(index),
+                                is_class: false,
+                            },
+                            sub.ret,
+                            *span,
+                        ))
+                    }
+                    Type::ClassRef(name) => {
+                        let sub = self
+                            .classes
+                            .get(name)
+                            .and_then(|c| c.subscript.clone())
+                            .ok_or_else(|| {
+                                err_code(
+                                    *span,
+                                    format!("type '{}' does not support subscripting", name),
+                                    "E3021",
+                                )
+                            })?;
+                        let index = self.check_expr_expected(index, Some(&sub.param.ty))?;
+                        let index = self.coerce_expr(index, &sub.param.ty)?;
+                        let container = name.clone();
+                        Ok(typed(
+                            TypedExprKind::ObjectSubscript {
+                                base: Box::new(base),
+                                container,
+                                index: Box::new(index),
+                                is_class: true,
+                            },
+                            sub.ret,
+                            *span,
+                        ))
                     }
                     other => Err(err_code(
                         *span,
@@ -1979,6 +3310,19 @@ impl Analyzer {
                         *span,
                     ));
                 }
+                if let Some(sig) = self.class_constructor_sig(callee) {
+                    let typed_args = self.check_call_args(callee, &sig, args, *span)?;
+                    let class_id = self.classes[callee].class_id;
+                    return Ok(typed(
+                        TypedExprKind::ConstructClass {
+                            class_name: callee.clone(),
+                            args: typed_args,
+                            class_id,
+                        },
+                        Type::ClassRef(callee.clone()),
+                        *span,
+                    ));
+                }
                 if let Some(target) = builtin_type(callee) {
                     return self.check_conversion(target, args, *span);
                 }
@@ -2056,6 +3400,85 @@ impl Analyzer {
                         *span,
                     ));
                 }
+                if let Some(class_name) = self.current_class.clone() {
+                    if let Some(method_sig) = self
+                        .lookup_class_method(&class_name, callee)
+                        .map(|(_, sig)| sig)
+                    {
+                        let typed_args =
+                            self.check_call_args(callee, &method_sig.func, args, *span)?;
+                        let base = typed(
+                            TypedExprKind::Ident("self".into()),
+                            Type::ClassRef(class_name.clone()),
+                            *span,
+                        );
+                        return Ok(typed(
+                            TypedExprKind::MethodCall {
+                                base: Box::new(base),
+                                struct_name: class_name,
+                                method: callee.clone(),
+                                args: typed_args,
+                                is_class: true,
+                            },
+                            method_sig.func.ret,
+                            *span,
+                        ));
+                    }
+                }
+                if let Some(struct_name) = self.current_struct.clone() {
+                    if let Some(method_sig) = self
+                        .structs
+                        .get(&struct_name)
+                        .and_then(|s| s.methods.get(callee))
+                        .cloned()
+                    {
+                        let typed_args =
+                            self.check_call_args(callee, &method_sig.func, args, *span)?;
+                        let base = typed(
+                            TypedExprKind::Ident("self".into()),
+                            Type::Named(struct_name.clone(), Vec::new()),
+                            *span,
+                        );
+                        return Ok(typed(
+                            TypedExprKind::MethodCall {
+                                base: Box::new(base),
+                                struct_name,
+                                method: callee.clone(),
+                                args: typed_args,
+                                is_class: false,
+                            },
+                            method_sig.func.ret,
+                            *span,
+                        ));
+                    }
+                }
+                if let Some(enum_name) = self.current_enum.clone() {
+                    if let Some(method_sig) = self
+                        .enums
+                        .get(&enum_name)
+                        .and_then(|e| e.methods.get(callee))
+                        .cloned()
+                    {
+                        let typed_args =
+                            self.check_call_args(callee, &method_sig.func, args, *span)?;
+                        let base = typed(
+                            TypedExprKind::Ident("self".into()),
+                            Type::Enum(enum_name.clone()),
+                            *span,
+                        );
+                        return Ok(typed(
+                            TypedExprKind::MethodCall {
+                                base: Box::new(base),
+                                struct_name: enum_name,
+                                method: callee.clone(),
+                                args: typed_args,
+                                is_class: false,
+                            },
+                            method_sig.func.ret,
+                            *span,
+                        ));
+                    }
+                }
                 let sig = self
                     .functions
                     .get(callee)
@@ -2073,46 +3496,426 @@ impl Analyzer {
                     span: *span,
                 })
             }
-            Expr::FieldAccess {
+            Expr::OptionalFieldAccess {
                 base,
                 field,
                 span,
             } => {
                 let base = self.check_expr(base)?;
-                let struct_name = match &base.ty {
-                    Type::Named(name, args) if args.is_empty() => name.clone(),
+                let inner = match &base.ty {
+                    Type::Optional(inner) => inner.as_ref().clone(),
                     other => {
                         return Err(err_code(
                             *span,
-                            format!("cannot access field '{}' on type '{}'", field, other),
-                            "E3028",
+                            format!(
+                                "optional chaining requires an optional value, found '{}'",
+                                other
+                            ),
+                            "E3034",
                         ))
                     }
                 };
-                let found = self.structs.get(&struct_name).and_then(|s| {
-                    s.fields
-                        .iter()
-                        .enumerate()
-                        .find(|(_, f)| &f.name == field)
-                        .map(|(i, f)| (i, f.ty.clone()))
-                });
-                let (index, field_ty) = found.ok_or_else(|| {
-                    err_code(
+                match inner {
+                    Type::Named(struct_name, _) => {
+                        let found = self.structs.get(&struct_name).and_then(|s| {
+                            s.fields
+                                .iter()
+                                .enumerate()
+                                .find(|(_, f)| &f.name == field)
+                                .map(|(i, f)| (i, f.ty.clone()))
+                        });
+                        let (index, field_ty) = found.ok_or_else(|| {
+                            err_code(
+                                *span,
+                                format!("struct '{}' has no field '{}'", struct_name, field),
+                                "E3028",
+                            )
+                        })?;
+                        Ok(typed(
+                            TypedExprKind::OptionalField {
+                                base: Box::new(base),
+                                struct_name,
+                                field: field.clone(),
+                                index,
+                                is_class: false,
+                            },
+                            Type::Optional(Box::new(field_ty)),
+                            *span,
+                        ))
+                    }
+                    Type::ClassRef(class_name) => {
+                        let found = self.classes.get(&class_name).and_then(|c| {
+                            c.all_fields
+                                .iter()
+                                .enumerate()
+                                .find(|(_, f)| &f.name == field)
+                                .map(|(i, f)| (i, f.ty.clone()))
+                        });
+                        let (index, field_ty) = found.ok_or_else(|| {
+                            err_code(
+                                *span,
+                                format!("class '{}' has no field '{}'", class_name, field),
+                                "E3028",
+                            )
+                        })?;
+                        Ok(typed(
+                            TypedExprKind::OptionalField {
+                                base: Box::new(base),
+                                struct_name: class_name,
+                                field: field.clone(),
+                                index,
+                                is_class: true,
+                            },
+                            Type::Optional(Box::new(field_ty)),
+                            *span,
+                        ))
+                    }
+                    other => Err(err_code(
                         *span,
-                        format!("struct '{}' has no field '{}'", struct_name, field),
-                        "E3028",
-                    )
-                })?;
+                        format!("cannot use '?.' on type '{}'", other),
+                        "E3034",
+                    )),
+                }
+            }
+            Expr::OptionalMethodCall {
+                base,
+                method,
+                args,
+                span,
+            } => {
+                let base = self.check_expr(base)?;
+                let inner = match &base.ty {
+                    Type::Optional(inner) => inner.as_ref().clone(),
+                    other => {
+                        return Err(err_code(
+                            *span,
+                            format!(
+                                "optional chaining requires an optional value, found '{}'",
+                                other
+                            ),
+                            "E3034",
+                        ))
+                    }
+                };
+                match inner {
+                    Type::Named(struct_name, _) => {
+                        let method_sig = self
+                            .structs
+                            .get(&struct_name)
+                            .and_then(|s| s.methods.get(method))
+                            .cloned()
+                            .ok_or_else(|| {
+                                err_code(
+                                    *span,
+                                    format!("struct '{}' has no method '{}'", struct_name, method),
+                                    "E3028",
+                                )
+                            })?;
+                        let typed_args =
+                            self.check_call_args(method, &method_sig.func, args, *span)?;
+                        Ok(typed(
+                            TypedExprKind::OptionalMethodCall {
+                                base: Box::new(base),
+                                struct_name,
+                                method: method.clone(),
+                                args: typed_args,
+                                is_class: false,
+                            },
+                            if method_sig.func.ret == Type::Void {
+                                Type::Void
+                            } else {
+                                Type::Optional(Box::new(method_sig.func.ret))
+                            },
+                            *span,
+                        ))
+                    }
+                    Type::ClassRef(class_name) => {
+                        let method_sig = self
+                            .lookup_class_method(&class_name, method)
+                            .map(|(_, sig)| sig)
+                            .ok_or_else(|| {
+                                err_code(
+                                    *span,
+                                    format!("class '{}' has no method '{}'", class_name, method),
+                                    "E3028",
+                                )
+                            })?;
+                        let typed_args =
+                            self.check_call_args(method, &method_sig.func, args, *span)?;
+                        Ok(typed(
+                            TypedExprKind::OptionalMethodCall {
+                                base: Box::new(base),
+                                struct_name: class_name,
+                                method: method.clone(),
+                                args: typed_args,
+                                is_class: true,
+                            },
+                            if method_sig.func.ret == Type::Void {
+                                Type::Void
+                            } else {
+                                Type::Optional(Box::new(method_sig.func.ret))
+                            },
+                            *span,
+                        ))
+                    }
+                    other => Err(err_code(
+                        *span,
+                        format!("cannot use '?.' on type '{}'", other),
+                        "E3034",
+                    )),
+                }
+            }
+            Expr::Is { value, ty, span } => {
+                let value = self.check_expr(value)?;
+                let supported = matches!(value.ty, Type::ClassRef(_))
+                    || matches!(&value.ty, Type::Optional(inner) if matches!(inner.as_ref(), Type::ClassRef(_)));
+                if !supported {
+                    return Err(err_code(
+                        *span,
+                        format!("'is' requires a class value, found '{}'", value.ty),
+                        "E3035",
+                    ));
+                }
+                let target = self.resolve_type(ty, *span)?;
+                let target_name = match target {
+                    Type::ClassRef(name) => name,
+                    other => {
+                        return Err(err_code(
+                            *span,
+                            format!("'is' target must be a class, found '{}'", other),
+                            "E3035",
+                        ))
+                    }
+                };
+                let target_id = self.classes[&target_name].class_id;
                 Ok(typed(
-                    TypedExprKind::Field {
-                        base: Box::new(base),
-                        struct_name,
-                        field: field.clone(),
-                        index,
+                    TypedExprKind::IsClass {
+                        value: Box::new(value),
+                        target_name,
+                        target_id,
                     },
-                    field_ty,
+                    Type::Bool,
                     *span,
                 ))
+            }
+            Expr::Cast {
+                value,
+                ty,
+                mode,
+                span,
+            } => {
+                let value = self.check_expr(value)?;
+                let source_name = match &value.ty {
+                    Type::ClassRef(name) => name.clone(),
+                    Type::Optional(inner) => match inner.as_ref() {
+                        Type::ClassRef(name) if *mode != CastMode::Static => name.clone(),
+                        other => {
+                            return Err(err_code(
+                                *span,
+                                format!("'as' requires a class value, found '{}'", other),
+                                "E3035",
+                            ))
+                        }
+                    },
+                    other => {
+                        return Err(err_code(
+                            *span,
+                            format!("'as' requires a class value, found '{}'", other),
+                            "E3035",
+                        ))
+                    }
+                };
+                let target = self.resolve_type(ty, *span)?;
+                let target_name = match target {
+                    Type::ClassRef(name) => name,
+                    other => {
+                        return Err(err_code(
+                            *span,
+                            format!("'as' target must be a class, found '{}'", other),
+                            "E3035",
+                        ))
+                    }
+                };
+                if *mode == CastMode::Static {
+                    let mut cursor = Some(source_name.clone());
+                    let mut found = false;
+                    while let Some(name) = cursor {
+                        if name == target_name {
+                            found = true;
+                            break;
+                        }
+                        cursor = self.classes[&name].superclass.clone();
+                    }
+                    if !found {
+                        return Err(err_code(
+                            *span,
+                            format!(
+                                "cannot upcast '{}' to '{}'; use 'as?' or 'as!'",
+                                source_name, target_name
+                            ),
+                            "E3035",
+                        ));
+                    }
+                }
+                let target_id = self.classes[&target_name].class_id;
+                let result_ty = match mode {
+                    CastMode::Optional => Type::Optional(Box::new(Type::ClassRef(target_name.clone()))),
+                    _ => Type::ClassRef(target_name.clone()),
+                };
+                Ok(typed(
+                    TypedExprKind::CastClass {
+                        value: Box::new(value),
+                        target_name,
+                        target_id,
+                        mode: *mode,
+                    },
+                    result_ty,
+                    *span,
+                ))
+            }
+            Expr::FieldAccess {
+                base,
+                field,
+                span,
+            } => {
+                if let Expr::Ident(type_name, _) = base.as_ref() {
+                    if let Some(e) = self.enums.get(type_name).cloned() {
+                        let case = e.cases.iter().find(|c| &c.name == field).ok_or_else(|| {
+                            err_code(
+                                *span,
+                                format!("enum '{}' has no case '{}'", type_name, field),
+                                "E3032",
+                            )
+                        })?;
+                        if !case.associated.is_empty() {
+                            return Err(err_code(
+                                *span,
+                                format!(
+                                    "case '{}.{}' requires {} associated value(s)",
+                                    type_name,
+                                    field,
+                                    case.associated.len()
+                                ),
+                                "E3032",
+                            ));
+                        }
+                        return Ok(typed(
+                            TypedExprKind::EnumValue {
+                                enum_name: type_name.clone(),
+                                case_name: field.clone(),
+                                tag: case.tag,
+                                args: Vec::new(),
+                            },
+                            Type::Enum(type_name.clone()),
+                            *span,
+                        ));
+                    }
+                }
+                if let Expr::FieldAccess {
+                    base: outer_base,
+                    field: inner_name,
+                    ..
+                } = base.as_ref()
+                {
+                    if let Expr::Ident(outer_name, _) = outer_base.as_ref() {
+                        let qualified = format!("{}.{}", outer_name, inner_name);
+                        if let Some(e) = self.enums.get(&qualified).cloned() {
+                            let case =
+                                e.cases.iter().find(|c| &c.name == field).ok_or_else(|| {
+                                    err_code(
+                                        *span,
+                                        format!("enum '{}' has no case '{}'", qualified, field),
+                                        "E3032",
+                                    )
+                                })?;
+                            if !case.associated.is_empty() {
+                                return Err(err_code(
+                                    *span,
+                                    format!(
+                                        "case '{}.{}' requires {} associated value(s)",
+                                        qualified,
+                                        field,
+                                        case.associated.len()
+                                    ),
+                                    "E3032",
+                                ));
+                            }
+                            return Ok(typed(
+                                TypedExprKind::EnumValue {
+                                    enum_name: qualified.clone(),
+                                    case_name: field.clone(),
+                                    tag: case.tag,
+                                    args: Vec::new(),
+                                },
+                                Type::Enum(qualified),
+                                *span,
+                            ));
+                        }
+                    }
+                }
+
+                let base = self.check_expr(base)?;
+                match base.ty.clone() {
+                    Type::Named(struct_name, type_args) if type_args.is_empty() => {
+                        let found = self.structs.get(&struct_name).and_then(|s| {
+                            s.fields
+                                .iter()
+                                .enumerate()
+                                .find(|(_, f)| &f.name == field)
+                                .map(|(i, f)| (i, f.ty.clone()))
+                        });
+                        let (index, field_ty) = found.ok_or_else(|| {
+                            err_code(
+                                *span,
+                                format!("struct '{}' has no field '{}'", struct_name, field),
+                                "E3028",
+                            )
+                        })?;
+                        Ok(typed(
+                            TypedExprKind::Field {
+                                base: Box::new(base),
+                                struct_name,
+                                field: field.clone(),
+                                index,
+                                is_class: false,
+                            },
+                            field_ty,
+                            *span,
+                        ))
+                    }
+                    Type::ClassRef(class_name) => {
+                        let found = self.classes.get(&class_name).and_then(|c| {
+                            c.all_fields
+                                .iter()
+                                .enumerate()
+                                .find(|(_, f)| &f.name == field)
+                                .map(|(i, f)| (i, f.ty.clone()))
+                        });
+                        let (index, field_ty) = found.ok_or_else(|| {
+                            err_code(
+                                *span,
+                                format!("class '{}' has no field '{}'", class_name, field),
+                                "E3028",
+                            )
+                        })?;
+                        Ok(typed(
+                            TypedExprKind::Field {
+                                base: Box::new(base),
+                                struct_name: class_name,
+                                field: field.clone(),
+                                index,
+                                is_class: true,
+                            },
+                            field_ty,
+                            *span,
+                        ))
+                    }
+                    other => Err(err_code(
+                        *span,
+                        format!("cannot access field '{}' on type '{}'", field, other),
+                        "E3028",
+                    )),
+                }
             }
             Expr::MethodCall {
                 base,
@@ -2120,80 +3923,244 @@ impl Analyzer {
                 args,
                 span,
             } => {
-                let base = self.check_expr(base)?;
-                let struct_name = match &base.ty {
-                    Type::Named(name, args) if args.is_empty() => name.clone(),
-                    other => {
-                        return Err(err_code(
-                            *span,
-                            format!(
-                                "cannot call method '{}' on type '{}'",
-                                method, other
-                            ),
-                            "E3028",
-                        ))
+                if let Expr::Ident(type_name, _) = base.as_ref() {
+                    if self.enums.contains_key(type_name) {
+                        return self.make_enum_value(type_name, method, args, *span);
                     }
-                };
-                let method_sig = self
-                    .structs
-                    .get(&struct_name)
-                    .and_then(|s| s.methods.get(method))
-                    .cloned()
-                    .ok_or_else(|| {
-                        err_code(
+                    let qualified = format!("{}.{}", type_name, method);
+                    if let Some(sig) = self.constructor_sig(&qualified) {
+                        let typed_args =
+                            self.check_call_args(method, &sig, args, *span)?;
+                        return Ok(typed(
+                            TypedExprKind::Construct {
+                                struct_name: qualified.clone(),
+                                args: typed_args,
+                            },
+                            Type::Named(qualified, Vec::new()),
                             *span,
-                            format!(
-                                "struct '{}' has no method '{}'",
-                                struct_name, method
-                            ),
-                            "E3028",
-                        )
-                    })?;
-                if method_sig.mutating {
-                    match &base.kind {
-                        TypedExprKind::Ident(name) => {
-                            let symbol = self.lookup(name).ok_or_else(|| {
-                                err_code(
-                                    *span,
-                                    format!("undefined variable '{}'", name),
-                                    "E3002",
-                                )
-                            })?;
-                            if !symbol.mutable {
-                                return Err(err_code(
-                                    *span,
-                                    format!(
-                                        "mutating method '{}' requires a mutable variable",
-                                        method
-                                    ),
-                                    "E3029",
-                                ));
-                            }
-                        }
-                        _ => {
-                            return Err(err_code(
-                                *span,
-                                format!(
-                                    "mutating method '{}' requires a mutable variable",
-                                    method
-                                ),
-                                "E3029",
-                            ))
+                        ));
+                    }
+                    if let Some(sig) = self.class_constructor_sig(&qualified) {
+                        let typed_args =
+                            self.check_call_args(method, &sig, args, *span)?;
+                        let class_id = self.classes[&qualified].class_id;
+                        return Ok(typed(
+                            TypedExprKind::ConstructClass {
+                                class_name: qualified.clone(),
+                                args: typed_args,
+                                class_id,
+                            },
+                            Type::ClassRef(qualified),
+                            *span,
+                        ));
+                    }
+                }
+                if let Expr::FieldAccess {
+                    base: outer_base,
+                    field: inner_name,
+                    ..
+                } = base.as_ref()
+                {
+                    if let Expr::Ident(outer_name, _) = outer_base.as_ref() {
+                        let qualified = format!("{}.{}", outer_name, inner_name);
+                        if self.enums.contains_key(&qualified) {
+                            return self.make_enum_value(&qualified, method, args, *span);
                         }
                     }
                 }
-                let typed_args =
-                    self.check_call_args(method, &method_sig.func, args, *span)?;
-                Ok(typed(
-                    TypedExprKind::MethodCall {
-                        base: Box::new(base),
-                        struct_name,
-                        method: method.clone(),
-                        args: typed_args,
-                    },
-                    method_sig.func.ret,
-                    *span,
-                ))
+
+                if matches!(base.as_ref(), Expr::Ident(name, _) if name == "super") {
+                    let class_name = self.current_class.clone().ok_or_else(|| {
+                        err_code(*span, "'super' is only available inside a class", "E3033")
+                    })?;
+                    let parent = self.classes[&class_name]
+                        .superclass
+                        .clone()
+                        .ok_or_else(|| {
+                            err_code(
+                                *span,
+                                format!("class '{}' has no superclass", class_name),
+                                "E3033",
+                            )
+                        })?;
+                    if method == "init" {
+                        if !self.in_init {
+                            return Err(err_code(
+                                *span,
+                                "'super.init' can only be called from an initializer",
+                                "E3033",
+                            ));
+                        }
+                        let sig = self.classes[&parent]
+                            .init
+                            .clone()
+                            .unwrap_or(FuncSig {
+                                params: Vec::new(),
+                                ret: Type::Void,
+                            });
+                        let typed_args =
+                            self.check_call_args(method, &sig, args, *span)?;
+                        return Ok(typed(
+                            TypedExprKind::SuperInit {
+                                parent,
+                                args: typed_args,
+                            },
+                            Type::Void,
+                            *span,
+                        ));
+                    }
+                    let method_sig = self
+                        .lookup_class_method(&parent, method)
+                        .map(|(_, sig)| sig)
+                        .ok_or_else(|| {
+                            err_code(
+                                *span,
+                                format!("superclass '{}' has no method '{}'", parent, method),
+                                "E3028",
+                            )
+                        })?;
+                    let typed_args =
+                        self.check_call_args(method, &method_sig.func, args, *span)?;
+                    return Ok(typed(
+                        TypedExprKind::SuperMethodCall {
+                            parent,
+                            method: method.clone(),
+                            args: typed_args,
+                        },
+                        method_sig.func.ret,
+                        *span,
+                    ));
+                }
+
+                let base = self.check_expr(base)?;
+                match base.ty.clone() {
+                    Type::Named(struct_name, type_args) if type_args.is_empty() => {
+                        let method_sig = self
+                            .structs
+                            .get(&struct_name)
+                            .and_then(|s| s.methods.get(method))
+                            .cloned()
+                            .ok_or_else(|| {
+                                err_code(
+                                    *span,
+                                    format!(
+                                        "struct '{}' has no method '{}'",
+                                        struct_name, method
+                                    ),
+                                    "E3028",
+                                )
+                            })?;
+                        if method_sig.mutating {
+                            match &base.kind {
+                                TypedExprKind::Ident(name) => {
+                                    let symbol = self.lookup(name).ok_or_else(|| {
+                                        err_code(
+                                            *span,
+                                            format!("undefined variable '{}'", name),
+                                            "E3002",
+                                        )
+                                    })?;
+                                    if !symbol.mutable {
+                                        return Err(err_code(
+                                            *span,
+                                            format!(
+                                                "mutating method '{}' requires a mutable variable",
+                                                method
+                                            ),
+                                            "E3029",
+                                        ));
+                                    }
+                                }
+                                _ => {
+                                    return Err(err_code(
+                                        *span,
+                                        format!(
+                                            "mutating method '{}' requires a mutable variable",
+                                            method
+                                        ),
+                                        "E3029",
+                                    ))
+                                }
+                            }
+                        }
+                        let typed_args =
+                            self.check_call_args(method, &method_sig.func, args, *span)?;
+                        Ok(typed(
+                            TypedExprKind::MethodCall {
+                                base: Box::new(base),
+                                struct_name,
+                                method: method.clone(),
+                                args: typed_args,
+                                is_class: false,
+                            },
+                            method_sig.func.ret,
+                            *span,
+                        ))
+                    }
+                    Type::Enum(enum_name) => {
+                        let method_sig = self
+                            .enums
+                            .get(&enum_name)
+                            .and_then(|e| e.methods.get(method))
+                            .cloned()
+                            .ok_or_else(|| {
+                                err_code(
+                                    *span,
+                                    format!(
+                                        "enum '{}' has no method '{}'",
+                                        enum_name, method
+                                    ),
+                                    "E3028",
+                                )
+                            })?;
+                        let typed_args =
+                            self.check_call_args(method, &method_sig.func, args, *span)?;
+                        Ok(typed(
+                            TypedExprKind::MethodCall {
+                                base: Box::new(base),
+                                struct_name: enum_name,
+                                method: method.clone(),
+                                args: typed_args,
+                                is_class: false,
+                            },
+                            method_sig.func.ret,
+                            *span,
+                        ))
+                    }
+                    Type::ClassRef(class_name) => {
+                        let method_sig = self
+                            .lookup_class_method(&class_name, method)
+                            .map(|(_, sig)| sig)
+                            .ok_or_else(|| {
+                                err_code(
+                                    *span,
+                                    format!(
+                                        "class '{}' has no method '{}'",
+                                        class_name, method
+                                    ),
+                                    "E3028",
+                                )
+                            })?;
+                        let typed_args =
+                            self.check_call_args(method, &method_sig.func, args, *span)?;
+                        Ok(typed(
+                            TypedExprKind::MethodCall {
+                                base: Box::new(base),
+                                struct_name: class_name,
+                                method: method.clone(),
+                                args: typed_args,
+                                is_class: true,
+                            },
+                            method_sig.func.ret,
+                            *span,
+                        ))
+                    }
+                    other => Err(err_code(
+                        *span,
+                        format!("cannot call method '{}' on type '{}'", method, other),
+                        "E3028",
+                    )),
+                }
             }
         }
     }
@@ -2403,6 +4370,33 @@ impl Analyzer {
             typed_args.push(value);
         }
         Ok(typed_args)
+    }
+
+    fn match_is_exhaustive(&self, ty: &Type, arms: &[TypedMatchArm]) -> bool {
+        if match_is_exhaustive_base(ty, arms) {
+            return true;
+        }
+        if let Type::Enum(name) = ty {
+            if let Some(e) = self.enums.get(name) {
+                let mut covered = vec![false; e.cases.len()];
+                for arm in arms {
+                    if arm.is_default {
+                        return true;
+                    }
+                    for pattern in &arm.patterns {
+                        match pattern {
+                            TypedPattern::Wildcard => return true,
+                            TypedPattern::Enum { tag, .. } if *tag < covered.len() => {
+                                covered[*tag] = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return covered.into_iter().all(|value| value);
+            }
+        }
+        false
     }
 
     fn lookup_var(&self, name: &str) -> Option<(usize, Type)> {
@@ -2889,6 +4883,24 @@ impl Analyzer {
         if &expr.ty == expected {
             return Ok(expr);
         }
+        if let (Type::ClassRef(expected_name), Type::ClassRef(got_name)) =
+            (expected, &expr.ty)
+        {
+            if self.is_subclass(got_name, expected_name) {
+                let target_id = self.classes[expected_name].class_id;
+                let span = expr.span;
+                return Ok(typed(
+                    TypedExprKind::CastClass {
+                        value: Box::new(expr),
+                        target_name: expected_name.clone(),
+                        target_id,
+                        mode: CastMode::Static,
+                    },
+                    expected.clone(),
+                    span,
+                ));
+            }
+        }
         let span = expr.span;
         // A negated integer literal is still a literal, so allow it to take
         // the expected numeric type (for example `Int8 = -128`).
@@ -2955,7 +4967,13 @@ impl Analyzer {
             _ => {}
         }
         if let Type::Optional(inner) = expected {
-            if is_assignable(expected, &expr.ty) {
+            let class_upcast = match (inner.as_ref(), &expr.ty) {
+                (Type::ClassRef(expected_name), Type::ClassRef(got_name)) => {
+                    self.is_subclass(got_name, expected_name)
+                }
+                _ => false,
+            };
+            if is_assignable(expected, &expr.ty) || class_upcast {
                 let inner_expr = if &expr.ty == inner.as_ref() {
                     expr.clone()
                 } else {
@@ -3001,6 +5019,26 @@ impl Analyzer {
                 }
                 if args.is_empty() && self.structs.contains_key(name) {
                     return Ok(Type::Named(name.clone(), Vec::new()));
+                }
+                if args.is_empty() && self.enums.contains_key(name) {
+                    return Ok(Type::Enum(name.clone()));
+                }
+                if args.is_empty() && self.classes.contains_key(name) {
+                    return Ok(Type::ClassRef(name.clone()));
+                }
+                if args.is_empty() {
+                    if let Some(scope) = self.type_scopes.last() {
+                        let qualified = format!("{}.{}", scope, name);
+                        if self.structs.contains_key(&qualified) {
+                            return Ok(Type::Named(qualified, Vec::new()));
+                        }
+                        if self.enums.contains_key(&qualified) {
+                            return Ok(Type::Enum(qualified));
+                        }
+                        if self.classes.contains_key(&qualified) {
+                            return Ok(Type::ClassRef(qualified));
+                        }
+                    }
                 }
                 Err(err_code(
                     span,
@@ -3134,6 +5172,7 @@ fn is_printable(ty: &Type) -> bool {
     match ty {
         Type::Bool | Type::String | Type::Character => true,
         Type::Array(_) | Type::Dictionary(_, _) => true,
+        Type::Enum(_) => true,
         Type::Tuple(items) => items.iter().all(is_printable),
         Type::Optional(inner) => is_printable(inner),
         other => other.is_numeric(),
@@ -3274,7 +5313,7 @@ fn stmt_contains_fallthrough(stmt: &TypedStmt) -> bool {
     }
 }
 
-fn match_is_exhaustive(ty: &Type, arms: &[TypedMatchArm]) -> bool {
+fn match_is_exhaustive_base(ty: &Type, arms: &[TypedMatchArm]) -> bool {
     if arms.iter().any(|arm| arm.is_default) {
         return true;
     }

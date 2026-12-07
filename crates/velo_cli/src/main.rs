@@ -4,7 +4,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use velo_ast::{Alias, Function, Program, StructDecl};
+use velo_ast::{Alias, ClassDecl, EnumDecl, Function, Program, StructDecl};
 
 #[derive(Parser)]
 #[command(name = "veloc", version, about = "Velo compiler v0.1")]
@@ -133,6 +133,8 @@ fn load_program(
             imports: Vec::new(),
             aliases: Vec::new(),
             structs: Vec::new(),
+            enums: Vec::new(),
+            classes: Vec::new(),
             functions: Vec::new(),
         });
     }
@@ -163,6 +165,8 @@ fn load_program(
 
     let mut aliases: Vec<Alias> = Vec::new();
     let mut structs: Vec<StructDecl> = Vec::new();
+    let mut enums: Vec<EnumDecl> = Vec::new();
+    let mut classes: Vec<ClassDecl> = Vec::new();
     let mut functions: Vec<Function> = Vec::new();
     let parent = input.parent().unwrap_or_else(|| Path::new("."));
     for import in &parsed.imports {
@@ -170,10 +174,14 @@ fn load_program(
         let dep = load_program(&dep_path, stack, loaded)?;
         aliases.extend(dep.aliases);
         structs.extend(dep.structs);
+        enums.extend(dep.enums);
+        classes.extend(dep.classes);
         functions.extend(dep.functions);
     }
     aliases.extend(parsed.aliases);
     structs.extend(parsed.structs);
+    enums.extend(parsed.enums);
+    classes.extend(parsed.classes);
     functions.extend(parsed.functions);
 
     stack.pop();
@@ -182,6 +190,8 @@ fn load_program(
         imports: Vec::new(),
         aliases,
         structs,
+        enums,
+        classes,
         functions,
     })
 }

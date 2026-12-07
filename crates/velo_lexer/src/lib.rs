@@ -44,9 +44,18 @@ pub enum TokenKind {
     Alias,
     Import,
     Struct,
+    Enum,
+    Class,
+    Case,
     Init,
+    Deinit,
     SelfKw,
+    Super,
     Mutating,
+    Override,
+    Subscript,
+    As,
+    Is,
     Underscore,
     True,
     False,
@@ -111,6 +120,7 @@ pub enum TokenKind {
     Bang,
     Question,
     QuestionQuestion,
+    QuestionDot,
     DotDotLt,
     DotDotDot,
 
@@ -222,7 +232,13 @@ impl<'a> Lexer<'a> {
                 if self.match_byte(b'=') { TokenKind::BangEq } else { TokenKind::Bang }
             }
             b'?' => {
-                if self.match_byte(b'?') { TokenKind::QuestionQuestion } else { TokenKind::Question }
+                if self.match_byte(b'?') {
+                    TokenKind::QuestionQuestion
+                } else if self.match_byte(b'.') {
+                    TokenKind::QuestionDot
+                } else {
+                    TokenKind::Question
+                }
             }
             b'.' => {
                 if self.match_byte(b'.') {
@@ -645,9 +661,18 @@ impl<'a> Lexer<'a> {
             "alias" => TokenKind::Alias,
             "import" => TokenKind::Import,
             "struct" => TokenKind::Struct,
+            "enum" => TokenKind::Enum,
+            "class" => TokenKind::Class,
+            "case" => TokenKind::Case,
             "init" => TokenKind::Init,
+            "deinit" => TokenKind::Deinit,
             "self" => TokenKind::SelfKw,
+            "super" => TokenKind::Super,
             "mutating" => TokenKind::Mutating,
+            "override" => TokenKind::Override,
+            "subscript" => TokenKind::Subscript,
+            "as" => TokenKind::As,
+            "is" => TokenKind::Is,
             "_" => TokenKind::Underscore,
             "true" => TokenKind::True,
             "false" => TokenKind::False,

@@ -19,6 +19,9 @@ pub struct Codegen {
     scopes: Vec<HashMap<String, VarInfo>>,
     functions: HashMap<String, TypedFunction>,
     structs: HashMap<String, TypedStruct>,
+    enums: HashMap<String, TypedEnum>,
+    classes: HashMap<String, TypedClass>,
+    class_slots: HashMap<String, Vec<String>>,
     /// Enclosing loops and matches, used by `break`/`continue` and labels.
     control_stack: Vec<ControlFrame>,
     /// For each enclosing match arm, the body label reached by `fallthrough`.
@@ -50,6 +53,9 @@ impl Codegen {
             scopes: Vec::new(),
             functions: HashMap::new(),
             structs: HashMap::new(),
+            enums: HashMap::new(),
+            classes: HashMap::new(),
+            class_slots: HashMap::new(),
             control_stack: Vec::new(),
             fallthrough_stack: Vec::new(),
         }
@@ -62,6 +68,13 @@ impl Codegen {
         for s in &program.structs {
             self.structs.insert(s.name.clone(), s.clone());
         }
+        for e in &program.enums {
+            self.enums.insert(e.name.clone(), e.clone());
+        }
+        for c in &program.classes {
+            self.classes.insert(c.name.clone(), c.clone());
+        }
+        self.build_class_slots(program);
 
         let mut body = String::new();
         for f in &program.functions {
@@ -76,6 +89,28 @@ impl Codegen {
             }
             if let Some(init) = &s.init {
                 self.emit_init(s, init, &mut body)?;
+            }
+            if let Some(sub) = &s.subscript {
+                self.emit_subscript(&s.name, false, sub, &mut body)?;
+            }
+        }
+        for e in &program.enums {
+            for m in &e.methods {
+                self.emit_enum_method(e, m, &mut body)?;
+            }
+        }
+        for c in &program.classes {
+            for m in &c.methods {
+                self.emit_class_method(c, m, &mut body)?;
+            }
+            if let Some(init) = &c.init {
+                self.emit_class_init(c, init, &mut body)?;
+            }
+            if let Some(deinit) = &c.deinit {
+                self.emit_class_deinit(c, deinit, &mut body)?;
+            }
+            if let Some(sub) = &c.subscript {
+                self.emit_subscript(&c.name, true, sub, &mut body)?;
             }
         }
         for f in &program.functions {
@@ -101,8 +136,39 @@ impl Codegen {
                 .join(", ");
             writeln!(pre, "%struct.{} = type {{ {} }}", s.name, fields).unwrap();
         }
+        for e in &program.enums {
+            let payload = e
+                .cases
+                .iter()
+                .map(|c| {
+                    c.associated
+                        .iter()
+                        .map(|ty| static_size(ty, &self.structs, &self.enums, &self.classes))
+                        .sum::<usize>()
+                })
+                .max()
+                .unwrap_or(0);
+            let payload = if payload == 0 { 1 } else { (payload + 7) / 8 * 8 };
+            writeln!(
+                pre,
+                "%enum.{} = type {{ i32, [{} x i8] }}",
+                e.name, payload
+            )
+            .unwrap();
+        }
+        for c in &program.classes {
+            let mut fields = vec!["i8*".to_string()];
+            fields.extend(c.all_fields.iter().map(|f| llvm_type(&f.ty)));
+            writeln!(pre, "%class.{} = type {{ {} }}", c.name, fields.join(", ")).unwrap();
+        }
+        writeln!(pre).unwrap();
+        for c in &program.classes {
+            self.write_class_metadata(c, &mut pre);
+        }
         writeln!(pre).unwrap();
         writeln!(pre, "declare i8* @malloc(i64)").unwrap();
+        writeln!(pre, "declare i1 @velo_class_is(i8*, i64)").unwrap();
+        writeln!(pre, "declare void @velo_panic_bad_cast()").unwrap();
         writeln!(pre, "declare void @velo_show_int(i64)").unwrap();
         writeln!(pre, "declare void @velo_show_uint(i64)").unwrap();
         writeln!(pre, "declare void @velo_show_double(double)").unwrap();
@@ -178,6 +244,93 @@ impl Codegen {
 
         pre.push_str(&body);
         Ok(pre)
+    }
+
+    fn build_class_slots(&mut self, program: &TypedProgram) {
+        let mut done: Vec<String> = Vec::new();
+        for _ in 0..program.classes.len() + 1 {
+            for c in &program.classes {
+                if done.contains(&c.name) {
+                    continue;
+                }
+                let mut slots = match &c.superclass {
+                    Some(parent) if done.contains(parent) => {
+                        self.class_slots[parent].clone()
+                    }
+                    Some(_) => continue,
+                    None => Vec::new(),
+                };
+                for m in &c.methods {
+                    if m.is_override {
+                        if !slots.iter().any(|slot| slot == &m.name) {
+                            slots.push(m.name.clone());
+                        }
+                    } else {
+                        slots.push(m.name.clone());
+                    }
+                }
+                self.class_slots.insert(c.name.clone(), slots);
+                done.push(c.name.clone());
+            }
+        }
+    }
+
+    fn write_class_metadata(&self, c: &TypedClass, out: &mut String) {
+        let slots = self
+            .class_slots
+            .get(&c.name)
+            .cloned()
+            .unwrap_or_default();
+        let mut entries = Vec::new();
+        for slot in &slots {
+            let mut cursor = Some(c.name.clone());
+            let mut implementation: Option<(String, TypedMethod)> = None;
+            while let Some(name) = cursor {
+                if let Some(method) = self.classes[&name]
+                    .methods
+                    .iter()
+                    .find(|m| &m.name == slot)
+                {
+                    implementation = Some((name.clone(), method.clone()));
+                    break;
+                }
+                cursor = self.classes[&name].superclass.clone();
+            }
+            entries.push(match implementation {
+                Some((owner, method)) => {
+                    let sig = closure_fn_type(
+                        &method.params.iter().map(|p| p.ty.clone()).collect::<Vec<_>>(),
+                        &method.return_type,
+                    );
+                    format!(
+                        "i8* bitcast ({}* @{}_{} to i8*)",
+                        sig, owner, method.name
+                    )
+                }
+                None => "i8* null".to_string(),
+            });
+        }
+        let parent = match &c.superclass {
+            Some(parent) => {
+                let slots = self.class_slots.get(parent).map(|s| s.len()).unwrap_or(0);
+                format!(
+                    "i8* bitcast ({{ i64, i8*, [{} x i8*] }}* @__velo_meta_{} to i8*)",
+                    slots, parent
+                )
+            }
+            None => "i8* null".to_string(),
+        };
+        writeln!(
+            out,
+            "@__velo_meta_{} = global {{ i64, i8*, [{} x i8*] }} {{ i64 {}, {}, [{} x i8*] [{}] }}",
+            c.name,
+            slots.len(),
+            c.class_id,
+            parent,
+            slots.len(),
+            entries.join(", ")
+        )
+        .unwrap();
     }
 
     fn emit_function(
@@ -523,6 +676,362 @@ impl Codegen {
         Ok(())
     }
 
+    fn emit_enum_method(
+        &mut self,
+        e: &TypedEnum,
+        m: &TypedMethod,
+        out: &mut String,
+    ) -> Result<(), CodegenError> {
+        self.reset_function_state();
+        let mut params = vec![format!("%enum.{}* %self", e.name)];
+        for p in &m.params {
+            if p.inout {
+                params.push(format!("{}* %{}", llvm_type(&p.ty), p.name));
+            } else {
+                params.push(format!("{} %{}", llvm_type(&p.ty), p.name));
+            }
+        }
+        writeln!(
+            out,
+            "define {} @{}_{}({}) {{",
+            llvm_type(&m.return_type),
+            e.name,
+            m.name,
+            params.join(", ")
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        self.declare(
+            "self".to_string(),
+            VarInfo {
+                ptr: "%self".into(),
+                ty: Type::Enum(e.name.clone()),
+            },
+        );
+        for p in &m.params {
+            if p.inout {
+                self.declare(
+                    p.name.clone(),
+                    VarInfo {
+                        ptr: format!("%{}", p.name),
+                        ty: p.ty.clone(),
+                    },
+                );
+            } else {
+                let ptr = self.emit_box(&p.ty, &format!("%{}", p.name), out);
+                self.declare(p.name.clone(), VarInfo { ptr, ty: p.ty.clone() });
+            }
+        }
+        let terminated = self.emit_block(&m.body, out, &m.return_type, false)?;
+        if !terminated {
+            if m.return_type == Type::Void {
+                writeln!(out, "  ret void").unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "  ret {} {}",
+                    llvm_type(&m.return_type),
+                    default_value(&m.return_type)
+                )
+                .unwrap();
+            }
+        }
+        writeln!(out, "}}").unwrap();
+        writeln!(out).unwrap();
+        Ok(())
+    }
+
+    fn emit_class_method(
+        &mut self,
+        c: &TypedClass,
+        m: &TypedMethod,
+        out: &mut String,
+    ) -> Result<(), CodegenError> {
+        self.reset_function_state();
+        let lty = format!("%class.{}", c.name);
+        let mut params = vec!["i8* %selfraw".to_string()];
+        for p in &m.params {
+            if p.inout {
+                params.push(format!("{}* %{}", llvm_type(&p.ty), p.name));
+            } else {
+                params.push(format!("{} %{}", llvm_type(&p.ty), p.name));
+            }
+        }
+        writeln!(
+            out,
+            "define {} @{}_{}({}) {{",
+            llvm_type(&m.return_type),
+            c.name,
+            m.name,
+            params.join(", ")
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        let selfobj = self.fresh("%selfobj");
+        writeln!(
+            out,
+            "  {} = bitcast i8* %selfraw to {}*",
+            selfobj, lty
+        )
+        .unwrap();
+        let selfslot = self.fresh("%selfslot");
+        writeln!(out, "  {} = alloca {}*", selfslot, lty).unwrap();
+        writeln!(out, "  store {}* {}, {}** {}", lty, selfobj, lty, selfslot).unwrap();
+        self.declare(
+            "self".to_string(),
+            VarInfo {
+                ptr: selfslot,
+                ty: Type::ClassRef(c.name.clone()),
+            },
+        );
+        for p in &m.params {
+            if p.inout {
+                self.declare(
+                    p.name.clone(),
+                    VarInfo {
+                        ptr: format!("%{}", p.name),
+                        ty: p.ty.clone(),
+                    },
+                );
+            } else {
+                let ptr = self.emit_box(&p.ty, &format!("%{}", p.name), out);
+                self.declare(p.name.clone(), VarInfo { ptr, ty: p.ty.clone() });
+            }
+        }
+        let terminated = self.emit_block(&m.body, out, &m.return_type, false)?;
+        if !terminated {
+            if m.return_type == Type::Void {
+                writeln!(out, "  ret void").unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "  ret {} {}",
+                    llvm_type(&m.return_type),
+                    default_value(&m.return_type)
+                )
+                .unwrap();
+            }
+        }
+        writeln!(out, "}}").unwrap();
+        writeln!(out).unwrap();
+        Ok(())
+    }
+
+    fn emit_class_init(
+        &mut self,
+        c: &TypedClass,
+        init: &TypedInit,
+        out: &mut String,
+    ) -> Result<(), CodegenError> {
+        self.reset_function_state();
+        let lty = format!("%class.{}", c.name);
+        let mut params = vec![format!("{}* %self", lty)];
+        for p in &init.params {
+            if p.inout {
+                params.push(format!("{}* %{}", llvm_type(&p.ty), p.name));
+            } else {
+                params.push(format!("{} %{}", llvm_type(&p.ty), p.name));
+            }
+        }
+        writeln!(
+            out,
+            "define void @__velo_init_{}({}) {{",
+            c.name,
+            params.join(", ")
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        let selfslot = self.fresh("%selfslot");
+        writeln!(out, "  {} = alloca {}*", selfslot, lty).unwrap();
+        writeln!(out, "  store {}* %self, {}** {}", lty, lty, selfslot).unwrap();
+        self.declare(
+            "self".to_string(),
+            VarInfo {
+                ptr: selfslot,
+                ty: Type::ClassRef(c.name.clone()),
+            },
+        );
+        for p in &init.params {
+            if p.inout {
+                self.declare(
+                    p.name.clone(),
+                    VarInfo {
+                        ptr: format!("%{}", p.name),
+                        ty: p.ty.clone(),
+                    },
+                );
+            } else {
+                let ptr = self.emit_box(&p.ty, &format!("%{}", p.name), out);
+                self.declare(p.name.clone(), VarInfo { ptr, ty: p.ty.clone() });
+            }
+        }
+        let terminated = self.emit_block(&init.body, out, &Type::Void, false)?;
+        if !terminated {
+            writeln!(out, "  ret void").unwrap();
+        }
+        writeln!(out, "}}").unwrap();
+        writeln!(out).unwrap();
+        Ok(())
+    }
+
+    fn emit_class_deinit(
+        &mut self,
+        c: &TypedClass,
+        deinit: &TypedDeinit,
+        out: &mut String,
+    ) -> Result<(), CodegenError> {
+        self.reset_function_state();
+        let lty = format!("%class.{}", c.name);
+        writeln!(
+            out,
+            "define void @__velo_deinit_{}({}* %self) {{",
+            c.name, lty
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        let selfslot = self.fresh("%selfslot");
+        writeln!(out, "  {} = alloca {}*", selfslot, lty).unwrap();
+        writeln!(out, "  store {}* %self, {}** {}", lty, lty, selfslot).unwrap();
+        self.declare(
+            "self".to_string(),
+            VarInfo {
+                ptr: selfslot,
+                ty: Type::ClassRef(c.name.clone()),
+            },
+        );
+        let terminated = self.emit_block(&deinit.body, out, &Type::Void, false)?;
+        if !terminated {
+            writeln!(out, "  ret void").unwrap();
+        }
+        writeln!(out, "}}").unwrap();
+        writeln!(out).unwrap();
+        Ok(())
+    }
+
+    fn emit_subscript(
+        &mut self,
+        owner_name: &str,
+        is_class: bool,
+        sub: &TypedSubscript,
+        out: &mut String,
+    ) -> Result<(), CodegenError> {
+        let self_ty = if is_class {
+            format!("%class.{}", owner_name)
+        } else {
+            format!("%struct.{}", owner_name)
+        };
+        let self_var_ty = if is_class {
+            Type::ClassRef(owner_name.to_string())
+        } else {
+            Type::Named(owner_name.to_string(), Vec::new())
+        };
+
+        // Getter.
+        self.reset_function_state();
+        writeln!(
+            out,
+            "define {} @{}_subscript_get({}* %self, {} %__index) {{",
+            llvm_type(&sub.return_type),
+            owner_name,
+            self_ty,
+            llvm_type(&sub.param.ty)
+        )
+        .unwrap();
+        writeln!(out, "entry:").unwrap();
+        self.declare_self_pointer(&self_ty, &self_var_ty, out, is_class);
+        let index_ptr = self.emit_box(&sub.param.ty, "%__index", out);
+        self.declare(
+            sub.param.name.clone(),
+            VarInfo {
+                ptr: index_ptr,
+                ty: sub.param.ty.clone(),
+            },
+        );
+        let terminated = self.emit_block(&sub.get_body, out, &sub.return_type, false)?;
+        if !terminated {
+            if sub.return_type == Type::Void {
+                writeln!(out, "  ret void").unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "  ret {} {}",
+                    llvm_type(&sub.return_type),
+                    default_value(&sub.return_type)
+                )
+                .unwrap();
+            }
+        }
+        writeln!(out, "}}").unwrap();
+        writeln!(out).unwrap();
+
+        if let Some(set_body) = &sub.set_body {
+            self.reset_function_state();
+            writeln!(
+                out,
+                "define void @{}_subscript_set({}* %self, {} %__index, {} %__new) {{",
+                owner_name,
+                self_ty,
+                llvm_type(&sub.param.ty),
+                llvm_type(&sub.return_type)
+            )
+            .unwrap();
+            writeln!(out, "entry:").unwrap();
+            self.declare_self_pointer(&self_ty, &self_var_ty, out, is_class);
+            let index_ptr = self.emit_box(&sub.param.ty, "%__index", out);
+            self.declare(
+                sub.param.name.clone(),
+                VarInfo {
+                    ptr: index_ptr,
+                    ty: sub.param.ty.clone(),
+                },
+            );
+            let new_ptr = self.emit_box(&sub.return_type, "%__new", out);
+            self.declare(
+                "newValue".to_string(),
+                VarInfo {
+                    ptr: new_ptr,
+                    ty: sub.return_type.clone(),
+                },
+            );
+            let terminated = self.emit_block(set_body, out, &Type::Void, false)?;
+            if !terminated {
+                writeln!(out, "  ret void").unwrap();
+            }
+            writeln!(out, "}}").unwrap();
+            writeln!(out).unwrap();
+        }
+        Ok(())
+    }
+
+    fn declare_self_pointer(
+        &mut self,
+        self_ty: &str,
+        self_var_ty: &Type,
+        out: &mut String,
+        is_class: bool,
+    ) {
+        if is_class {
+            let slot = self.fresh("%selfslot");
+            writeln!(out, "  {} = alloca {}*", slot, self_ty).unwrap();
+            writeln!(out, "  store {}* %self, {}** {}", self_ty, self_ty, slot).unwrap();
+            self.declare(
+                "self".to_string(),
+                VarInfo {
+                    ptr: slot,
+                    ty: self_var_ty.clone(),
+                },
+            );
+        } else {
+            self.declare(
+                "self".to_string(),
+                VarInfo {
+                    ptr: "%self".into(),
+                    ty: self_var_ty.clone(),
+                },
+            );
+        }
+    }
+
     fn emit_block(
         &mut self,
         block: &TypedBlock,
@@ -610,6 +1119,7 @@ impl Codegen {
                 base,
                 struct_name,
                 index,
+                is_class,
                 value,
                 ..
             } => {
@@ -618,35 +1128,77 @@ impl Codegen {
                     .lookup(base)
                     .map(|var| var.ptr.clone())
                     .ok_or_else(|| CodegenError::Message(format!("unknown var {base}")))?;
-                let field_ty = self
-                    .structs
-                    .get(struct_name)
-                    .and_then(|s| s.fields.get(*index))
-                    .map(|f| f.ty.clone())
-                    .ok_or_else(|| {
-                        CodegenError::Message(format!(
-                            "struct '{}' has no field index {}",
-                            struct_name, index
-                        ))
+                if *is_class {
+                    let c = self.classes.get(struct_name).cloned().ok_or_else(|| {
+                        CodegenError::Message(format!("unknown class {struct_name}"))
                     })?;
-                let lty = llvm_type(&Type::Named(struct_name.clone(), Vec::new()));
-                let field_ptr = self.fresh("%fieldptr");
-                writeln!(
-                    out,
-                    "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
-                    field_ptr, lty, lty, var_ptr, index
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "  store {} {}, {}* {}",
-                    llvm_type(&field_ty),
-                    val,
-                    llvm_type(&field_ty),
-                    field_ptr
-                )
-                .unwrap();
-                Ok(false)
+                    let field_ty = c
+                        .all_fields
+                        .get(*index)
+                        .map(|f| f.ty.clone())
+                        .ok_or_else(|| {
+                            CodegenError::Message(format!(
+                                "class '{}' has no field index {}",
+                                struct_name, index
+                            ))
+                        })?;
+                    let ptr_ty = format!("%class.{}*", c.name);
+                    let obj = self.fresh("%obj");
+                    writeln!(out, "  {} = load {}, {}* {}", obj, ptr_ty, ptr_ty, var_ptr)
+                        .unwrap();
+                    let lty = format!("%class.{}", c.name);
+                    let field_ptr = self.fresh("%fieldptr");
+                    writeln!(
+                        out,
+                        "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
+                        field_ptr,
+                        lty,
+                        lty,
+                        obj,
+                        index + 1
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "  store {} {}, {}* {}",
+                        llvm_type(&field_ty),
+                        val,
+                        llvm_type(&field_ty),
+                        field_ptr
+                    )
+                    .unwrap();
+                    Ok(false)
+                } else {
+                    let field_ty = self
+                        .structs
+                        .get(struct_name)
+                        .and_then(|s| s.fields.get(*index))
+                        .map(|f| f.ty.clone())
+                        .ok_or_else(|| {
+                            CodegenError::Message(format!(
+                                "struct '{}' has no field index {}",
+                                struct_name, index
+                            ))
+                        })?;
+                    let lty = llvm_type(&Type::Named(struct_name.clone(), Vec::new()));
+                    let field_ptr = self.fresh("%fieldptr");
+                    writeln!(
+                        out,
+                        "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
+                        field_ptr, lty, lty, var_ptr, index
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "  store {} {}, {}* {}",
+                        llvm_type(&field_ty),
+                        val,
+                        llvm_type(&field_ty),
+                        field_ptr
+                    )
+                    .unwrap();
+                    Ok(false)
+                }
             }
             TypedStmt::IndexAssign {
                 base,
@@ -704,6 +1256,46 @@ impl Codegen {
                         )))
                     }
                 }
+                Ok(false)
+            }
+            TypedStmt::ObjectIndexAssign {
+                base,
+                container,
+                is_class,
+                index,
+                value,
+                ..
+            } => {
+                let var = self
+                    .lookup(base)
+                    .ok_or_else(|| CodegenError::Message(format!("unknown var {base}")))?;
+                let idx = self.emit_expr(index, out)?;
+                let val = self.emit_expr(value, out)?;
+                let self_ptr = if *is_class {
+                    let ptr_ty = format!("%class.{}*", container);
+                    let obj = self.fresh("%obj");
+                    writeln!(out, "  {} = load {}, {}* {}", obj, ptr_ty, ptr_ty, var.ptr)
+                        .unwrap();
+                    obj
+                } else {
+                    var.ptr
+                };
+                writeln!(
+                    out,
+                    "  call void @{}_subscript_set({}* {}, {} {}, {} {})",
+                    container,
+                    if *is_class {
+                        format!("%class.{}", container)
+                    } else {
+                        format!("%struct.{}", container)
+                    },
+                    self_ptr,
+                    llvm_type(&index.ty),
+                    idx,
+                    llvm_type(&value.ty),
+                    val
+                )
+                .unwrap();
                 Ok(false)
             }
             TypedStmt::If {
@@ -1121,7 +1713,12 @@ impl Codegen {
                         break_target: end_l.clone(),
                         continue_target: None,
                     });
+                    self.scopes.push(HashMap::new());
+                    for pattern in &arm.patterns {
+                        self.emit_enum_bindings(pattern, &subject_val, out)?;
+                    }
                     let body_term = self.emit_block(&arm.body, out, ret_ty, is_main);
+                    self.scopes.pop();
                     self.control_stack.pop();
                     self.fallthrough_stack.pop();
                     let body_term = body_term?;
@@ -1201,6 +1798,73 @@ impl Codegen {
         out: &mut String,
     ) -> Result<String, CodegenError> {
         match ty {
+            Type::Enum(name) => {
+                let e = self.enums.get(name).cloned().ok_or_else(|| {
+                    CodegenError::Message(format!("unknown enum {name}"))
+                })?;
+                let agg = llvm_type(ty);
+                let tag = self.fresh("%enumtag");
+                writeln!(out, "  {} = extractvalue {} {}, 0", tag, agg, val).unwrap();
+                let slot = self.fresh("%enumstr");
+                writeln!(out, "  {} = alloca %velo_string", slot).unwrap();
+                writeln!(
+                    out,
+                    "  store %velo_string zeroinitializer, %velo_string* {}",
+                    slot
+                )
+                .unwrap();
+                let id = self.if_count;
+                self.if_count += 1;
+                let end_l = format!("enumstrend{id}");
+                for (i, case) in e.cases.iter().enumerate() {
+                    let case_l = format!("enumstrcase{id}_{i}");
+                    let next_l = if i + 1 == e.cases.len() {
+                        format!("enumstrnone{id}")
+                    } else {
+                        format!("enumstrnext{id}_{i}")
+                    };
+                    let cond = self.fresh("%enumcase");
+                    writeln!(
+                        out,
+                        "  {} = icmp eq i32 {}, {}",
+                        cond, tag, case.tag
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "  br i1 {}, label %{}, label %{}",
+                        cond, case_l, next_l
+                    )
+                    .unwrap();
+                    writeln!(out, "{}:", case_l).unwrap();
+                    let text = self.emit_string_const(&case.name, out)?;
+                    writeln!(
+                        out,
+                        "  store %velo_string {}, %velo_string* {}",
+                        text, slot
+                    )
+                    .unwrap();
+                    writeln!(out, "  br label %{}", end_l).unwrap();
+                    writeln!(out, "{}:", next_l).unwrap();
+                }
+                let unknown = self.emit_string_const("?", out)?;
+                writeln!(
+                    out,
+                    "  store %velo_string {}, %velo_string* {}",
+                    unknown, slot
+                )
+                .unwrap();
+                writeln!(out, "  br label %{}", end_l).unwrap();
+                writeln!(out, "{}:", end_l).unwrap();
+                let dst = self.fresh("%enumstrval");
+                writeln!(
+                    out,
+                    "  {} = load %velo_string, %velo_string* {}",
+                    dst, slot
+                )
+                .unwrap();
+                Ok(dst)
+            }
             Type::String => Ok(val.to_string()),
             Type::Bool => {
                 let dst = self.fresh("%fs");
@@ -1594,6 +2258,36 @@ impl Codegen {
         ptr
     }
 
+    fn bitcast_to_i8(&mut self, value: &str, ty: &Type, out: &mut String) -> String {
+        let dst = self.fresh("%as_i8");
+        writeln!(out, "  {} = bitcast {} {} to i8*", dst, llvm_type(ty), value).unwrap();
+        dst
+    }
+
+    fn find_class_init(&self, class_name: &str) -> Option<(String, TypedInit)> {
+        let mut cursor = Some(class_name.to_string());
+        while let Some(name) = cursor {
+            let c = self.classes.get(&name)?;
+            if let Some(init) = &c.init {
+                return Some((name, init.clone()));
+            }
+            cursor = c.superclass.clone();
+        }
+        None
+    }
+
+    fn find_class_method(&self, class_name: &str, method: &str) -> Option<TypedMethod> {
+        let mut cursor = Some(class_name.to_string());
+        while let Some(name) = cursor {
+            let c = self.classes.get(&name)?;
+            if let Some(m) = c.methods.iter().find(|m| m.name == method) {
+                return Some(m.clone());
+            }
+            cursor = c.superclass.clone();
+        }
+        None
+    }
+
     fn emit_sizeof(&mut self, ty: &Type, out: &mut String) -> String {
         let lty = llvm_type(ty);
         let gep = self.fresh("%szp");
@@ -1843,6 +2537,38 @@ impl Codegen {
                         other
                     ))),
                 }
+            }
+            TypedExprKind::ObjectSubscript {
+                base,
+                container,
+                index,
+                is_class,
+            } => {
+                let base_val = self.emit_expr(base, out)?;
+                let index_val = self.emit_expr(index, out)?;
+                let self_ptr = if *is_class {
+                    base_val
+                } else {
+                    self.store_temp_value(&base.ty, &base_val, out)
+                };
+                let dst = self.fresh("%subscript");
+                writeln!(
+                    out,
+                    "  {} = call {} @{}_subscript_get({}* {}, {} {})",
+                    dst,
+                    llvm_type(&expr.ty),
+                    container,
+                    if *is_class {
+                        format!("%class.{}", container)
+                    } else {
+                        format!("%struct.{}", container)
+                    },
+                    self_ptr,
+                    llvm_type(&index.ty),
+                    index_val
+                )
+                .unwrap();
+                Ok(dst)
             }
             TypedExprKind::Convert(inner) => {
                 let value = self.emit_expr(inner, out)?;
@@ -2204,78 +2930,750 @@ impl Codegen {
                     Ok(aggregate)
                 }
             }
+            TypedExprKind::EnumValue {
+                enum_name,
+                tag,
+                args,
+                ..
+            } => {
+                let e = self.enums.get(enum_name).cloned().ok_or_else(|| {
+                    CodegenError::Message(format!("unknown enum {enum_name}"))
+                })?;
+                let lty = format!("%enum.{}", e.name);
+                if args.is_empty() {
+                    let dst = self.fresh("%enumval");
+                    writeln!(
+                        out,
+                        "  {} = insertvalue {} zeroinitializer, i32 {}, 0",
+                        dst, lty, tag
+                    )
+                    .unwrap();
+                    return Ok(dst);
+                }
+                let slot = self.fresh("%enumslot");
+                writeln!(out, "  {} = alloca {}", slot, lty).unwrap();
+                writeln!(out, "  store {} zeroinitializer, {}* {}", lty, lty, slot).unwrap();
+                let tag_ptr = self.fresh("%enumtag");
+                writeln!(
+                    out,
+                    "  {} = getelementptr {}, {}* {}, i32 0, i32 0",
+                    tag_ptr, lty, lty, slot
+                )
+                .unwrap();
+                writeln!(out, "  store i32 {}, i32* {}", tag, tag_ptr).unwrap();
+                let payload_ty = format!(
+                    "{{ {} }}",
+                    args.iter()
+                        .map(|a| llvm_type(&a.ty))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                let payload_ptr = self.fresh("%enumpayload");
+                writeln!(
+                    out,
+                    "  {} = getelementptr {}, {}* {}, i32 0, i32 1",
+                    payload_ptr, lty, lty, slot
+                )
+                .unwrap();
+                let typed_ptr = self.fresh("%payloadcast");
+                writeln!(
+                    out,
+                    "  {} = bitcast [{} x i8]* {} to {}*",
+                    typed_ptr,
+                    static_size(
+                        &Type::Enum(e.name.clone()),
+                        &self.structs,
+                        &self.enums,
+                        &self.classes
+                    )
+                    .saturating_sub(4),
+                    payload_ptr,
+                    payload_ty
+                )
+                .unwrap();
+                let mut aggregate = "undef".to_string();
+                for (i, arg) in args.iter().enumerate() {
+                    let value = self.emit_expr(arg, out)?;
+                    let next = self.fresh("%payloadagg");
+                    writeln!(
+                        out,
+                        "  {} = insertvalue {} {}, {} {}, {}",
+                        next,
+                        payload_ty,
+                        aggregate,
+                        llvm_type(&arg.ty),
+                        value,
+                        i
+                    )
+                    .unwrap();
+                    aggregate = next;
+                }
+                writeln!(
+                    out,
+                    "  store {} {}, {}* {}",
+                    payload_ty, aggregate, payload_ty, typed_ptr
+                )
+                .unwrap();
+                let dst = self.fresh("%enumval");
+                writeln!(out, "  {} = load {}, {}* {}", dst, lty, lty, slot).unwrap();
+                Ok(dst)
+            }
+            TypedExprKind::ConstructClass {
+                class_name,
+                args,
+                ..
+            } => {
+                let c = self.classes.get(class_name).cloned().ok_or_else(|| {
+                    CodegenError::Message(format!("unknown class {class_name}"))
+                })?;
+                let lty = format!("%class.{}", c.name);
+                let size_gep = self.fresh("%classsize_gep");
+                writeln!(
+                    out,
+                    "  {} = getelementptr {}, {}* null, i64 1",
+                    size_gep, lty, lty
+                )
+                .unwrap();
+                let size = self.fresh("%classsize");
+                writeln!(out, "  {} = ptrtoint {}* {} to i64", size, lty, size_gep).unwrap();
+                let raw = self.fresh("%classraw");
+                writeln!(out, "  {} = call i8* @malloc(i64 {})", raw, size).unwrap();
+                let obj = self.fresh("%classobj");
+                writeln!(out, "  {} = bitcast i8* {} to {}*", obj, raw, lty).unwrap();
+                writeln!(out, "  store {} zeroinitializer, {}* {}", lty, lty, obj).unwrap();
+                let meta_slot = self.fresh("%metaslot");
+                writeln!(out, "  {} = bitcast {}* {} to i8**", meta_slot, lty, obj).unwrap();
+                let slot_count = self.class_slots[&c.name].len();
+                writeln!(
+                    out,
+                    "  store i8* bitcast ({{ i64, i8*, [{} x i8*] }}* @__velo_meta_{} to i8*), i8** {}",
+                    slot_count, c.name, meta_slot
+                )
+                .unwrap();
+                if let Some((owner, init)) = self.find_class_init(&c.name) {
+                    let owner_lty = format!("%class.{}", owner);
+                    let self_ptr = if owner == c.name {
+                        obj.clone()
+                    } else {
+                        let casted = self.fresh("%parentobj");
+                        writeln!(
+                            out,
+                            "  {} = bitcast {}* {} to {}*",
+                            casted, lty, obj, owner_lty
+                        )
+                        .unwrap();
+                        casted
+                    };
+                    let mut arg_strs = vec![format!("{}* {}", owner_lty, self_ptr)];
+                    for (a, p) in args.iter().zip(init.params.iter()) {
+                        if p.inout {
+                            let target = self.emit_lvalue(&a.value, out)?;
+                            arg_strs.push(format!("{}* {}", llvm_type(&p.ty), target));
+                        } else {
+                            let value = self.emit_expr(&a.value, out)?;
+                            arg_strs.push(format!("{} {}", llvm_type(&p.ty), value));
+                        }
+                    }
+                    writeln!(
+                        out,
+                        "  call void @__velo_init_{}({})",
+                        owner,
+                        arg_strs.join(", ")
+                    )
+                    .unwrap();
+                }
+                Ok(obj)
+            }
             TypedExprKind::Field {
                 base,
                 struct_name,
                 index,
+                is_class,
                 ..
             } => {
-                let s = self.structs.get(struct_name).cloned().ok_or_else(|| {
-                    CodegenError::Message(format!("unknown struct {struct_name}"))
-                })?;
-                let field_ty = s
-                    .fields
-                    .get(*index)
-                    .map(|f| f.ty.clone())
-                    .ok_or_else(|| {
-                        CodegenError::Message(format!(
-                            "struct '{}' has no field index {}",
-                            struct_name, index
-                        ))
-                    })?;
                 let value = self.emit_expr(base, out)?;
-                let slot = self.store_temp_value(&base.ty, &value, out);
-                let lty = llvm_type(&base.ty);
-                let field_ptr = self.fresh("%fieldptr");
-                writeln!(
-                    out,
-                    "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
-                    field_ptr, lty, lty, slot, index
-                )
-                .unwrap();
-                let dst = self.fresh("%field");
-                writeln!(
-                    out,
-                    "  {} = load {}, {}* {}",
-                    dst,
-                    llvm_type(&field_ty),
-                    llvm_type(&field_ty),
-                    field_ptr
-                )
-                .unwrap();
-                Ok(dst)
+                if *is_class {
+                    let c = self.classes.get(struct_name).cloned().ok_or_else(|| {
+                        CodegenError::Message(format!("unknown class {struct_name}"))
+                    })?;
+                    let field_ty = c
+                        .all_fields
+                        .get(*index)
+                        .map(|f| f.ty.clone())
+                        .ok_or_else(|| {
+                            CodegenError::Message(format!(
+                                "class '{}' has no field index {}",
+                                struct_name, index
+                            ))
+                        })?;
+                    let lty = format!("%class.{}", c.name);
+                    let field_ptr = self.fresh("%fieldptr");
+                    writeln!(
+                        out,
+                        "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
+                        field_ptr,
+                        lty,
+                        lty,
+                        value,
+                        index + 1
+                    )
+                    .unwrap();
+                    let dst = self.fresh("%field");
+                    writeln!(
+                        out,
+                        "  {} = load {}, {}* {}",
+                        dst,
+                        llvm_type(&field_ty),
+                        llvm_type(&field_ty),
+                        field_ptr
+                    )
+                    .unwrap();
+                    Ok(dst)
+                } else {
+                    let s = self.structs.get(struct_name).cloned().ok_or_else(|| {
+                        CodegenError::Message(format!("unknown struct {struct_name}"))
+                    })?;
+                    let field_ty = s
+                        .fields
+                        .get(*index)
+                        .map(|f| f.ty.clone())
+                        .ok_or_else(|| {
+                            CodegenError::Message(format!(
+                                "struct '{}' has no field index {}",
+                                struct_name, index
+                            ))
+                        })?;
+                    let slot = self.store_temp_value(&base.ty, &value, out);
+                    let lty = llvm_type(&base.ty);
+                    let field_ptr = self.fresh("%fieldptr");
+                    writeln!(
+                        out,
+                        "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
+                        field_ptr, lty, lty, slot, index
+                    )
+                    .unwrap();
+                    let dst = self.fresh("%field");
+                    writeln!(
+                        out,
+                        "  {} = load {}, {}* {}",
+                        dst,
+                        llvm_type(&field_ty),
+                        llvm_type(&field_ty),
+                        field_ptr
+                    )
+                    .unwrap();
+                    Ok(dst)
+                }
             }
             TypedExprKind::MethodCall {
                 base,
                 struct_name,
                 method,
                 args,
+                is_class,
             } => {
-                let s = self.structs.get(struct_name).cloned().ok_or_else(|| {
-                    CodegenError::Message(format!("unknown struct {struct_name}"))
-                })?;
-                let m = s
-                    .methods
-                    .iter()
-                    .find(|m| &m.name == method)
-                    .cloned()
-                    .ok_or_else(|| {
+                if *is_class {
+                    let m = self
+                        .find_class_method(struct_name, method)
+                        .ok_or_else(|| {
+                            CodegenError::Message(format!(
+                                "class '{}' has no method '{}'",
+                                struct_name, method
+                            ))
+                        })?;
+                    let slot = self.class_slots[struct_name]
+                        .iter()
+                        .position(|name| name == method)
+                        .ok_or_else(|| {
+                            CodegenError::Message(format!(
+                                "class '{}' has no vtable slot for '{}'",
+                                struct_name, method
+                            ))
+                        })?;
+                    let obj = self.emit_expr(base, out)?;
+                    let meta_slot = self.fresh("%metaslot");
+                    writeln!(
+                        out,
+                        "  {} = bitcast {} {} to i8**",
+                        meta_slot,
+                        llvm_type(&base.ty),
+                        obj
+                    )
+                    .unwrap();
+                    let meta = self.fresh("%meta");
+                    writeln!(out, "  {} = load i8*, i8** {}", meta, meta_slot).unwrap();
+                    let slot_ptr = self.fresh("%slotptr");
+                    writeln!(
+                        out,
+                        "  {} = getelementptr i8*, i8** {}, i64 {}",
+                        slot_ptr,
+                        meta,
+                        slot + 2
+                    )
+                    .unwrap();
+                    let fnptr = self.fresh("%fnptr");
+                    writeln!(out, "  {} = load i8*, i8** {}", fnptr, slot_ptr).unwrap();
+                    let sig = closure_fn_type(&m.params.iter().map(|p| p.ty.clone()).collect::<Vec<_>>(), &m.return_type);
+                    let target = self.fresh("%target");
+                    writeln!(out, "  {} = bitcast i8* {} to {}*", target, fnptr, sig).unwrap();
+                    let mut arg_strs = vec![format!(
+                        "i8* {}",
+                        self.bitcast_to_i8(&obj, &base.ty, out)
+                    )];
+                    for (a, p) in args.iter().zip(m.params.iter()) {
+                        if p.inout {
+                            let target = self.emit_lvalue(&a.value, out)?;
+                            arg_strs.push(format!("{}* {}", llvm_type(&p.ty), target));
+                        } else {
+                            let value = self.emit_expr(&a.value, out)?;
+                            arg_strs.push(format!("{} {}", llvm_type(&p.ty), value));
+                        }
+                    }
+                    if m.return_type == Type::Void {
+                        writeln!(out, "  call void {}({})", target, arg_strs.join(", ")).unwrap();
+                        Ok("0".into())
+                    } else {
+                        let dst = self.fresh("%call");
+                        writeln!(
+                            out,
+                            "  {} = call {} {}({})",
+                            dst,
+                            llvm_type(&m.return_type),
+                            target,
+                            arg_strs.join(", ")
+                        )
+                        .unwrap();
+                        Ok(dst)
+                    }
+                } else {
+                    let m = self
+                        .structs
+                        .get(struct_name)
+                        .and_then(|s| s.methods.iter().find(|m| &m.name == method).cloned())
+                        .or_else(|| {
+                            self.enums
+                                .get(struct_name)
+                                .and_then(|e| e.methods.iter().find(|m| &m.name == method).cloned())
+                        })
+                        .ok_or_else(|| {
+                            CodegenError::Message(format!(
+                                "type '{}' has no method '{}'",
+                                struct_name, method
+                            ))
+                        })?;
+                    let self_ptr = if m.mutating {
+                        self.emit_lvalue(base, out)?
+                    } else {
+                        let value = self.emit_expr(base, out)?;
+                        self.store_temp_value(&base.ty, &value, out)
+                    };
+                    let mut arg_strs = vec![format!("{}* {}", llvm_type(&base.ty), self_ptr)];
+                    for (a, p) in args.iter().zip(m.params.iter()) {
+                        if p.inout {
+                            let target = self.emit_lvalue(&a.value, out)?;
+                            arg_strs.push(format!("{}* {}", llvm_type(&p.ty), target));
+                        } else {
+                            let value = self.emit_expr(&a.value, out)?;
+                            arg_strs.push(format!("{} {}", llvm_type(&p.ty), value));
+                        }
+                    }
+                    let callee = format!("{}_{}", struct_name, m.name);
+                    if m.return_type == Type::Void {
+                        writeln!(out, "  call void @{}({})", callee, arg_strs.join(", "))
+                            .unwrap();
+                        Ok("0".into())
+                    } else {
+                        let dst = self.fresh("%call");
+                        writeln!(
+                            out,
+                            "  {} = call {} @{}({})",
+                            dst,
+                            llvm_type(&m.return_type),
+                            callee,
+                            arg_strs.join(", ")
+                        )
+                        .unwrap();
+                        Ok(dst)
+                    }
+                }
+            }
+            TypedExprKind::OptionalField {
+                base,
+                struct_name,
+                index,
+                is_class,
+                ..
+            } => {
+                let base_val = self.emit_expr(base, out)?;
+                let inner_ty = match &base.ty {
+                    Type::Optional(inner) => inner.as_ref().clone(),
+                    other => {
+                        return Err(CodegenError::Message(format!(
+                            "optional field base has type '{}'",
+                            other
+                        )))
+                    }
+                };
+                let agg = llvm_type(&base.ty);
+                let has = self.fresh("%ophas");
+                writeln!(out, "  {} = extractvalue {} {}, 0", has, agg, base_val).unwrap();
+                let payload = self.fresh("%oppayload");
+                writeln!(out, "  {} = extractvalue {} {}, 1", payload, agg, base_val).unwrap();
+                let opt_ty = llvm_type(&expr.ty);
+                let slot = self.fresh("%optslot");
+                writeln!(out, "  {} = alloca {}", slot, opt_ty).unwrap();
+                writeln!(out, "  store {} zeroinitializer, {}* {}", opt_ty, opt_ty, slot)
+                    .unwrap();
+                let id = self.if_count;
+                self.if_count += 1;
+                let some_l = format!("optsome{id}");
+                let end_l = format!("optend{id}");
+                writeln!(
+                    out,
+                    "  br i1 {}, label %{}, label %{}",
+                    has, some_l, end_l
+                )
+                .unwrap();
+                writeln!(out, "{}:", some_l).unwrap();
+                let (field_ty, field_ptr) = if *is_class {
+                    let c = self.classes.get(struct_name).cloned().ok_or_else(|| {
+                        CodegenError::Message(format!("unknown class {struct_name}"))
+                    })?;
+                    let field_ty = c
+                        .all_fields
+                        .get(*index)
+                        .map(|f| f.ty.clone())
+                        .ok_or_else(|| {
+                            CodegenError::Message(format!(
+                                "class '{}' has no field index {}",
+                                struct_name, index
+                            ))
+                        })?;
+                    let lty = format!("%class.{}", c.name);
+                    let field_ptr = self.fresh("%fieldptr");
+                    writeln!(
+                        out,
+                        "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
+                        field_ptr,
+                        lty,
+                        lty,
+                        payload,
+                        index + 1
+                    )
+                    .unwrap();
+                    (field_ty, field_ptr)
+                } else {
+                    let s = self.structs.get(struct_name).cloned().ok_or_else(|| {
+                        CodegenError::Message(format!("unknown struct {struct_name}"))
+                    })?;
+                    let field_ty = s
+                        .fields
+                        .get(*index)
+                        .map(|f| f.ty.clone())
+                        .ok_or_else(|| {
+                            CodegenError::Message(format!(
+                                "struct '{}' has no field index {}",
+                                struct_name, index
+                            ))
+                        })?;
+                    let tmp = self.store_temp_value(&inner_ty, &payload, out);
+                    let lty = llvm_type(&inner_ty);
+                    let field_ptr = self.fresh("%fieldptr");
+                    writeln!(
+                        out,
+                        "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
+                        field_ptr, lty, lty, tmp, index
+                    )
+                    .unwrap();
+                    (field_ty, field_ptr)
+                };
+                let value = self.fresh("%optfield");
+                writeln!(
+                    out,
+                    "  {} = load {}, {}* {}",
+                    value,
+                    llvm_type(&field_ty),
+                    llvm_type(&field_ty),
+                    field_ptr
+                )
+                .unwrap();
+                let p1 = self.fresh("%optval");
+                writeln!(
+                    out,
+                    "  {} = insertvalue {} undef, {} {}, 1",
+                    p1,
+                    opt_ty,
+                    llvm_type(&field_ty),
+                    value
+                )
+                .unwrap();
+                let p2 = self.fresh("%optval");
+                writeln!(
+                    out,
+                    "  {} = insertvalue {} {}, i1 1, 0",
+                    p2, opt_ty, p1
+                )
+                .unwrap();
+                writeln!(out, "  store {} {}, {}* {}", opt_ty, p2, opt_ty, slot)
+                    .unwrap();
+                writeln!(out, "  br label %{}", end_l).unwrap();
+                writeln!(out, "{}:", end_l).unwrap();
+                let dst = self.fresh("%optres");
+                writeln!(out, "  {} = load {}, {}* {}", dst, opt_ty, opt_ty, slot).unwrap();
+                Ok(dst)
+            }
+            TypedExprKind::OptionalMethodCall {
+                base,
+                struct_name,
+                method,
+                args,
+                is_class,
+            } => {
+                let base_val = self.emit_expr(base, out)?;
+                let inner_ty = match &base.ty {
+                    Type::Optional(inner) => inner.as_ref().clone(),
+                    other => {
+                        return Err(CodegenError::Message(format!(
+                            "optional method base has type '{}'",
+                            other
+                        )))
+                    }
+                };
+                let agg = llvm_type(&base.ty);
+                let has = self.fresh("%ophas");
+                writeln!(out, "  {} = extractvalue {} {}, 0", has, agg, base_val).unwrap();
+                let payload = self.fresh("%oppayload");
+                writeln!(out, "  {} = extractvalue {} {}, 1", payload, agg, base_val).unwrap();
+                let ret = match &expr.ty {
+                    Type::Optional(inner) => inner.as_ref().clone(),
+                    Type::Void => Type::Void,
+                    other => other.clone(),
+                };
+                let is_void = ret == Type::Void;
+                let opt_ty = if is_void {
+                    "void".to_string()
+                } else {
+                    llvm_type(&expr.ty)
+                };
+                let slot = if is_void {
+                    String::new()
+                } else {
+                    let s = self.fresh("%optslot");
+                    writeln!(out, "  {} = alloca {}", s, opt_ty).unwrap();
+                    writeln!(out, "  store {} zeroinitializer, {}* {}", opt_ty, opt_ty, s)
+                        .unwrap();
+                    s
+                };
+                let id = self.if_count;
+                self.if_count += 1;
+                let some_l = format!("optsome{id}");
+                let end_l = format!("optend{id}");
+                writeln!(
+                    out,
+                    "  br i1 {}, label %{}, label %{}",
+                    has, some_l, end_l
+                )
+                .unwrap();
+                writeln!(out, "{}:", some_l).unwrap();
+
+                let (m_params, m_ret) = if *is_class {
+                    let m = self.find_class_method(struct_name, method).ok_or_else(|| {
                         CodegenError::Message(format!(
-                            "struct '{}' has no method '{}'",
+                            "class '{}' has no method '{}'",
                             struct_name, method
                         ))
                     })?;
-                let self_ptr = if m.mutating {
-                    self.emit_lvalue(base, out)?
+                    (m.params.clone(), m.return_type.clone())
                 } else {
-                    let value = self.emit_expr(base, out)?;
-                    self.store_temp_value(&base.ty, &value, out)
+                    let m = self
+                        .structs
+                        .get(struct_name)
+                        .and_then(|s| s.methods.iter().find(|m| &m.name == method).cloned())
+                        .or_else(|| {
+                            self.enums
+                                .get(struct_name)
+                                .and_then(|e| e.methods.iter().find(|m| &m.name == method).cloned())
+                        })
+                        .ok_or_else(|| {
+                            CodegenError::Message(format!(
+                                "type '{}' has no method '{}'",
+                                struct_name, method
+                            ))
+                        })?;
+                    (m.params.clone(), m.return_type.clone())
                 };
-                let mut arg_strs = vec![format!(
-                    "{}* {}",
-                    llvm_type(&base.ty),
-                    self_ptr
-                )];
+
+                let mut arg_strs = Vec::new();
+                if *is_class {
+                    let slot_index = self.class_slots[struct_name]
+                        .iter()
+                        .position(|name| name == method)
+                        .ok_or_else(|| {
+                            CodegenError::Message(format!(
+                                "class '{}' has no vtable slot for '{}'",
+                                struct_name, method
+                            ))
+                        })?;
+                    let meta_slot = self.fresh("%metaslot");
+                    writeln!(
+                        out,
+                        "  {} = bitcast {} {} to i8**",
+                        meta_slot,
+                        llvm_type(&inner_ty),
+                        payload
+                    )
+                    .unwrap();
+                    let meta = self.fresh("%meta");
+                    writeln!(out, "  {} = load i8*, i8** {}", meta, meta_slot).unwrap();
+                    let slot_ptr = self.fresh("%slotptr");
+                    writeln!(
+                        out,
+                        "  {} = getelementptr i8*, i8** {}, i64 {}",
+                        slot_ptr,
+                        meta,
+                        slot_index + 2
+                    )
+                    .unwrap();
+                    let fnptr = self.fresh("%fnptr");
+                    writeln!(out, "  {} = load i8*, i8** {}", fnptr, slot_ptr).unwrap();
+                    let sig = closure_fn_type(
+                        &m_params.iter().map(|p| p.ty.clone()).collect::<Vec<_>>(),
+                        &m_ret,
+                    );
+                    let target = self.fresh("%target");
+                    writeln!(out, "  {} = bitcast i8* {} to {}*", target, fnptr, sig).unwrap();
+                    arg_strs.push(format!(
+                        "i8* {}",
+                        self.bitcast_to_i8(&payload, &inner_ty, out)
+                    ));
+                    for (a, p) in args.iter().zip(m_params.iter()) {
+                        if p.inout {
+                            let target = self.emit_lvalue(&a.value, out)?;
+                            arg_strs.push(format!("{}* {}", llvm_type(&p.ty), target));
+                        } else {
+                            let value = self.emit_expr(&a.value, out)?;
+                            arg_strs.push(format!("{} {}", llvm_type(&p.ty), value));
+                        }
+                    }
+                    if m_ret == Type::Void {
+                        writeln!(out, "  call void {}({})", target, arg_strs.join(", "))
+                            .unwrap();
+                    } else {
+                        let value = self.fresh("%call");
+                        writeln!(
+                            out,
+                            "  {} = call {} {}({})",
+                            value,
+                            llvm_type(&m_ret),
+                            target,
+                            arg_strs.join(", ")
+                        )
+                        .unwrap();
+                        let p1 = self.fresh("%optval");
+                        writeln!(
+                            out,
+                            "  {} = insertvalue {} undef, {} {}, 1",
+                            p1,
+                            opt_ty,
+                            llvm_type(&m_ret),
+                            value
+                        )
+                        .unwrap();
+                        let p2 = self.fresh("%optval");
+                        writeln!(
+                            out,
+                            "  {} = insertvalue {} {}, i1 1, 0",
+                            p2, opt_ty, p1
+                        )
+                        .unwrap();
+                        writeln!(out, "  store {} {}, {}* {}", opt_ty, p2, opt_ty, slot)
+                            .unwrap();
+                    }
+                } else {
+                    let self_ptr = self.store_temp_value(&inner_ty, &payload, out);
+                    arg_strs.push(format!("{}* {}", llvm_type(&inner_ty), self_ptr));
+                    for (a, p) in args.iter().zip(m_params.iter()) {
+                        if p.inout {
+                            let target = self.emit_lvalue(&a.value, out)?;
+                            arg_strs.push(format!("{}* {}", llvm_type(&p.ty), target));
+                        } else {
+                            let value = self.emit_expr(&a.value, out)?;
+                            arg_strs.push(format!("{} {}", llvm_type(&p.ty), value));
+                        }
+                    }
+                    let callee = format!("{}_{}", struct_name, method);
+                    if m_ret == Type::Void {
+                        writeln!(out, "  call void @{}({})", callee, arg_strs.join(", "))
+                            .unwrap();
+                    } else {
+                        let value = self.fresh("%call");
+                        writeln!(
+                            out,
+                            "  {} = call {} @{}({})",
+                            value,
+                            llvm_type(&m_ret),
+                            callee,
+                            arg_strs.join(", ")
+                        )
+                        .unwrap();
+                        let p1 = self.fresh("%optval");
+                        writeln!(
+                            out,
+                            "  {} = insertvalue {} undef, {} {}, 1",
+                            p1,
+                            opt_ty,
+                            llvm_type(&m_ret),
+                            value
+                        )
+                        .unwrap();
+                        let p2 = self.fresh("%optval");
+                        writeln!(
+                            out,
+                            "  {} = insertvalue {} {}, i1 1, 0",
+                            p2, opt_ty, p1
+                        )
+                        .unwrap();
+                        writeln!(out, "  store {} {}, {}* {}", opt_ty, p2, opt_ty, slot)
+                            .unwrap();
+                    }
+                }
+                writeln!(out, "  br label %{}", end_l).unwrap();
+                writeln!(out, "{}:", end_l).unwrap();
+                if is_void {
+                    Ok("0".into())
+                } else {
+                    let dst = self.fresh("%optres");
+                    writeln!(out, "  {} = load {}, {}* {}", dst, opt_ty, opt_ty, slot)
+                        .unwrap();
+                    Ok(dst)
+                }
+            }
+            TypedExprKind::SuperMethodCall {
+                parent,
+                method,
+                args,
+            } => {
+                let m = self.find_class_method(parent, method).ok_or_else(|| {
+                    CodegenError::Message(format!(
+                        "superclass '{}' has no method '{}'",
+                        parent, method
+                    ))
+                })?;
+                let var = self.lookup("self").ok_or_else(|| {
+                    CodegenError::Message("'super' outside a class method".into())
+                })?;
+                let self_ptr = self.fresh("%selfptr");
+                writeln!(
+                    out,
+                    "  {} = load {}, {}* {}",
+                    self_ptr,
+                    llvm_type(&var.ty),
+                    llvm_type(&var.ty),
+                    var.ptr
+                )
+                .unwrap();
+                let self_i8 = self.bitcast_to_i8(&self_ptr, &var.ty, out);
+                let mut arg_strs = vec![format!("i8* {}", self_i8)];
                 for (a, p) in args.iter().zip(m.params.iter()) {
                     if p.inout {
                         let target = self.emit_lvalue(&a.value, out)?;
@@ -2285,7 +3683,7 @@ impl Codegen {
                         arg_strs.push(format!("{} {}", llvm_type(&p.ty), value));
                     }
                 }
-                let callee = format!("{}_{}", s.name, m.name);
+                let callee = format!("{}_{}", parent, method);
                 if m.return_type == Type::Void {
                     writeln!(out, "  call void @{}({})", callee, arg_strs.join(", "))
                         .unwrap();
@@ -2303,6 +3701,363 @@ impl Codegen {
                     .unwrap();
                     Ok(dst)
                 }
+            }
+            TypedExprKind::SuperInit { parent, args } => {
+                let var = self.lookup("self").ok_or_else(|| {
+                    CodegenError::Message("'super.init' outside a class initializer".into())
+                })?;
+                let self_ptr = self.fresh("%selfptr");
+                writeln!(
+                    out,
+                    "  {} = load {}, {}* {}",
+                    self_ptr,
+                    llvm_type(&var.ty),
+                    llvm_type(&var.ty),
+                    var.ptr
+                )
+                .unwrap();
+                let parent_ptr = self.fresh("%parentptr");
+                let parent_ty = format!("%class.{}*", parent);
+                writeln!(
+                    out,
+                    "  {} = bitcast {} {} to {}",
+                    parent_ptr,
+                    llvm_type(&var.ty),
+                    self_ptr,
+                    parent_ty
+                )
+                .unwrap();
+                let parent_init = self
+                    .classes
+                    .get(parent)
+                    .and_then(|c| c.init.clone());
+                let mut arg_strs = vec![format!("{} {}", parent_ty, parent_ptr)];
+                if let Some(init) = &parent_init {
+                    for (a, p) in args.iter().zip(init.params.iter()) {
+                        if p.inout {
+                            let target = self.emit_lvalue(&a.value, out)?;
+                            arg_strs.push(format!("{}* {}", llvm_type(&p.ty), target));
+                        } else {
+                            let value = self.emit_expr(&a.value, out)?;
+                            arg_strs.push(format!("{} {}", llvm_type(&p.ty), value));
+                        }
+                    }
+                }
+                writeln!(
+                    out,
+                    "  call void @__velo_init_{}({})",
+                    parent,
+                    arg_strs.join(", ")
+                )
+                .unwrap();
+                Ok("0".into())
+            }
+            TypedExprKind::IsClass {
+                value,
+                target_id,
+                ..
+            } => {
+                let obj = self.emit_expr(value, out)?;
+                if let Type::Optional(inner) = &value.ty {
+                    let inner_ty = (**inner).clone();
+                    let agg = llvm_type(&value.ty);
+                    let has = self.fresh("%ishas");
+                    writeln!(out, "  {} = extractvalue {} {}, 0", has, agg, obj).unwrap();
+                    let payload = self.fresh("%ispayload");
+                    writeln!(out, "  {} = extractvalue {} {}, 1", payload, agg, obj).unwrap();
+                    let slot = self.fresh("%isslot");
+                    writeln!(out, "  {} = alloca i1", slot).unwrap();
+                    writeln!(out, "  store i1 0, i1* {}", slot).unwrap();
+                    let id = self.if_count;
+                    self.if_count += 1;
+                    let check_l = format!("ischeck{id}");
+                    let end_l = format!("isend{id}");
+                    writeln!(
+                        out,
+                        "  br i1 {}, label %{}, label %{}",
+                        has, check_l, end_l
+                    )
+                    .unwrap();
+                    writeln!(out, "{}:", check_l).unwrap();
+                    let meta_slot = self.fresh("%metaslot");
+                    writeln!(
+                        out,
+                        "  {} = bitcast {} {} to i8**",
+                        meta_slot,
+                        llvm_type(&inner_ty),
+                        payload
+                    )
+                    .unwrap();
+                    let meta = self.fresh("%meta");
+                    writeln!(out, "  {} = load i8*, i8** {}", meta, meta_slot).unwrap();
+                    let is_class = self.fresh("%isclass");
+                    writeln!(
+                        out,
+                        "  {} = call i1 @velo_class_is(i8* {}, i64 {})",
+                        is_class, meta, target_id
+                    )
+                    .unwrap();
+                    writeln!(out, "  store i1 {}, i1* {}", is_class, slot).unwrap();
+                    writeln!(out, "  br label %{}", end_l).unwrap();
+                    writeln!(out, "{}:", end_l).unwrap();
+                    let dst = self.fresh("%isres");
+                    writeln!(out, "  {} = load i1, i1* {}", dst, slot).unwrap();
+                    return Ok(dst);
+                }
+                let meta_slot = self.fresh("%metaslot");
+                writeln!(
+                    out,
+                    "  {} = bitcast {} {} to i8**",
+                    meta_slot,
+                    llvm_type(&value.ty),
+                    obj
+                )
+                .unwrap();
+                let meta = self.fresh("%meta");
+                writeln!(out, "  {} = load i8*, i8** {}", meta, meta_slot).unwrap();
+                let is_class = self.fresh("%isclass");
+                writeln!(
+                    out,
+                    "  {} = call i1 @velo_class_is(i8* {}, i64 {})",
+                    is_class, meta, target_id
+                )
+                .unwrap();
+                Ok(is_class)
+            }
+            TypedExprKind::CastClass {
+                value,
+                target_name,
+                target_id,
+                mode,
+            } => {
+                let obj = self.emit_expr(value, out)?;
+                let target_ty = format!("%class.{}*", target_name);
+                if let Type::Optional(inner) = &value.ty {
+                    let inner_ty = (**inner).clone();
+                    let agg = llvm_type(&value.ty);
+                    let has = self.fresh("%chas");
+                    writeln!(out, "  {} = extractvalue {} {}, 0", has, agg, obj).unwrap();
+                    let payload = self.fresh("%cpayload");
+                    writeln!(out, "  {} = extractvalue {} {}, 1", payload, agg, obj).unwrap();
+                    let id = self.if_count;
+                    self.if_count += 1;
+                    if *mode == CastMode::Forced {
+                        let check_l = format!("castcheck{id}");
+                        let ok_l = format!("castok{id}");
+                        let bad_l = format!("castbad{id}");
+                        writeln!(
+                            out,
+                            "  br i1 {}, label %{}, label %{}",
+                            has, check_l, bad_l
+                        )
+                        .unwrap();
+                        writeln!(out, "{}:", check_l).unwrap();
+                        let meta_slot = self.fresh("%metaslot");
+                        writeln!(
+                            out,
+                            "  {} = bitcast {} {} to i8**",
+                            meta_slot,
+                            llvm_type(&inner_ty),
+                            payload
+                        )
+                        .unwrap();
+                        let meta = self.fresh("%meta");
+                        writeln!(out, "  {} = load i8*, i8** {}", meta, meta_slot).unwrap();
+                        let is_class = self.fresh("%can");
+                        writeln!(
+                            out,
+                            "  {} = call i1 @velo_class_is(i8* {}, i64 {})",
+                            is_class, meta, target_id
+                        )
+                        .unwrap();
+                        writeln!(
+                            out,
+                            "  br i1 {}, label %{}, label %{}",
+                            is_class, ok_l, bad_l
+                        )
+                        .unwrap();
+                        writeln!(out, "{}:", bad_l).unwrap();
+                        writeln!(out, "  call void @velo_panic_bad_cast()").unwrap();
+                        writeln!(out, "  unreachable").unwrap();
+                        writeln!(out, "{}:", ok_l).unwrap();
+                        let casted = self.fresh("%cast");
+                        writeln!(
+                            out,
+                            "  {} = bitcast {} {} to {}",
+                            casted,
+                            llvm_type(&inner_ty),
+                            payload,
+                            target_ty
+                        )
+                        .unwrap();
+                        return Ok(casted);
+                    }
+                    let opt_ty = llvm_type(&expr.ty);
+                    let slot = self.fresh("%castslot");
+                    writeln!(out, "  {} = alloca {}", slot, opt_ty).unwrap();
+                    writeln!(out, "  store {} zeroinitializer, {}* {}", opt_ty, opt_ty, slot)
+                        .unwrap();
+                    let some_l = format!("castsome{id}");
+                    let end_l = format!("castend{id}");
+                    writeln!(
+                        out,
+                        "  br i1 {}, label %{}, label %{}",
+                        has, some_l, end_l
+                    )
+                    .unwrap();
+                    writeln!(out, "{}:", some_l).unwrap();
+                    let meta_slot = self.fresh("%metaslot");
+                    writeln!(
+                        out,
+                        "  {} = bitcast {} {} to i8**",
+                        meta_slot,
+                        llvm_type(&inner_ty),
+                        payload
+                    )
+                    .unwrap();
+                    let meta = self.fresh("%meta");
+                    writeln!(out, "  {} = load i8*, i8** {}", meta, meta_slot).unwrap();
+                    let is_class = self.fresh("%can");
+                    writeln!(
+                        out,
+                        "  {} = call i1 @velo_class_is(i8* {}, i64 {})",
+                        is_class, meta, target_id
+                    )
+                    .unwrap();
+                    let casted = self.fresh("%cast");
+                    writeln!(
+                        out,
+                        "  {} = bitcast {} {} to {}",
+                        casted,
+                        llvm_type(&inner_ty),
+                        payload,
+                        target_ty
+                    )
+                    .unwrap();
+                    let p1 = self.fresh("%castopt");
+                    writeln!(
+                        out,
+                        "  {} = insertvalue {} undef, {} {}, 1",
+                        p1, opt_ty, target_ty, casted
+                    )
+                    .unwrap();
+                    let p2 = self.fresh("%castopt");
+                    writeln!(
+                        out,
+                        "  {} = insertvalue {} {}, i1 {}, 0",
+                        p2, opt_ty, p1, is_class
+                    )
+                    .unwrap();
+                    writeln!(out, "  store {} {}, {}* {}", opt_ty, p2, opt_ty, slot)
+                        .unwrap();
+                    writeln!(out, "  br label %{}", end_l).unwrap();
+                    writeln!(out, "{}:", end_l).unwrap();
+                    let dst = self.fresh("%castres");
+                    writeln!(out, "  {} = load {}, {}* {}", dst, opt_ty, opt_ty, slot)
+                        .unwrap();
+                    return Ok(dst);
+                }
+                if *mode == CastMode::Static {
+                    let dst = self.fresh("%cast");
+                    writeln!(
+                        out,
+                        "  {} = bitcast {} {} to {}",
+                        dst,
+                        llvm_type(&value.ty),
+                        obj,
+                        target_ty
+                    )
+                    .unwrap();
+                    return Ok(dst);
+                }
+                let meta_slot = self.fresh("%metaslot");
+                writeln!(
+                    out,
+                    "  {} = bitcast {} {} to i8**",
+                    meta_slot,
+                    llvm_type(&value.ty),
+                    obj
+                )
+                .unwrap();
+                let meta = self.fresh("%meta");
+                writeln!(out, "  {} = load i8*, i8** {}", meta, meta_slot).unwrap();
+                let cond = self.fresh("%can");
+                writeln!(
+                    out,
+                    "  {} = call i1 @velo_class_is(i8* {}, i64 {})",
+                    cond, meta, target_id
+                )
+                .unwrap();
+                let id = self.if_count;
+                self.if_count += 1;
+                let some_l = format!("castok{id}");
+                let none_l = format!("castbad{id}");
+                let end_l = format!("castend{id}");
+                if *mode == CastMode::Forced {
+                    writeln!(
+                        out,
+                        "  br i1 {}, label %{}, label %{}",
+                        cond, some_l, none_l
+                    )
+                    .unwrap();
+                    writeln!(out, "{}:", none_l).unwrap();
+                    writeln!(out, "  call void @velo_panic_bad_cast()").unwrap();
+                    writeln!(out, "  unreachable").unwrap();
+                    writeln!(out, "{}:", some_l).unwrap();
+                    let dst = self.fresh("%cast");
+                    writeln!(
+                        out,
+                        "  {} = bitcast {} {} to {}",
+                        dst,
+                        llvm_type(&value.ty),
+                        obj,
+                        target_ty
+                    )
+                    .unwrap();
+                    return Ok(dst);
+                }
+                let opt_ty = llvm_type(&expr.ty);
+                let slot = self.fresh("%castslot");
+                writeln!(out, "  {} = alloca {}", slot, opt_ty).unwrap();
+                writeln!(out, "  store {} zeroinitializer, {}* {}", opt_ty, opt_ty, slot)
+                    .unwrap();
+                writeln!(
+                    out,
+                    "  br i1 {}, label %{}, label %{}",
+                    cond, some_l, end_l
+                )
+                .unwrap();
+                writeln!(out, "{}:", some_l).unwrap();
+                let casted = self.fresh("%cast");
+                writeln!(
+                    out,
+                    "  {} = bitcast {} {} to {}",
+                    casted,
+                    llvm_type(&value.ty),
+                    obj,
+                    target_ty
+                )
+                .unwrap();
+                let p1 = self.fresh("%castopt");
+                writeln!(
+                    out,
+                    "  {} = insertvalue {} undef, {} {}, 1",
+                    p1, opt_ty, target_ty, casted
+                )
+                .unwrap();
+                let p2 = self.fresh("%castopt");
+                writeln!(
+                    out,
+                    "  {} = insertvalue {} {}, i1 1, 0",
+                    p2, opt_ty, p1
+                )
+                .unwrap();
+                writeln!(out, "  store {} {}, {}* {}", opt_ty, p2, opt_ty, slot).unwrap();
+                writeln!(out, "  br label %{}", end_l).unwrap();
+                writeln!(out, "{}:", end_l).unwrap();
+                let dst = self.fresh("%castres");
+                writeln!(out, "  {} = load {}, {}* {}", dst, opt_ty, opt_ty, slot).unwrap();
+                Ok(dst)
             }
             TypedExprKind::ForceUnwrap(inner) => {
                 let opt = self.emit_expr(inner, out)?;
@@ -3154,6 +4909,79 @@ impl Codegen {
 
     /// Emits the test for one `when` pattern against `subject`. Returns
     /// `None` when the pattern always matches (wildcard).
+    fn emit_enum_bindings(
+        &mut self,
+        pattern: &TypedPattern,
+        subject: &str,
+        out: &mut String,
+    ) -> Result<(), CodegenError> {
+        let (enum_name, payload_types, bindings) = match pattern {
+            TypedPattern::Enum {
+                enum_name,
+                payload_types,
+                bindings,
+                ..
+            } => (enum_name, payload_types, bindings),
+            _ => return Ok(()),
+        };
+        if bindings.iter().all(|binding| binding.is_none()) {
+            return Ok(());
+        }
+        let enum_ty = Type::Enum(enum_name.clone());
+        let lty = llvm_type(&enum_ty);
+        let slot = self.store_temp_value(&enum_ty, subject, out);
+        let payload_ty = format!(
+            "{{ {} }}",
+            payload_types
+                .iter()
+                .map(llvm_type)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let payload_ptr = self.fresh("%payloadptr");
+        writeln!(
+            out,
+            "  {} = getelementptr {}, {}* {}, i32 0, i32 1",
+            payload_ptr, lty, lty, slot
+        )
+        .unwrap();
+        let array_len = static_size(
+            &enum_ty,
+            &self.structs,
+            &self.enums,
+            &self.classes,
+        )
+        .saturating_sub(4);
+        let casted = self.fresh("%payloadcast");
+        writeln!(
+            out,
+            "  {} = bitcast [{} x i8]* {} to {}*",
+            casted, array_len, payload_ptr, payload_ty
+        )
+        .unwrap();
+        let aggregate = self.fresh("%payload");
+        writeln!(
+            out,
+            "  {} = load {}, {}* {}",
+            aggregate, payload_ty, payload_ty, casted
+        )
+        .unwrap();
+        for (index, binding) in bindings.iter().enumerate() {
+            if let Some((name, ty)) = binding {
+                let value = self.fresh("%binding");
+                writeln!(
+                    out,
+                    "  {} = extractvalue {} {}, {}",
+                    value, payload_ty, aggregate, index
+                )
+                .unwrap();
+                let cell = self.emit_box(ty, &value, out);
+                self.declare(name.clone(), VarInfo { ptr: cell, ty: ty.clone() });
+            }
+        }
+        Ok(())
+    }
+
     fn emit_pattern_test(
         &mut self,
         pattern: &TypedPattern,
@@ -3170,6 +4998,24 @@ impl Codegen {
                 let is_nil = self.fresh("%isnil");
                 writeln!(out, "  {} = xor i1 {}, 1", is_nil, has).unwrap();
                 Ok(Some(is_nil))
+            }
+            TypedPattern::Enum { tag, enum_name, .. } => {
+                let agg = llvm_type(&Type::Enum(enum_name.clone()));
+                let subject_tag = self.fresh("%enumtag");
+                writeln!(
+                    out,
+                    "  {} = extractvalue {} {}, 0",
+                    subject_tag, agg, subject
+                )
+                .unwrap();
+                let cond = self.fresh("%enumcase");
+                writeln!(
+                    out,
+                    "  {} = icmp eq i32 {}, {}",
+                    cond, subject_tag, tag
+                )
+                .unwrap();
+                Ok(Some(cond))
             }
             TypedPattern::Tuple(patterns) => {
                 let elements = match subject_ty {
@@ -3372,8 +5218,74 @@ fn llvm_type(t: &Type) -> String {
         Type::Dictionary(_, _) => "%velo_map".into(),
         Type::Function(_, _) => "%velo_closure".into(),
         Type::Named(name, _) => format!("%struct.{name}"),
+        Type::Enum(name) => format!("%enum.{name}"),
+        Type::ClassRef(name) => format!("%class.{name}*"),
         Type::Never => "void".into(),
         other => format!("; unsupported type: {other}"),
+    }
+}
+
+fn align8(value: usize) -> usize {
+    (value + 7) / 8 * 8
+}
+
+fn static_size(
+    ty: &Type,
+    structs: &HashMap<String, TypedStruct>,
+    enums: &HashMap<String, TypedEnum>,
+    classes: &HashMap<String, TypedClass>,
+) -> usize {
+    match ty {
+        Type::Bool | Type::Int8 | Type::UInt8 => 1,
+        Type::Int16 | Type::UInt16 => 2,
+        Type::Int32 | Type::UInt32 | Type::Float | Type::Character => 4,
+        Type::Int
+        | Type::Int64
+        | Type::UInt
+        | Type::UInt64
+        | Type::Double
+        | Type::ClassRef(_) => 8,
+        Type::String => 16,
+        Type::Range(_) => 16,
+        Type::Array(_) | Type::Dictionary(_, _) => 32,
+        Type::Function(_, _) => 16,
+        Type::Optional(inner) => 1 + static_size(inner, structs, enums, classes),
+        Type::Tuple(items) => align8(
+            items
+                .iter()
+                .map(|item| static_size(item, structs, enums, classes))
+                .sum(),
+        ),
+        Type::Named(name, _) => structs
+            .get(name)
+            .map(|s| {
+                align8(
+                    s.fields
+                        .iter()
+                        .map(|f| static_size(&f.ty, structs, enums, classes))
+                        .sum(),
+                )
+            })
+            .unwrap_or(8),
+        Type::Enum(name) => enums
+            .get(name)
+            .map(|e| {
+                let payload = e
+                    .cases
+                    .iter()
+                    .map(|c| {
+                        c.associated
+                            .iter()
+                            .map(|ty| static_size(ty, structs, enums, classes))
+                            .sum::<usize>()
+                    })
+                    .max()
+                    .unwrap_or(0);
+                4 + align8(payload)
+            })
+            .unwrap_or(8),
+        Type::Void | Type::Never => 0,
+        Type::TypeParam(_) => 8,
     }
 }
 

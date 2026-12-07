@@ -1667,6 +1667,183 @@ fn main() {
 }
 
 #[test]
+fn supports_enums_and_associated_values() {
+    let dir = tmp_dir("enums");
+    let file = write_vl(
+        &dir,
+        "enums.vl",
+        r#"
+enum Token {
+    case number(Int);
+    case word(String);
+    case end;
+
+    fn label() => String {
+        match self {
+            when Token.number(n): return "num {n}";
+            when Token.word(w): return "word {w}";
+            when Token.end: return "end";
+        }
+    }
+}
+
+fn main() {
+    var tokens: List[Token] = [Token.number(7), Token.word("hola"), Token.end];
+    for token in tokens {
+        show(token);
+        show(token.label());
+    }
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "number\nnum 7\nword\nword hola\nend\nend\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_class_inheritance_and_dynamic_dispatch() {
+    let dir = tmp_dir("classes");
+    let file = write_vl(
+        &dir,
+        "classes.vl",
+        r#"
+class A {
+    var x: Int;
+    init(x: Int) { self.x = x; }
+    fn value() => Int { return x; }
+    fn label() => String { return "A"; }
+}
+
+class B: A {
+    var y: Int;
+    init(x: Int, y: Int) {
+        super.init(x: x);
+        self.y = y;
+    }
+    override fn value() => Int { return x + y; }
+    override fn label() => String { return super.label() + "B"; }
+}
+
+fn main() {
+    var a: A = B(x: 1, y: 2);
+    show(a.value());
+    show(a.label());
+    show(a.x);
+    var b = a as! B;
+    show(b.y);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "3\nAB\n1\n2\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_casting_and_optional_chaining() {
+    let dir = tmp_dir("casting");
+    let file = write_vl(
+        &dir,
+        "casting.vl",
+        r#"
+class A {
+    var name: String;
+    init(name: String) { self.name = name; }
+    fn hello() => String { return "hola " + name; }
+}
+
+class B: A {
+}
+
+fn main() {
+    var a: A? = B(name: "Velo");
+    show(a?.name);
+    show(a?.hello());
+    show(a is B);
+    show(a is A);
+
+    var none: A? = nil;
+    show(none?.hello());
+    show(none is B);
+
+    var b = a as? B;
+    show(b != nil);
+    var c = a!;
+    show(c.name);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Velo\nhola Velo\ntrue\ntrue\nnil\nfalse\ntrue\nVelo\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_missing_override() {
+    let dir = tmp_dir("missing-override");
+    let file = write_vl(
+        &dir,
+        "override.vl",
+        r#"
+class A {
+    fn value() => Int { return 1; }
+}
+class B: A {
+    fn value() => Int { return 2; }
+}
+fn main() {
+    show(B().value());
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("add 'override'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3031]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_non_exhaustive_enum_match() {
+    let dir = tmp_dir("enum-exhaustive");
+    let file = write_vl(
+        &dir,
+        "enums.vl",
+        r#"
+enum Color {
+    case red;
+    case blue;
+}
+fn main() {
+    var c = Color.red;
+    match c {
+        when Color.red: show("rojo");
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("is not exhaustive"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3027]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn runs_file_based_examples() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/vl")

@@ -56,4 +56,7 @@ void* velo_map_entry_key(velo_map* map, int64_t index);
 void* velo_map_entry_val(velo_map* map, int64_t index, int64_t key_size);
 int64_t velo_map_len(velo_map* map);
 
+bool velo_class_is(void* meta, int64_t target_id);
+void velo_panic_bad_cast(void);
+
 #endif
