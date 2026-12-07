@@ -26,6 +26,7 @@ struct FuncSig {
 pub struct Analyzer {
     scopes: Vec<HashMap<String, Symbol>>,
     functions: HashMap<String, FuncSig>,
+    aliases: HashMap<String, Type>,
     current_ret: Type,
     loop_depth: usize,
 }
@@ -35,22 +36,42 @@ impl Analyzer {
         Self {
             scopes: vec![HashMap::new()],
             functions: HashMap::new(),
+            aliases: HashMap::new(),
             current_ret: Type::Void,
             loop_depth: 0,
         }
     }
 
     pub fn analyze(&mut self, program: &Program) -> Result<TypedProgram, SemaError> {
+        for a in &program.aliases {
+            if builtin_type(&a.name).is_some() {
+                return Err(err_code(
+                    a.span,
+                    format!("cannot redefine built-in type '{}'", a.name),
+                    "E3019",
+                ));
+            }
+            self.aliases.insert(a.name.clone(), a.ty.clone());
+        }
+        for a in &program.aliases {
+            if self.aliases.contains_key(&a.name) {
+                self.resolve_type(&a.ty, a.span)?;
+            }
+        }
+
         for f in &program.functions {
             if self.functions.contains_key(&f.name) {
                 return Err(err(f.span, format!("duplicate function '{}'", f.name)));
             }
+            let params = f
+                .params
+                .iter()
+                .map(|p| self.resolve_type(&p.ty, p.span))
+                .collect::<Result<Vec<_>, _>>()?;
+            let ret = self.resolve_type(&f.return_type, f.span)?;
             self.functions.insert(
                 f.name.clone(),
-                FuncSig {
-                    params: f.params.iter().map(|p| p.ty.clone()).collect(),
-                    ret: f.return_type.clone(),
-                },
+                FuncSig { params, ret },
             );
         }
 
@@ -83,9 +104,19 @@ impl Analyzer {
     }
 
     fn check_function(&mut self, f: &Function) -> Result<TypedFunction, SemaError> {
-        self.push_scope();
-        self.current_ret = f.return_type.clone();
+        let return_type = self.resolve_type(&f.return_type, f.span)?;
+        let mut params = Vec::new();
         for p in &f.params {
+            params.push(TypedParam {
+                name: p.name.clone(),
+                ty: self.resolve_type(&p.ty, p.span)?,
+                span: p.span,
+            });
+        }
+
+        self.push_scope();
+        self.current_ret = return_type.clone();
+        for p in &params {
             self.declare(
                 &p.name,
                 Symbol {
@@ -96,12 +127,12 @@ impl Analyzer {
             )?;
         }
         let body = self.check_block(&f.body)?;
-        if f.return_type != Type::Void && !block_always_returns(&f.body) {
+        if return_type != Type::Void && !block_always_returns(&f.body) {
             return Err(err_code(
                 f.span,
                 format!(
                     "function '{}' must return a value of type '{}' on every path",
-                    f.name, f.return_type
+                    f.name, return_type
                 ),
                 "E3009",
             ));
@@ -109,16 +140,8 @@ impl Analyzer {
         self.pop_scope();
         Ok(TypedFunction {
             name: f.name.clone(),
-            params: f
-                .params
-                .iter()
-                .map(|p| TypedParam {
-                    name: p.name.clone(),
-                    ty: p.ty.clone(),
-                    span: p.span,
-                })
-                .collect(),
-            return_type: f.return_type.clone(),
+            params,
+            return_type,
             body,
             span: f.span,
         })
@@ -165,7 +188,11 @@ impl Analyzer {
                 init,
                 span,
             } => {
-                let (init, ty) = self.check_decl_init(init, ty.as_ref(), *span)?;
+                let annotation = match ty {
+                    Some(t) => Some(self.resolve_type(t, *span)?),
+                    None => None,
+                };
+                let (init, ty) = self.check_decl_init(init, annotation.as_ref(), *span)?;
                 self.declare(
                     name,
                     Symbol {
@@ -188,7 +215,11 @@ impl Analyzer {
                 init,
                 span,
             } => {
-                let (init, ty) = self.check_decl_init(init, ty.as_ref(), *span)?;
+                let annotation = match ty {
+                    Some(t) => Some(self.resolve_type(t, *span)?),
+                    None => None,
+                };
+                let (init, ty) = self.check_decl_init(init, annotation.as_ref(), *span)?;
                 self.declare(
                     name,
                     Symbol {
@@ -202,6 +233,63 @@ impl Analyzer {
                     ty,
                     init,
                     mutable: false,
+                    span: *span,
+                })
+            }
+            Stmt::TupleDecl {
+                names,
+                ty,
+                init,
+                mutable,
+                span,
+            } => {
+                let annotation = match ty {
+                    Some(t) => Some(self.resolve_type(t, *span)?),
+                    None => None,
+                };
+                let init = match &annotation {
+                    Some(expected) => {
+                        let value = self.check_expr_expected(init, Some(expected))?;
+                        self.coerce_expr(value, expected)?
+                    }
+                    None => self.check_expr(init)?,
+                };
+                let elem_types = match &init.ty {
+                    Type::Tuple(items) => items.clone(),
+                    other => {
+                        return Err(err_code(
+                            *span,
+                            format!("tuple declaration requires a tuple, found '{}'", other),
+                            "E3020",
+                        ))
+                    }
+                };
+                if elem_types.len() != names.len() {
+                    return Err(err_code(
+                        *span,
+                        format!(
+                            "tuple declaration expects {} names, found {}",
+                            elem_types.len(),
+                            names.len()
+                        ),
+                        "E3020",
+                    ));
+                }
+                for (name, elem) in names.iter().zip(elem_types.iter()) {
+                    self.declare(
+                        name,
+                        Symbol {
+                            ty: elem.clone(),
+                            mutable: *mutable,
+                        },
+                        *span,
+                    )?;
+                }
+                Ok(TypedStmt::TupleDecl {
+                    names: names.clone(),
+                    types: elem_types,
+                    init,
+                    mutable: *mutable,
                     span: *span,
                 })
             }
@@ -223,6 +311,54 @@ impl Analyzer {
                 let value = self.coerce_expr(value, &sym.ty)?;
                 Ok(TypedStmt::Assign {
                     name: name.clone(),
+                    value,
+                    span: *span,
+                })
+            }
+            Stmt::IndexAssign {
+                base,
+                index,
+                value,
+                span,
+            } => {
+                let sym = self
+                    .lookup(base)
+                    .ok_or_else(|| {
+                        err_code(*span, format!("undefined variable '{}'", base), "E3002")
+                    })?
+                    .clone();
+                if !sym.mutable {
+                    return Err(err_code(
+                        *span,
+                        format!("cannot assign to const '{}'", base),
+                        "E3004",
+                    ));
+                }
+                let base_ty = sym.ty.clone();
+                let raw_index = self.check_expr(index)?;
+                let (index, value) = match &base_ty {
+                    Type::Array(elem) => {
+                        let idx = self.coerce_expr(raw_index, &Type::Int)?;
+                        let value = self.check_expr_expected(value, Some(elem))?;
+                        (idx, self.coerce_expr(value, elem)?)
+                    }
+                    Type::Dictionary(key, val) => {
+                        let idx = self.coerce_expr(raw_index, key)?;
+                        let value = self.check_expr_expected(value, Some(val))?;
+                        (idx, self.coerce_expr(value, val)?)
+                    }
+                    other => {
+                        return Err(err_code(
+                            *span,
+                            format!("type '{}' does not support subscript assignment", other),
+                            "E3021",
+                        ))
+                    }
+                };
+                Ok(TypedStmt::IndexAssign {
+                    base: base.clone(),
+                    base_ty,
+                    index,
                     value,
                     span: *span,
                 })
@@ -313,11 +449,12 @@ impl Analyzer {
                 let iterable = self.check_expr(iterable)?;
                 let element_ty = match &iterable.ty {
                     Type::Range(inner) if inner.as_ref() == &Type::Int => Type::Int,
+                    Type::Array(elem) => elem.as_ref().clone(),
                     other => {
                         return Err(err_code(
                             *span,
                             format!(
-                                "'for-in' requires a range of Int, found '{}'",
+                                "'for-in' requires a range of Int or a List, found '{}'",
                                 other
                             ),
                             "E3015",
@@ -427,12 +564,169 @@ impl Analyzer {
         match expr {
             Expr::Int(v, span) => Ok(typed(TypedExprKind::Int(*v), Type::Int, *span)),
             Expr::Float(v, span) => Ok(typed(TypedExprKind::Float(*v), Type::Double, *span)),
+            Expr::Char(v, span) => Ok(typed(TypedExprKind::Char(*v), Type::Character, *span)),
             Expr::Bool(v, span) => Ok(typed(TypedExprKind::Bool(*v), Type::Bool, *span)),
             Expr::String(v, span) => Ok(typed(
                 TypedExprKind::String(v.clone()),
                 Type::String,
                 *span,
             )),
+            Expr::Interpolation(parts, span) => {
+                let mut typed_parts = Vec::new();
+                for part in parts {
+                    match part {
+                        InterpPart::Literal(text) => {
+                            typed_parts.push(TypedInterpPart::Literal(text.clone()))
+                        }
+                        InterpPart::Expr(e) => {
+                            let value = self.check_expr(e)?;
+                            if !is_interpolatable(&value.ty) {
+                                return Err(err_code(
+                                    *span,
+                                    format!(
+                                        "cannot interpolate a value of type '{}'",
+                                        value.ty
+                                    ),
+                                    "E3022",
+                                ));
+                            }
+                            typed_parts.push(TypedInterpPart::Expr(value));
+                        }
+                    }
+                }
+                Ok(typed(
+                    TypedExprKind::Interpolation(typed_parts),
+                    Type::String,
+                    *span,
+                ))
+            }
+            Expr::Tuple(items, span) => {
+                let expected_items = match expected {
+                    Some(Type::Tuple(expected_items)) if expected_items.len() == items.len() => {
+                        Some(expected_items)
+                    }
+                    _ => None,
+                };
+                let mut typed_items = Vec::new();
+                let mut item_types = Vec::new();
+                for (i, item) in items.iter().enumerate() {
+                    let expected_item = expected_items.map(|t| &t[i]);
+                    let mut value = self.check_expr_expected(item, expected_item)?;
+                    if let Some(e) = expected_item {
+                        value = self.coerce_expr(value, e)?;
+                    }
+                    item_types.push(value.ty.clone());
+                    typed_items.push(value);
+                }
+                if let Some(Type::Tuple(expected_items)) = expected {
+                    if expected_items.len() != items.len() {
+                        return Err(err_code(
+                            *span,
+                            format!(
+                                "tuple arity mismatch: expected {}, found {}",
+                                expected_items.len(),
+                                items.len()
+                            ),
+                            "E3020",
+                        ));
+                    }
+                }
+                Ok(typed(
+                    TypedExprKind::Tuple(typed_items),
+                    Type::Tuple(item_types),
+                    *span,
+                ))
+            }
+            Expr::ArrayLiteral(items, span) => {
+                let expected_elem = match expected {
+                    Some(Type::Array(elem)) => Some(elem.as_ref()),
+                    _ => None,
+                };
+                let mut typed_items = Vec::new();
+                let mut elem_ty = expected_elem.cloned();
+                for item in items {
+                    let value = if let Some(e) = expected_elem {
+                        let value = self.check_expr_expected(item, Some(e))?;
+                        self.coerce_expr(value, e)?
+                    } else {
+                        self.check_expr(item)?
+                    };
+                    if elem_ty.is_none() {
+                        elem_ty = Some(value.ty.clone());
+                    }
+                    typed_items.push(value);
+                }
+                let elem_ty = match elem_ty {
+                    Some(t) => t,
+                    None => {
+                        return Err(err_code(
+                            *span,
+                            "cannot infer the element type of an empty list; add a type annotation",
+                            "E3017",
+                        ))
+                    }
+                };
+                let mut final_items = Vec::new();
+                for value in typed_items {
+                    final_items.push(self.coerce_expr(value, &elem_ty)?);
+                }
+                Ok(typed(
+                    TypedExprKind::ArrayLiteral(final_items),
+                    Type::Array(Box::new(elem_ty)),
+                    *span,
+                ))
+            }
+            Expr::MapLiteral(entries, span) => {
+                let (expected_key, expected_val) = match expected {
+                    Some(Type::Dictionary(k, v)) => (Some(k.as_ref()), Some(v.as_ref())),
+                    _ => (None, None),
+                };
+                let mut typed_entries = Vec::new();
+                let mut key_ty = expected_key.cloned();
+                let mut val_ty = expected_val.cloned();
+                for (key, value) in entries {
+                    let key = if let Some(k) = expected_key {
+                        let key = self.check_expr_expected(key, Some(k))?;
+                        self.coerce_expr(key, k)?
+                    } else {
+                        self.check_expr(key)?
+                    };
+                    let value = if let Some(v) = expected_val {
+                        let value = self.check_expr_expected(value, Some(v))?;
+                        self.coerce_expr(value, v)?
+                    } else {
+                        self.check_expr(value)?
+                    };
+                    if key_ty.is_none() {
+                        key_ty = Some(key.ty.clone());
+                    }
+                    if val_ty.is_none() {
+                        val_ty = Some(value.ty.clone());
+                    }
+                    typed_entries.push((key, value));
+                }
+                let (key_ty, val_ty) = match (key_ty, val_ty) {
+                    (Some(k), Some(v)) => (k, v),
+                    _ => {
+                        return Err(err_code(
+                            *span,
+                            "cannot infer the type of an empty map; add a type annotation",
+                            "E3017",
+                        ))
+                    }
+                };
+                let mut final_entries = Vec::new();
+                for (key, value) in typed_entries {
+                    let key = self.coerce_expr(key, &key_ty)?;
+                    let value = self.coerce_expr(value, &val_ty)?;
+                    final_entries.push((key, value));
+                }
+                Ok(typed(
+                    TypedExprKind::MapLiteral(final_entries),
+                    Type::Dictionary(Box::new(key_ty), Box::new(val_ty)),
+                    *span,
+                ))
+            }
             Expr::Nil(span) => match expected {
                 Some(ty) if ty.is_optional() => Ok(TypedExpr {
                     kind: TypedExprKind::Nil,
@@ -460,6 +754,71 @@ impl Analyzer {
                     span: *span,
                 })
             }
+            Expr::TupleIndex { base, index, span } => {
+                let base = self.check_expr(base)?;
+                let items = match &base.ty {
+                    Type::Tuple(items) => items.clone(),
+                    other => {
+                        return Err(err_code(
+                            *span,
+                            format!("cannot access '.{}' on non-tuple type '{}'", index, other),
+                            "E3020",
+                        ))
+                    }
+                };
+                let ty = items.get(*index).cloned().ok_or_else(|| {
+                    err_code(
+                        *span,
+                        format!("tuple index {} is out of range for tuple with {} elements", index, items.len()),
+                        "E3020",
+                    )
+                })?;
+                Ok(TypedExpr {
+                    kind: TypedExprKind::TupleIndex {
+                        base: Box::new(base),
+                        index: *index,
+                    },
+                    ty,
+                    span: *span,
+                })
+            }
+            Expr::Subscript { base, index, span } => {
+                let base = self.check_expr(base)?;
+                match &base.ty {
+                    Type::Array(elem) => {
+                        let elem = elem.as_ref().clone();
+                        let index = self.check_expr_expected(index, Some(&Type::Int))?;
+                        let index = self.coerce_expr(index, &Type::Int)?;
+                        Ok(TypedExpr {
+                            kind: TypedExprKind::Subscript {
+                                base: Box::new(base),
+                                index: Box::new(index),
+                            },
+                            ty: elem,
+                            span: *span,
+                        })
+                    }
+                    Type::Dictionary(key, value) => {
+                        let key_ty = key.as_ref().clone();
+                        let val_ty = value.as_ref().clone();
+                        let index = self.check_expr_expected(index, Some(&key_ty))?;
+                        let index = self.coerce_expr(index, &key_ty)?;
+                        Ok(TypedExpr {
+                            kind: TypedExprKind::Subscript {
+                                base: Box::new(base),
+                                index: Box::new(index),
+                            },
+                            ty: Type::Optional(Box::new(val_ty)),
+                            span: *span,
+                        })
+                    }
+                    other => Err(err_code(
+                        *span,
+                        format!("type '{}' does not support subscripting", other),
+                        "E3021",
+                    )),
+                }
+            }
             Expr::Group(inner, span) => {
                 let inner = self.check_expr_expected(inner, expected)?;
                 let ty = inner.ty.clone();
@@ -476,18 +835,17 @@ impl Analyzer {
                         expect_type(Type::Bool, inner.ty.clone(), *span, "'!' requires Bool")?;
                         Type::Bool
                     }
-                    UnaryOp::Neg => match inner.ty {
-                        Type::Int => Type::Int,
-                        Type::Double => Type::Double,
-                        Type::Float => Type::Float,
-                        _ => {
+                    UnaryOp::Neg => {
+                        if inner.ty.is_numeric() {
+                            inner.ty.clone()
+                        } else {
                             return Err(err_code(
                                 *span,
                                 format!("unary '-' requires a numeric type, found '{}'", inner.ty),
                                 "E3003",
-                            ))
+                            ));
                         }
-                    },
+                    }
                 };
                 Ok(TypedExpr {
                     kind: TypedExprKind::Unary {
@@ -550,6 +908,83 @@ impl Analyzer {
                 args,
                 span,
             } => {
+                if let Some(target) = builtin_type(callee) {
+                    return self.check_conversion(target, args, *span);
+                }
+                if callee == "count" {
+                    if args.len() != 1 {
+                        return Err(err_code(
+                            *span,
+                            format!("'count' expects 1 argument, got {}", args.len()),
+                            "E3007",
+                        ));
+                    }
+                    let value = self.check_expr(&args[0])?;
+                    let supported = matches!(
+                        value.ty,
+                        Type::Array(_) | Type::Dictionary(_, _) | Type::String
+                    );
+                    if !supported {
+                        return Err(err_code(
+                            *span,
+                            format!("'count' does not support type '{}'", value.ty),
+                            "E3023",
+                        ));
+                    }
+                    return Ok(typed(
+                        TypedExprKind::Count(Box::new(value)),
+                        Type::Int,
+                        *span,
+                    ));
+                }
+                if callee == "append" {
+                    if args.len() != 2 {
+                        return Err(err_code(
+                            *span,
+                            format!("'append' expects 2 arguments, got {}", args.len()),
+                            "E3007",
+                        ));
+                    }
+                    if let Expr::Ident(name, _) = &args[0] {
+                        let sym = self.lookup(name).ok_or_else(|| {
+                            err_code(*span, format!("undefined variable '{}'", name), "E3002")
+                        })?;
+                        if !sym.mutable {
+                            return Err(err_code(
+                                *span,
+                                format!("cannot append to const '{}'", name),
+                                "E3004",
+                            ));
+                        }
+                    } else {
+                        return Err(err_code(
+                            *span,
+                            "'append' target must be a mutable variable",
+                            "E3024",
+                        ));
+                    }
+                    let list = self.check_expr(&args[0])?;
+                    let elem = match &list.ty {
+                        Type::Array(elem) => elem.as_ref().clone(),
+                        other => {
+                            return Err(err_code(
+                                *span,
+                                format!("'append' requires a List, found '{}'", other),
+                                "E3023",
+                            ))
+                        }
+                    };
+                    let value = self.check_expr_expected(&args[1], Some(&elem))?;
+                    let value = self.coerce_expr(value, &elem)?;
+                    return Ok(typed(
+                        TypedExprKind::Append {
+                            list: Box::new(list),
+                            value: Box::new(value),
+                        },
+                        Type::Void,
+                        *span,
+                    ));
+                }
                 let sig = self
                     .functions
                     .get(callee)
@@ -588,6 +1023,92 @@ impl Analyzer {
         }
     }
 
+    fn check_conversion(
+        &mut self,
+        target: Type,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<TypedExpr, SemaError> {
+        if args.len() != 1 {
+            return Err(err_code(
+                span,
+                format!("'{}' conversion expects 1 argument, got {}", target, args.len()),
+                "E3007",
+            ));
+        }
+        let value = self.check_expr(&args[0])?;
+        let value = self.convert_expr(value, &target, span)?;
+        Ok(typed(
+            TypedExprKind::Convert(Box::new(value)),
+            target,
+            span,
+        ))
+    }
+
+    fn convert_expr(
+        &self,
+        value: TypedExpr,
+        target: &Type,
+        span: Span,
+    ) -> Result<TypedExpr, SemaError> {
+        if &value.ty == target {
+            return Ok(value);
+        }
+        let allowed = (value.ty.is_numeric() && target.is_numeric())
+            || (value.ty == Type::Character && target.is_integer())
+            || (value.ty.is_integer() && target == &Type::Character)
+            || (value.ty == Type::Character && target == &Type::String);
+        if !allowed {
+            return Err(err_code(
+                span,
+                format!("cannot convert '{}' to '{}'", value.ty, target),
+                "E3018",
+            ));
+        }
+        Ok(value)
+    }
+
+    fn unify_numeric(
+        &self,
+        left: &TypedExpr,
+        right: &TypedExpr,
+        span: Span,
+    ) -> Result<Type, SemaError> {
+        if !left.ty.is_numeric() || !right.ty.is_numeric() {
+            return Err(err_code(
+                span,
+                format!(
+                    "numeric operation requires numeric operands, found '{}' and '{}'",
+                    left.ty, right.ty
+                ),
+                "E3003",
+            ));
+        }
+        if left.ty == right.ty {
+            return Ok(left.ty.clone());
+        }
+        if matches!(left.kind, TypedExprKind::Int(_)) {
+            return Ok(right.ty.clone());
+        }
+        if matches!(right.kind, TypedExprKind::Int(_)) {
+            return Ok(left.ty.clone());
+        }
+        if matches!(left.kind, TypedExprKind::Float(_)) && right.ty.is_float() {
+            return Ok(right.ty.clone());
+        }
+        if matches!(right.kind, TypedExprKind::Float(_)) && left.ty.is_float() {
+            return Ok(left.ty.clone());
+        }
+        Err(err_code(
+            span,
+            format!(
+                "type mismatch: cannot mix '{}' and '{}' without an explicit conversion",
+                left.ty, right.ty
+            ),
+            "E3003",
+        ))
+    }
+
     fn check_binary(
         &mut self,
         op: BinaryOp,
@@ -596,7 +1117,29 @@ impl Analyzer {
         span: Span,
     ) -> Result<TypedExpr, SemaError> {
         match op {
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::AddWrap
+            | BinaryOp::SubWrap
+            | BinaryOp::MulWrap => {
+                if matches!(op, BinaryOp::Add) {
+                    let l = self.check_expr(left)?;
+                    let r = self.check_expr(right)?;
+                    if l.ty == Type::String && r.ty == Type::String {
+                        return Ok(TypedExpr {
+                            kind: TypedExprKind::Binary {
+                                op,
+                                left: Box::new(l),
+                                right: Box::new(r),
+                            },
+                            ty: Type::String,
+                            span,
+                        });
+                    }
+                }
                 let (l, r, ty) = self.check_numeric_operands(left, right, span)?;
                 Ok(TypedExpr {
                     kind: TypedExprKind::Binary {
@@ -622,13 +1165,17 @@ impl Analyzer {
             }
             BinaryOp::Eq | BinaryOp::Neq => {
                 let (l, r) = self.check_equality_operands(left, right, span)?;
-                let common = common_type(&l.ty, &r.ty).ok_or_else(|| {
-                    err_code(
-                        span,
-                        format!("cannot compare '{}' and '{}'", l.ty, r.ty),
-                        "E3003",
-                    )
-                })?;
+                let common = if l.ty.is_numeric() && r.ty.is_numeric() {
+                    self.unify_numeric(&l, &r, span)?
+                } else {
+                    common_type(&l.ty, &r.ty).ok_or_else(|| {
+                        err_code(
+                            span,
+                            format!("cannot compare '{}' and '{}'", l.ty, r.ty),
+                            "E3003",
+                        )
+                    })?
+                };
                 if !is_comparable(&common) {
                     return Err(err_code(
                         span,
@@ -659,16 +1206,7 @@ impl Analyzer {
     ) -> Result<(TypedExpr, TypedExpr, Type), SemaError> {
         let l = self.check_expr(left)?;
         let r = self.check_expr(right)?;
-        let ty = common_numeric_type(&l.ty, &r.ty).ok_or_else(|| {
-            err_code(
-                span,
-                format!(
-                    "arithmetic operands must be numeric of the same kind, found '{}' and '{}'",
-                    l.ty, r.ty
-                ),
-                "E3003",
-            )
-        })?;
+        let ty = self.unify_numeric(&l, &r, span)?;
         let l = self.coerce_expr(l, &ty)?;
         let r = self.coerce_expr(r, &ty)?;
         Ok((l, r, ty))
@@ -755,27 +1293,65 @@ impl Analyzer {
             return Ok(expr);
         }
         let span = expr.span;
-        // Numeric literals are polymorphic in Swift. Only literals can convert
+        // A negated integer literal is still a literal, so allow it to take
+        // the expected numeric type (for example `Int8 = -128`).
+        if let TypedExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } = &expr.kind
+        {
+            if let TypedExprKind::Int(v) = &inner.kind {
+                let neg = -v;
+                if expected.is_integer() {
+                    if !int_literal_fits(neg, expected) {
+                        return Err(err_code(
+                            span,
+                            format!(
+                                "integer literal {} does not fit in type '{}'",
+                                neg, expected
+                            ),
+                            "E3003",
+                        ));
+                    }
+                    return Ok(typed(
+                        TypedExprKind::Int(neg),
+                        expected.clone(),
+                        span,
+                    ));
+                }
+                if expected.is_float() {
+                    return Ok(typed(
+                        TypedExprKind::Float(neg as f64),
+                        expected.clone(),
+                        span,
+                    ));
+                }
+            }
+        }
+        // Numeric literals are polymorphic. Only literals can convert
         // implicitly; variables keep their declared type.
         match (expected, &expr.kind) {
-            (Type::Double, TypedExprKind::Int(v)) => {
+            (target, TypedExprKind::Int(v)) if target.is_integer() => {
+                if !int_literal_fits(*v, target) {
+                    return Err(err_code(
+                        span,
+                        format!("integer literal {} does not fit in type '{}'", v, target),
+                        "E3003",
+                    ));
+                }
+                return Ok(typed(TypedExprKind::Int(*v), target.clone(), span));
+            }
+            (target, TypedExprKind::Int(v)) if target.is_float() => {
                 return Ok(typed(
                     TypedExprKind::Float(*v as f64),
-                    Type::Double,
+                    target.clone(),
                     span,
                 ))
             }
-            (Type::Float, TypedExprKind::Int(v)) => {
-                return Ok(typed(
-                    TypedExprKind::Float(*v as f64),
-                    Type::Float,
-                    span,
-                ))
-            }
-            (Type::Float, TypedExprKind::Float(v)) if expr.ty == Type::Double => {
+            (target, TypedExprKind::Float(v)) if target.is_float() => {
                 return Ok(typed(
                     TypedExprKind::Float(*v),
-                    Type::Float,
+                    target.clone(),
                     span,
                 ))
             }
@@ -800,6 +1376,62 @@ impl Analyzer {
             format!("type mismatch: expected '{}', found '{}'", expected, expr.ty),
             "E3003",
         ))
+    }
+
+    fn resolve_type(&self, ty: &Type, span: Span) -> Result<Type, SemaError> {
+        self.resolve_type_depth(ty, span, 0)
+    }
+
+    fn resolve_type_depth(&self, ty: &Type, span: Span, depth: usize) -> Result<Type, SemaError> {
+        if depth > 32 {
+            return Err(err_code(
+                span,
+                "type alias cycle detected",
+                "E3019",
+            ));
+        }
+        match ty {
+            Type::Named(name, args) => {
+                let alias = self.aliases.get(name).ok_or_else(|| {
+                    err_code(span, format!("unknown type '{}'", name), "E3019")
+                })?;
+                if !args.is_empty() {
+                    return Err(err_code(
+                        span,
+                        format!("type alias '{}' does not take type arguments", name),
+                        "E3019",
+                    ));
+                }
+                self.resolve_type_depth(alias, span, depth + 1)
+            }
+            Type::Optional(inner) => Ok(Type::Optional(Box::new(
+                self.resolve_type_depth(inner, span, depth)?,
+            ))),
+            Type::Range(inner) => Ok(Type::Range(Box::new(
+                self.resolve_type_depth(inner, span, depth)?,
+            ))),
+            Type::Tuple(items) => Ok(Type::Tuple(
+                items
+                    .iter()
+                    .map(|t| self.resolve_type_depth(t, span, depth))
+                    .collect::<Result<_, _>>()?,
+            )),
+            Type::Array(inner) => Ok(Type::Array(Box::new(
+                self.resolve_type_depth(inner, span, depth)?,
+            ))),
+            Type::Dictionary(key, value) => Ok(Type::Dictionary(
+                Box::new(self.resolve_type_depth(key, span, depth)?),
+                Box::new(self.resolve_type_depth(value, span, depth)?),
+            )),
+            Type::Function(params, ret) => Ok(Type::Function(
+                params
+                    .iter()
+                    .map(|t| self.resolve_type_depth(t, span, depth))
+                    .collect::<Result<_, _>>()?,
+                Box::new(self.resolve_type_depth(ret, span, depth)?),
+            )),
+            other => Ok(other.clone()),
+        }
     }
 
     fn push_scope(&mut self) {
@@ -858,8 +1490,7 @@ fn common_type(a: &Type, b: &Type) -> Option<Type> {
 }
 
 fn common_numeric_type(a: &Type, b: &Type) -> Option<Type> {
-    let is_numeric = |t: &Type| matches!(t, Type::Int | Type::Double | Type::Float);
-    if !is_numeric(a) || !is_numeric(b) {
+    if !a.is_numeric() || !b.is_numeric() {
         return None;
     }
     if a == b {
@@ -868,14 +1499,17 @@ fn common_numeric_type(a: &Type, b: &Type) -> Option<Type> {
     if matches!(a, Type::Double) || matches!(b, Type::Double) {
         return Some(Type::Double);
     }
-    Some(Type::Float)
+    if matches!(a, Type::Float) || matches!(b, Type::Float) {
+        return Some(Type::Float);
+    }
+    None
 }
 
 fn is_comparable(ty: &Type) -> bool {
     match ty {
-        Type::Int | Type::Double | Type::Float | Type::Bool | Type::String => true,
+        Type::Bool | Type::String | Type::Character => true,
         Type::Optional(inner) => is_comparable(inner),
-        _ => false,
+        other => other.is_numeric(),
     }
 }
 
@@ -892,18 +1526,65 @@ fn is_assignable(expected: &Type, got: &Type) -> bool {
     false
 }
 
-fn ensure_printable(ty: &Type, span: Span) -> Result<(), SemaError> {
+fn is_printable(ty: &Type) -> bool {
     match ty {
-        Type::Int | Type::Double | Type::Float | Type::Bool | Type::String => Ok(()),
-        Type::Optional(inner)
-            if matches!(
-                inner.as_ref(),
-                Type::Int | Type::Double | Type::Float | Type::Bool | Type::String
-            ) =>
-        {
-            Ok(())
+        Type::Bool | Type::String | Type::Character => true,
+        Type::Array(_) | Type::Dictionary(_, _) => true,
+        Type::Tuple(items) => items.iter().all(is_printable),
+        Type::Optional(inner) => is_printable(inner),
+        other => other.is_numeric(),
+    }
+}
+
+fn ensure_printable(ty: &Type, span: Span) -> Result<(), SemaError> {
+    if is_printable(ty) {
+        Ok(())
+    } else {
+        Err(err(span, format!("show() does not support type '{}'", ty)))
+    }
+}
+
+fn is_interpolatable(ty: &Type) -> bool {
+    is_printable(ty)
+}
+
+fn builtin_type(name: &str) -> Option<Type> {
+    Some(match name {
+        "Int" => Type::Int,
+        "Int8" => Type::Int8,
+        "Int16" => Type::Int16,
+        "Int32" => Type::Int32,
+        "Int64" => Type::Int64,
+        "UInt" => Type::UInt,
+        "UInt8" => Type::UInt8,
+        "UInt16" => Type::UInt16,
+        "UInt32" => Type::UInt32,
+        "UInt64" => Type::UInt64,
+        "Double" => Type::Double,
+        "Float" => Type::Float,
+        "Char" => Type::Character,
+        "Bool" => Type::Bool,
+        "String" => Type::String,
+        _ => return None,
+    })
+}
+
+fn int_literal_fits(value: i64, ty: &Type) -> bool {
+    let Some((bits, signed)) = ty.integer_info() else {
+        return false;
+    };
+    if signed {
+        if bits >= 64 {
+            true
+        } else {
+            let min = -(1i64 << (bits - 1));
+            let max = (1i64 << (bits - 1)) - 1;
+            value >= min && value <= max
         }
-        _ => Err(err(span, format!("show() does not support type '{}'", ty))),
+    } else if bits >= 64 {
+        value >= 0
+    } else {
+        value >= 0 && (value as u64) < (1u64 << bits)
     }
 }
 

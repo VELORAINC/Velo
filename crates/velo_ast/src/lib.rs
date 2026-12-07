@@ -30,7 +30,15 @@ impl Span {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
+    pub aliases: Vec<Alias>,
     pub functions: Vec<Function>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Alias {
+    pub name: String,
+    pub ty: Type,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +64,15 @@ pub enum Type {
     Void,
     Never,
     Int,
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    UInt,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
     Double,
     Float,
     Bool,
@@ -86,6 +103,41 @@ impl Type {
             _ => None,
         }
     }
+
+    /// Bit width and signedness of integer types.
+    pub fn integer_info(&self) -> Option<(u32, bool)> {
+        match self {
+            Type::Int | Type::Int64 => Some((64, true)),
+            Type::Int8 => Some((8, true)),
+            Type::Int16 => Some((16, true)),
+            Type::Int32 => Some((32, true)),
+            Type::UInt | Type::UInt64 => Some((64, false)),
+            Type::UInt8 => Some((8, false)),
+            Type::UInt16 => Some((16, false)),
+            Type::UInt32 => Some((32, false)),
+            _ => None,
+        }
+    }
+
+    pub fn is_integer(&self) -> bool {
+        self.integer_info().is_some()
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, Type::Double | Type::Float)
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        self.is_integer() || self.is_float()
+    }
+
+    pub fn is_list(&self) -> bool {
+        matches!(self, Type::Array(_))
+    }
+
+    pub fn is_map(&self) -> bool {
+        matches!(self, Type::Dictionary(_, _))
+    }
 }
 
 impl fmt::Display for Type {
@@ -94,10 +146,19 @@ impl fmt::Display for Type {
             Type::Void => write!(f, "Void"),
             Type::Never => write!(f, "Never"),
             Type::Int => write!(f, "Int"),
+            Type::Int8 => write!(f, "Int8"),
+            Type::Int16 => write!(f, "Int16"),
+            Type::Int32 => write!(f, "Int32"),
+            Type::Int64 => write!(f, "Int64"),
+            Type::UInt => write!(f, "UInt"),
+            Type::UInt8 => write!(f, "UInt8"),
+            Type::UInt16 => write!(f, "UInt16"),
+            Type::UInt32 => write!(f, "UInt32"),
+            Type::UInt64 => write!(f, "UInt64"),
             Type::Double => write!(f, "Double"),
             Type::Float => write!(f, "Float"),
             Type::Bool => write!(f, "Bool"),
-            Type::Character => write!(f, "Character"),
+            Type::Character => write!(f, "Char"),
             Type::String => write!(f, "String"),
             Type::Optional(inner) => write!(f, "{}?", inner),
             Type::Range(inner) => write!(f, "Range<{}>", inner),
@@ -111,8 +172,8 @@ impl fmt::Display for Type {
                 }
                 write!(f, ")")
             }
-            Type::Array(inner) => write!(f, "[{}]", inner),
-            Type::Dictionary(key, value) => write!(f, "[{}: {}]", key, value),
+            Type::Array(inner) => write!(f, "List[{}]", inner),
+            Type::Dictionary(key, value) => write!(f, "Map[{}, {}]", key, value),
             Type::Function(params, ret) => {
                 write!(f, "(")?;
                 for (i, p) in params.iter().enumerate() {
@@ -162,8 +223,21 @@ pub enum Stmt {
         init: Expr,
         span: Span,
     },
+    TupleDecl {
+        names: Vec<String>,
+        ty: Option<Type>,
+        init: Expr,
+        mutable: bool,
+        span: Span,
+    },
     Assign {
         name: String,
+        value: Expr,
+        span: Span,
+    },
+    IndexAssign {
+        base: String,
+        index: Expr,
         value: Expr,
         span: Span,
     },
@@ -205,14 +279,36 @@ pub enum Stmt {
     Expr(Expr),
 }
 
+/// A piece of an interpolated string literal.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InterpPart {
+    Literal(String),
+    Expr(Expr),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Int(i64, Span),
     Float(f64, Span),
+    Char(char, Span),
     Bool(bool, Span),
     String(String, Span),
+    Interpolation(Vec<InterpPart>, Span),
     Nil(Span),
     Ident(String, Span),
+    Tuple(Vec<Expr>, Span),
+    ArrayLiteral(Vec<Expr>, Span),
+    MapLiteral(Vec<(Expr, Expr)>, Span),
+    TupleIndex {
+        base: Box<Expr>,
+        index: usize,
+        span: Span,
+    },
+    Subscript {
+        base: Box<Expr>,
+        index: Box<Expr>,
+        span: Span,
+    },
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,
@@ -249,10 +345,17 @@ impl Expr {
         match self {
             Expr::Int(_, s)
             | Expr::Float(_, s)
+            | Expr::Char(_, s)
             | Expr::Bool(_, s)
             | Expr::String(_, s)
+            | Expr::Interpolation(_, s)
             | Expr::Nil(s)
             | Expr::Ident(_, s)
+            | Expr::Tuple(_, s)
+            | Expr::ArrayLiteral(_, s)
+            | Expr::MapLiteral(_, s)
+            | Expr::TupleIndex { span: s, .. }
+            | Expr::Subscript { span: s, .. }
             | Expr::Unary { span: s, .. }
             | Expr::Binary { span: s, .. }
             | Expr::Call { span: s, .. }
@@ -277,6 +380,9 @@ pub enum BinaryOp {
     Mul,
     Div,
     Mod,
+    AddWrap,
+    SubWrap,
+    MulWrap,
     Eq,
     Neq,
     Lt,
@@ -325,8 +431,22 @@ pub enum TypedStmt {
         mutable: bool,
         span: Span,
     },
+    TupleDecl {
+        names: Vec<String>,
+        types: Vec<Type>,
+        init: TypedExpr,
+        mutable: bool,
+        span: Span,
+    },
     Assign {
         name: String,
+        value: TypedExpr,
+        span: Span,
+    },
+    IndexAssign {
+        base: String,
+        base_ty: Type,
+        index: TypedExpr,
         value: TypedExpr,
         span: Span,
     },
@@ -378,13 +498,38 @@ pub struct TypedExpr {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum TypedInterpPart {
+    Literal(String),
+    Expr(TypedExpr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum TypedExprKind {
     Int(i64),
     Float(f64),
+    Char(char),
     Bool(bool),
     String(String),
+    Interpolation(Vec<TypedInterpPart>),
     Nil,
     Ident(String),
+    Tuple(Vec<TypedExpr>),
+    ArrayLiteral(Vec<TypedExpr>),
+    MapLiteral(Vec<(TypedExpr, TypedExpr)>),
+    TupleIndex {
+        base: Box<TypedExpr>,
+        index: usize,
+    },
+    Subscript {
+        base: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+    },
+    Convert(Box<TypedExpr>),
+    Count(Box<TypedExpr>),
+    Append {
+        list: Box<TypedExpr>,
+        value: Box<TypedExpr>,
+    },
     Unary {
         op: UnaryOp,
         expr: Box<TypedExpr>,

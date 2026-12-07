@@ -750,3 +750,39 @@ fn main() {
     assert!(stderr.contains("error[E3015]"), "stderr: {stderr}");
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn runs_file_based_examples() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/vl")
+        .canonicalize()
+        .expect("tests/vl directory");
+
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+        .expect("read tests/vl")
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("vl"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "no .vl examples found in tests/vl");
+
+    for file in files {
+        let expected_path = file.with_extension("out");
+        let expected = fs::read_to_string(&expected_path).unwrap_or_else(|e| {
+            panic!("missing expected output {}: {e}", expected_path.display())
+        });
+        let out = run_vl(&file);
+        assert!(
+            out.status.success(),
+            "{} failed: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            expected,
+            "unexpected output for {}",
+            file.display()
+        );
+    }
+}

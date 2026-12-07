@@ -1,0 +1,37 @@
+fn main() {
+    var numeros: List[Int] = [1, 2, 3];
+    show(count(numeros));
+    show(numeros[0]);
+    show(numeros[2]);
+    numeros[1] = 20;
+    show(numeros);
+    append(numeros, 4);
+    show(numeros);
+    show(count(numeros));
+    show("lista: {numeros}");
+
+    var total = 0;
+    for n in numeros {
+        total = total + n;
+    }
+    show(total);
+
+    var nombres: List[String] = [];
+    append(nombres, "hola");
+    append(nombres, "mundo");
+    show(nombres);
+    show(count(nombres));
+
+    var edades: Map[String, Int] = ["ana": 30, "luis": 25];
+    show(count(edades));
+    show(edades["ana"]);
+    show(edades["nadie"]);
+    edades["ana"] = 31;
+    show(edades["ana"]!);
+    show(edades);
+    show("edades: {edades}");
+
+    var codigos: Map[Int, String] = [1: "uno", 2: "dos"];
+    show(codigos[1]);
+    show(codigos[99]);
+}

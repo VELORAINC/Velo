@@ -1,6 +1,6 @@
 use thiserror::Error;
 use velo_ast::*;
-use velo_lexer::{Token, TokenKind};
+use velo_lexer::{Lexer, Token, TokenKind};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[error("[line {line}, col {col}] {message}")]
@@ -21,14 +21,41 @@ impl Parser {
     }
 
     pub fn parse_program(mut self) -> Result<Program, ParseError> {
+        let mut aliases = Vec::new();
         let mut functions = Vec::new();
         while !self.check(&TokenKind::Eof) {
             if self.match_kind(&TokenKind::Semicolon) {
                 continue;
             }
-            functions.push(self.parse_function()?);
+            if self.check(&TokenKind::Alias) {
+                aliases.push(self.parse_alias()?);
+            } else {
+                functions.push(self.parse_function()?);
+            }
         }
-        Ok(Program { functions })
+        Ok(Program { aliases, functions })
+    }
+
+    /// Parse a single expression. Used for string interpolation fragments.
+    pub fn parse_expression_only(mut self) -> Result<Expr, ParseError> {
+        let expr = self.parse_expression()?;
+        if !self.check(&TokenKind::Eof) {
+            return Err(self.err_here("unexpected token in expression"));
+        }
+        Ok(expr)
+    }
+
+    fn parse_alias(&mut self) -> Result<Alias, ParseError> {
+        let kw = self.consume(&TokenKind::Alias, "expected 'alias'")?;
+        let name = self.consume_ident("expected alias name")?;
+        self.consume(&TokenKind::Eq, "expected '=' in type alias")?;
+        let ty = self.parse_type()?;
+        self.consume(&TokenKind::Semicolon, "expected ';' after type alias")?;
+        Ok(Alias {
+            name: name.lexeme.clone(),
+            ty,
+            span: span_of(&kw),
+        })
     }
 
     fn parse_function(&mut self) -> Result<Function, ParseError> {
@@ -59,19 +86,70 @@ impl Parser {
         let tok = self.advance().clone();
         let mut ty = match tok.kind {
             TokenKind::IntType => Type::Int,
+            TokenKind::Int8Type => Type::Int8,
+            TokenKind::Int16Type => Type::Int16,
+            TokenKind::Int32Type => Type::Int32,
+            TokenKind::Int64Type => Type::Int64,
+            TokenKind::UIntType => Type::UInt,
+            TokenKind::UInt8Type => Type::UInt8,
+            TokenKind::UInt16Type => Type::UInt16,
+            TokenKind::UInt32Type => Type::UInt32,
+            TokenKind::UInt64Type => Type::UInt64,
             TokenKind::DoubleType => Type::Double,
             TokenKind::FloatType => Type::Float,
+            TokenKind::CharType => Type::Character,
             TokenKind::BoolType => Type::Bool,
             TokenKind::StringType => Type::String,
+            TokenKind::ListType => {
+                self.consume(&TokenKind::LBracket, "expected '[' after 'List'")?;
+                let inner = self.parse_type()?;
+                self.consume(&TokenKind::RBracket, "expected ']' after list element type")?;
+                Type::Array(Box::new(inner))
+            }
+            TokenKind::MapType => {
+                self.consume(&TokenKind::LBracket, "expected '[' after 'Map'")?;
+                let key = self.parse_type()?;
+                self.consume(&TokenKind::Comma, "expected ',' between map key and value types")?;
+                let value = self.parse_type()?;
+                self.consume(&TokenKind::RBracket, "expected ']' after map types")?;
+                Type::Dictionary(Box::new(key), Box::new(value))
+            }
+            TokenKind::LParen => {
+                let mut items = Vec::new();
+                if !self.check(&TokenKind::RParen) {
+                    loop {
+                        items.push(self.parse_type()?);
+                        if !self.match_kind(&TokenKind::Comma) {
+                            break;
+                        }
+                        if self.check(&TokenKind::RParen) {
+                            break;
+                        }
+                    }
+                }
+                self.consume(&TokenKind::RParen, "expected ')' after tuple type")?;
+                if items.is_empty() {
+                    Type::Void
+                } else {
+                    Type::Tuple(items)
+                }
+            }
+            TokenKind::Ident => Type::Named(tok.lexeme.clone(), Vec::new()),
             _ => {
                 return Err(self.err_at(
                     &tok,
-                    "expected type (Int, Double, Float, Bool, or String)",
+                    "expected a type (for example Int, String, List[Int], or (Int, String))",
                 ))
             }
         };
-        while self.match_kind(&TokenKind::Question) {
-            ty = Type::Optional(Box::new(ty));
+        loop {
+            if self.match_kind(&TokenKind::Question) {
+                ty = Type::Optional(Box::new(ty));
+            } else if self.match_kind(&TokenKind::QuestionQuestion) {
+                ty = Type::Optional(Box::new(Type::Optional(Box::new(ty))));
+            } else {
+                break;
+            }
         }
         Ok(ty)
     }
@@ -90,8 +168,8 @@ impl Parser {
     }
 
     fn parse_statement(&mut self) -> Result<Stmt, ParseError> {
-        if self.check(&TokenKind::Var) { return self.parse_var_decl(); }
-        if self.check(&TokenKind::Const) { return self.parse_const_decl(); }
+        if self.check(&TokenKind::Var) { return self.parse_decl(true); }
+        if self.check(&TokenKind::Const) { return self.parse_decl(false); }
         if self.check(&TokenKind::If) { return self.parse_if(); }
         if self.check(&TokenKind::While) { return self.parse_while(); }
         if self.check(&TokenKind::For) { return self.parse_for(); }
@@ -100,13 +178,43 @@ impl Parser {
         if self.check(&TokenKind::Show) { return self.parse_show(); }
         if self.check(&TokenKind::Return) { return self.parse_return(); }
 
-        // assignment or expression statement
-        if self.check(&TokenKind::Ident) && self.check_next(&TokenKind::Eq) {
-            let name = self.consume_ident("expected identifier")?;
-            self.consume(&TokenKind::Eq, "expected '='")?;
-            let value = self.parse_expression()?;
-            self.consume(&TokenKind::Semicolon, "expected ';' after assignment")?;
-            return Ok(Stmt::Assign { name: name.lexeme.clone(), value, span: span_of(&name) });
+        // Assignment, subscript assignment, or an expression statement.
+        if self.check(&TokenKind::Ident) {
+            let expr = self.parse_expression()?;
+            if self.match_kind(&TokenKind::Eq) {
+                let value = self.parse_expression()?;
+                self.consume(&TokenKind::Semicolon, "expected ';' after assignment")?;
+                return match expr {
+                    Expr::Ident(name, span) => Ok(Stmt::Assign { name, value, span }),
+                    Expr::Subscript { base, index, span } => match *base {
+                        Expr::Ident(name, _) => Ok(Stmt::IndexAssign {
+                            base: name,
+                            index: *index,
+                            value,
+                            span,
+                        }),
+                        _ => Err(ParseError {
+                            message: "subscript assignment target must be a variable".into(),
+                            line: span.line,
+                            col: span.col,
+                        }),
+                    },
+                    other => Err(ParseError {
+                        message: "invalid assignment target".into(),
+                        line: other.span().line,
+                        col: other.span().col,
+                    }),
+                };
+            }
+            if let Expr::Call { .. } = &expr {
+                self.consume(&TokenKind::Semicolon, "expected ';' after expression statement")?;
+                return Ok(Stmt::Expr(expr));
+            }
+            return Err(ParseError {
+                message: "expression statements are not supported; only function calls are allowed".into(),
+                line: expr.span().line,
+                col: expr.span().col,
+            });
         }
 
         let expr = self.parse_expression()?;
@@ -118,32 +226,64 @@ impl Parser {
         }
     }
 
-    fn parse_var_decl(&mut self) -> Result<Stmt, ParseError> {
-        let kw = self.consume(&TokenKind::Var, "expected 'var'")?;
-        let name = self.consume_ident("expected variable name")?;
-        let ty = if self.match_kind(&TokenKind::Colon) {
-            Some(self.parse_type()?)
-        } else {
-            None
-        };
-        self.consume(&TokenKind::Eq, "expected '=' in variable declaration")?;
-        let init = self.parse_expression()?;
-        self.consume(&TokenKind::Semicolon, "expected ';' after variable declaration")?;
-        Ok(Stmt::VarDecl { name: name.lexeme.clone(), ty, init, span: span_of(&kw) })
-    }
+    fn parse_decl(&mut self, mutable: bool) -> Result<Stmt, ParseError> {
+        let keyword = if mutable { TokenKind::Var } else { TokenKind::Const };
+        let what = if mutable { "variable" } else { "const" };
+        let kw = self.consume(&keyword, if mutable { "expected 'var'" } else { "expected 'const'" })?;
 
-    fn parse_const_decl(&mut self) -> Result<Stmt, ParseError> {
-        let kw = self.consume(&TokenKind::Const, "expected 'const'")?;
-        let name = self.consume_ident("expected const name")?;
+        if self.match_kind(&TokenKind::LParen) {
+            let mut names = Vec::new();
+            if !self.check(&TokenKind::RParen) {
+                loop {
+                    let name = self.consume_ident("expected name in tuple declaration")?;
+                    names.push(name.lexeme.clone());
+                    if !self.match_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                    if self.check(&TokenKind::RParen) {
+                        break;
+                    }
+                }
+            }
+            self.consume(&TokenKind::RParen, "expected ')' after tuple declaration")?;
+            if names.len() < 2 {
+                return Err(ParseError {
+                    message: "tuple declarations need at least two names".into(),
+                    line: kw.line,
+                    col: kw.col,
+                });
+            }
+            let ty = if self.match_kind(&TokenKind::Colon) {
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            self.consume(&TokenKind::Eq, "expected '=' in tuple declaration")?;
+            let init = self.parse_expression()?;
+            self.consume(&TokenKind::Semicolon, "expected ';' after tuple declaration")?;
+            return Ok(Stmt::TupleDecl {
+                names,
+                ty,
+                init,
+                mutable,
+                span: span_of(&kw),
+            });
+        }
+
+        let name = self.consume_ident(&format!("expected {what} name"))?;
         let ty = if self.match_kind(&TokenKind::Colon) {
             Some(self.parse_type()?)
         } else {
             None
         };
-        self.consume(&TokenKind::Eq, "expected '=' in const declaration")?;
+        self.consume(&TokenKind::Eq, "expected '=' in declaration")?;
         let init = self.parse_expression()?;
-        self.consume(&TokenKind::Semicolon, "expected ';' after const declaration")?;
-        Ok(Stmt::ConstDecl { name: name.lexeme.clone(), ty, init, span: span_of(&kw) })
+        self.consume(&TokenKind::Semicolon, "expected ';' after declaration")?;
+        if mutable {
+            Ok(Stmt::VarDecl { name: name.lexeme.clone(), ty, init, span: span_of(&kw) })
+        } else {
+            Ok(Stmt::ConstDecl { name: name.lexeme.clone(), ty, init, span: span_of(&kw) })
+        }
     }
 
     fn parse_if(&mut self) -> Result<Stmt, ParseError> {
@@ -307,7 +447,12 @@ impl Parser {
 
     fn parse_term(&mut self) -> Result<Expr, ParseError> {
         let mut expr = self.parse_factor()?;
-        while let Some(op) = self.match_binary(&[TokenKind::Plus, TokenKind::Minus]) {
+        while let Some(op) = self.match_binary(&[
+            TokenKind::Plus,
+            TokenKind::Minus,
+            TokenKind::PlusPercent,
+            TokenKind::MinusPercent,
+        ]) {
             let right = self.parse_factor()?;
             let span = expr.span();
             expr = Expr::Binary { op, left: Box::new(expr), right: Box::new(right), span };
@@ -317,7 +462,12 @@ impl Parser {
 
     fn parse_factor(&mut self) -> Result<Expr, ParseError> {
         let mut expr = self.parse_unary()?;
-        while let Some(op) = self.match_binary(&[TokenKind::Star, TokenKind::Slash, TokenKind::Percent]) {
+        while let Some(op) = self.match_binary(&[
+            TokenKind::Star,
+            TokenKind::Slash,
+            TokenKind::Percent,
+            TokenKind::StarPercent,
+        ]) {
             let right = self.parse_unary()?;
             let span = expr.span();
             expr = Expr::Binary { op, left: Box::new(expr), right: Box::new(right), span };
@@ -343,9 +493,37 @@ impl Parser {
 
     fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
         let mut expr = self.parse_primary()?;
-        while self.match_kind(&TokenKind::Bang) {
-            let tok = self.previous().clone();
-            expr = Expr::ForceUnwrap(Box::new(expr), span_of(&tok));
+        loop {
+            if self.match_kind(&TokenKind::LBracket) {
+                let index = self.parse_expression()?;
+                self.consume(&TokenKind::RBracket, "expected ']' after subscript")?;
+                let span = expr.span();
+                expr = Expr::Subscript {
+                    base: Box::new(expr),
+                    index: Box::new(index),
+                    span,
+                };
+            } else if self.match_kind(&TokenKind::Dot) {
+                let idx_tok = self.advance().clone();
+                if idx_tok.kind != TokenKind::Int {
+                    return Err(self.err_at(&idx_tok, "expected a tuple index such as '.0' after '.'"));
+                }
+                let index: usize = idx_tok
+                    .lexeme
+                    .parse()
+                    .map_err(|_| self.err_at(&idx_tok, "invalid tuple index"))?;
+                let span = expr.span();
+                expr = Expr::TupleIndex {
+                    base: Box::new(expr),
+                    index,
+                    span,
+                };
+            } else if self.match_kind(&TokenKind::Bang) {
+                let tok = self.previous().clone();
+                expr = Expr::ForceUnwrap(Box::new(expr), span_of(&tok));
+            } else {
+                break;
+            }
         }
         Ok(expr)
     }
@@ -372,32 +550,156 @@ impl Parser {
                 }
                 Ok(Expr::Float(val, span_of(&tok)))
             }
+            TokenKind::Char => {
+                let ch = tok
+                    .lexeme
+                    .chars()
+                    .next()
+                    .ok_or_else(|| self.err_at(&tok, "invalid character literal"))?;
+                Ok(Expr::Char(ch, span_of(&tok)))
+            }
             TokenKind::True => Ok(Expr::Bool(true, span_of(&tok))),
             TokenKind::False => Ok(Expr::Bool(false, span_of(&tok))),
             TokenKind::Nil => Ok(Expr::Nil(span_of(&tok))),
             TokenKind::String => Ok(Expr::String(tok.lexeme.clone(), span_of(&tok))),
-            TokenKind::Ident => {
-                if self.check(&TokenKind::LParen) {
-                    self.consume(&TokenKind::LParen, "expected '('")?;
-                    let mut args = Vec::new();
-                    if !self.check(&TokenKind::RParen) {
-                        loop {
-                            args.push(self.parse_expression()?);
-                            if !self.match_kind(&TokenKind::Comma) { break; }
+            TokenKind::InterpolatedString => {
+                let mut parts = Vec::new();
+                for segment in &tok.segments {
+                    match segment {
+                        velo_lexer::StringSegment::Literal(s) => {
+                            parts.push(InterpPart::Literal(s.clone()));
+                        }
+                        velo_lexer::StringSegment::Interp(src) => {
+                            let tokens = Lexer::new(src).tokenize().map_err(|e| ParseError {
+                                message: format!("in string interpolation: {}", e.message),
+                                line: tok.line,
+                                col: tok.col,
+                            })?;
+                            let expr = Parser::new(tokens)
+                                .parse_expression_only()
+                                .map_err(|e| ParseError {
+                                    message: format!("in string interpolation: {}", e.message),
+                                    line: tok.line,
+                                    col: tok.col,
+                                })?;
+                            parts.push(InterpPart::Expr(expr));
                         }
                     }
-                    self.consume(&TokenKind::RParen, "expected ')' after arguments")?;
+                }
+                Ok(Expr::Interpolation(parts, span_of(&tok)))
+            }
+            TokenKind::Ident => {
+                if self.check(&TokenKind::LParen) {
+                    let args = self.parse_call_args()?;
                     Ok(Expr::Call { callee: tok.lexeme.clone(), args, span: span_of(&tok) })
                 } else {
                     Ok(Expr::Ident(tok.lexeme.clone(), span_of(&tok)))
                 }
             }
-            TokenKind::LParen => {
-                let expr = self.parse_expression()?;
-                self.consume(&TokenKind::RParen, "expected ')' after expression")?;
-                Ok(Expr::Group(Box::new(expr), span_of(&tok)))
+            TokenKind::IntType
+            | TokenKind::Int8Type
+            | TokenKind::Int16Type
+            | TokenKind::Int32Type
+            | TokenKind::Int64Type
+            | TokenKind::UIntType
+            | TokenKind::UInt8Type
+            | TokenKind::UInt16Type
+            | TokenKind::UInt32Type
+            | TokenKind::UInt64Type
+            | TokenKind::DoubleType
+            | TokenKind::FloatType
+            | TokenKind::CharType
+            | TokenKind::BoolType
+            | TokenKind::StringType => {
+                let name = type_keyword_name(&tok.kind).expect("type keyword");
+                if self.check(&TokenKind::LParen) {
+                    let args = self.parse_call_args()?;
+                    Ok(Expr::Call { callee: name.to_string(), args, span: span_of(&tok) })
+                } else {
+                    Err(self.err_at(
+                        &tok,
+                        &format!("'{}' is a type; use it in a conversion such as {}(value)", name, name),
+                    ))
+                }
             }
+            TokenKind::LParen => {
+                if self.check(&TokenKind::RParen) {
+                    self.advance();
+                    return Ok(Expr::Tuple(Vec::new(), span_of(&tok)));
+                }
+                let first = self.parse_expression()?;
+                if self.match_kind(&TokenKind::Comma) {
+                    let mut items = vec![first];
+                    while !self.check(&TokenKind::RParen) {
+                        items.push(self.parse_expression()?);
+                        if !self.match_kind(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.consume(&TokenKind::RParen, "expected ')' after tuple")?;
+                    Ok(Expr::Tuple(items, span_of(&tok)))
+                } else {
+                    self.consume(&TokenKind::RParen, "expected ')' after expression")?;
+                    Ok(Expr::Group(Box::new(first), span_of(&tok)))
+                }
+            }
+            TokenKind::LBracket => self.parse_collection_literal(span_of(&tok)),
             _ => Err(self.err_at(&tok, "expected expression")),
+        }
+    }
+
+    fn parse_call_args(&mut self) -> Result<Vec<Expr>, ParseError> {
+        self.consume(&TokenKind::LParen, "expected '('")?;
+        let mut args = Vec::new();
+        if !self.check(&TokenKind::RParen) {
+            loop {
+                args.push(self.parse_expression()?);
+                if !self.match_kind(&TokenKind::Comma) {
+                    break;
+                }
+                if self.check(&TokenKind::RParen) {
+                    break;
+                }
+            }
+        }
+        self.consume(&TokenKind::RParen, "expected ')' after arguments")?;
+        Ok(args)
+    }
+
+    fn parse_collection_literal(&mut self, span: Span) -> Result<Expr, ParseError> {
+        if self.match_kind(&TokenKind::RBracket) {
+            return Ok(Expr::ArrayLiteral(Vec::new(), span));
+        }
+        if self.match_kind(&TokenKind::Colon) {
+            self.consume(&TokenKind::RBracket, "expected ']' after empty map literal")?;
+            return Ok(Expr::MapLiteral(Vec::new(), span));
+        }
+        let first = self.parse_expression()?;
+        if self.match_kind(&TokenKind::Colon) {
+            let mut entries = Vec::new();
+            let first_value = self.parse_expression()?;
+            entries.push((first, first_value));
+            while self.match_kind(&TokenKind::Comma) {
+                if self.check(&TokenKind::RBracket) {
+                    break;
+                }
+                let key = self.parse_expression()?;
+                self.consume(&TokenKind::Colon, "expected ':' between map key and value")?;
+                let value = self.parse_expression()?;
+                entries.push((key, value));
+            }
+            self.consume(&TokenKind::RBracket, "expected ']' after map literal")?;
+            Ok(Expr::MapLiteral(entries, span))
+        } else {
+            let mut items = vec![first];
+            while self.match_kind(&TokenKind::Comma) {
+                if self.check(&TokenKind::RBracket) {
+                    break;
+                }
+                items.push(self.parse_expression()?);
+            }
+            self.consume(&TokenKind::RBracket, "expected ']' after list literal")?;
+            Ok(Expr::ArrayLiteral(items, span))
         }
     }
 
@@ -411,6 +713,9 @@ impl Parser {
                     TokenKind::Star => BinaryOp::Mul,
                     TokenKind::Slash => BinaryOp::Div,
                     TokenKind::Percent => BinaryOp::Mod,
+                    TokenKind::PlusPercent => BinaryOp::AddWrap,
+                    TokenKind::MinusPercent => BinaryOp::SubWrap,
+                    TokenKind::StarPercent => BinaryOp::MulWrap,
                     TokenKind::EqEq => BinaryOp::Eq,
                     TokenKind::BangEq => BinaryOp::Neq,
                     TokenKind::Lt => BinaryOp::Lt,
@@ -427,8 +732,34 @@ impl Parser {
     fn can_start_expr(&self) -> bool {
         matches!(
             self.peek().kind,
-            TokenKind::Int | TokenKind::Float | TokenKind::True | TokenKind::False | TokenKind::Nil | TokenKind::String |
-            TokenKind::Ident | TokenKind::LParen | TokenKind::Bang | TokenKind::Minus
+            TokenKind::Int
+                | TokenKind::Float
+                | TokenKind::Char
+                | TokenKind::True
+                | TokenKind::False
+                | TokenKind::Nil
+                | TokenKind::String
+                | TokenKind::InterpolatedString
+                | TokenKind::Ident
+                | TokenKind::LParen
+                | TokenKind::LBracket
+                | TokenKind::Bang
+                | TokenKind::Minus
+                | TokenKind::IntType
+                | TokenKind::Int8Type
+                | TokenKind::Int16Type
+                | TokenKind::Int32Type
+                | TokenKind::Int64Type
+                | TokenKind::UIntType
+                | TokenKind::UInt8Type
+                | TokenKind::UInt16Type
+                | TokenKind::UInt32Type
+                | TokenKind::UInt64Type
+                | TokenKind::DoubleType
+                | TokenKind::FloatType
+                | TokenKind::CharType
+                | TokenKind::BoolType
+                | TokenKind::StringType
         )
     }
 
@@ -445,7 +776,6 @@ impl Parser {
     }
 
     fn check(&self, kind: &TokenKind) -> bool { &self.peek().kind == kind }
-    fn check_next(&self, kind: &TokenKind) -> bool { self.tokens.get(self.pos + 1).map(|t| &t.kind) == Some(kind) }
     fn advance(&mut self) -> &Token { if !self.is_at_end() { self.pos += 1; } self.previous() }
     fn is_at_end(&self) -> bool { self.peek().kind == TokenKind::Eof }
     fn peek(&self) -> &Token { &self.tokens[self.pos] }
@@ -459,4 +789,25 @@ impl Parser {
 
 fn span_of(tok: &Token) -> Span {
     Span::new(tok.start, tok.end, tok.line, tok.col)
+}
+
+fn type_keyword_name(kind: &TokenKind) -> Option<&'static str> {
+    match kind {
+        TokenKind::IntType => Some("Int"),
+        TokenKind::Int8Type => Some("Int8"),
+        TokenKind::Int16Type => Some("Int16"),
+        TokenKind::Int32Type => Some("Int32"),
+        TokenKind::Int64Type => Some("Int64"),
+        TokenKind::UIntType => Some("UInt"),
+        TokenKind::UInt8Type => Some("UInt8"),
+        TokenKind::UInt16Type => Some("UInt16"),
+        TokenKind::UInt32Type => Some("UInt32"),
+        TokenKind::UInt64Type => Some("UInt64"),
+        TokenKind::DoubleType => Some("Double"),
+        TokenKind::FloatType => Some("Float"),
+        TokenKind::CharType => Some("Char"),
+        TokenKind::BoolType => Some("Bool"),
+        TokenKind::StringType => Some("String"),
+        _ => None,
+    }
 }

@@ -1,6 +1,14 @@
 use std::fmt;
 use thiserror::Error;
 
+/// A decoded piece of a string literal. Interpolated expressions are kept as
+/// raw source and parsed by the parser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StringSegment {
+    Literal(String),
+    Interp(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
     pub kind: TokenKind,
@@ -9,6 +17,7 @@ pub struct Token {
     pub col: usize,
     pub start: usize,
     pub end: usize,
+    pub segments: Vec<StringSegment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,10 +35,23 @@ pub enum TokenKind {
     Continue,
     Return,
     Show,
+    Alias,
     True,
     False,
     Nil,
     IntType,
+    Int8Type,
+    Int16Type,
+    Int32Type,
+    Int64Type,
+    UIntType,
+    UInt8Type,
+    UInt16Type,
+    UInt32Type,
+    UInt64Type,
+    ListType,
+    MapType,
+    CharType,
     DoubleType,
     FloatType,
     BoolType,
@@ -39,16 +61,21 @@ pub enum TokenKind {
     Ident,
     Int,
     Float,
+    Char,
     String,
+    InterpolatedString,
 
     // symbols
     LParen,
     RParen,
     LBrace,
     RBrace,
+    LBracket,
+    RBracket,
     Comma,
     Colon,
     Semicolon,
+    Dot,
     FatArrow,
     Eq,
     EqEq,
@@ -62,6 +89,9 @@ pub enum TokenKind {
     Star,
     Slash,
     Percent,
+    PlusPercent,
+    MinusPercent,
+    StarPercent,
     Bang,
     Question,
     QuestionQuestion,
@@ -124,21 +154,30 @@ impl<'a> Lexer<'a> {
             b')' => TokenKind::RParen,
             b'{' => TokenKind::LBrace,
             b'}' => TokenKind::RBrace,
+            b'[' => TokenKind::LBracket,
+            b']' => TokenKind::RBracket,
             b',' => TokenKind::Comma,
             b':' => TokenKind::Colon,
             b';' => TokenKind::Semicolon,
-            b'+' => TokenKind::Plus,
-            b'*' => TokenKind::Star,
+            b'+' => {
+                if self.match_byte(b'%') { TokenKind::PlusPercent } else { TokenKind::Plus }
+            }
+            b'*' => {
+                if self.match_byte(b'%') { TokenKind::StarPercent } else { TokenKind::Star }
+            }
             b'%' => TokenKind::Percent,
             b'-' => {
-                if self.match_byte(b'>') {
+                if self.match_byte(b'%') {
+                    TokenKind::MinusPercent
+                } else if self.match_byte(b'>') {
                     return Err(LexError {
                         message: "use '=>' instead of '->' for return types".into(),
                         line,
                         col,
                     });
+                } else {
+                    TokenKind::Minus
                 }
-                TokenKind::Minus
             }
             b'=' => {
                 if self.match_byte(b'=') {
@@ -169,11 +208,7 @@ impl<'a> Lexer<'a> {
                         });
                     }
                 } else {
-                    return Err(LexError {
-                        message: "unexpected '.'; use '..<' or '...' for ranges".into(),
-                        line,
-                        col,
-                    });
+                    TokenKind::Dot
                 }
             }
             b'<' => {
@@ -184,6 +219,7 @@ impl<'a> Lexer<'a> {
             }
             b'/' => TokenKind::Slash,
             b'"' => return self.string(line, col, start),
+            b'\'' => return self.char_literal(line, col, start),
             c if c.is_ascii_digit() => return self.number(line, col, start),
             c if is_ident_start(c) => return self.ident(line, col, start),
             _ => {
@@ -222,13 +258,198 @@ impl<'a> Lexer<'a> {
 
     fn string(&mut self, line: usize, col: usize, start: usize) -> Result<Token, LexError> {
         // Keep the literal as bytes so non-ASCII UTF-8 content is preserved.
-        let mut value = Vec::new();
+        let mut literal = Vec::new();
+        let mut segments = Vec::new();
+        let mut has_interp = false;
         while let Some(&c) = self.peek() {
             if c == b'"' {
                 break;
             }
             if c == b'\n' {
                 return Err(LexError { message: "unterminated string literal".into(), line, col });
+            }
+            if c == b'\\' {
+                self.advance();
+                let esc = self.peek().copied().ok_or_else(|| LexError {
+                    message: "unterminated escape sequence".into(),
+                    line: self.line,
+                    col: self.col,
+                })?;
+                self.advance();
+                match esc {
+                    b'n' => literal.push(b'\n'),
+                    b't' => literal.push(b'\t'),
+                    b'r' => literal.push(b'\r'),
+                    b'0' => literal.push(b'\0'),
+                    b'"' => literal.push(b'"'),
+                    b'\'' => literal.push(b'\''),
+                    b'\\' => literal.push(b'\\'),
+                    b'u' => {
+                        let ch = self.unicode_escape(line, col)?;
+                        let mut buf = [0u8; 4];
+                        literal.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                    _ => {
+                        return Err(LexError {
+                            message: format!("invalid escape '\\{}'", esc as char),
+                            line: self.line,
+                            col: self.col.saturating_sub(1),
+                        });
+                    }
+                }
+            } else if c == b'{' {
+                if self.peek_next() == Some(&b'{') {
+                    self.advance();
+                    self.advance();
+                    literal.push(b'{');
+                } else {
+                    self.advance();
+                    has_interp = true;
+                    if !literal.is_empty() {
+                        let text = String::from_utf8(literal.clone()).map_err(|_| LexError {
+                            message: "string literal is not valid UTF-8".into(),
+                            line,
+                            col,
+                        })?;
+                        segments.push(StringSegment::Literal(text));
+                        literal.clear();
+                    }
+                    let expr = self.interp_expr(line, col)?;
+                    segments.push(StringSegment::Interp(expr));
+                }
+            } else if c == b'}' {
+                if self.peek_next() == Some(&b'}') {
+                    self.advance();
+                    self.advance();
+                } else {
+                    self.advance();
+                }
+                literal.push(b'}');
+            } else {
+                let ch = self.advance();
+                literal.push(ch);
+            }
+        }
+        if self.peek() != Some(&b'"') {
+            return Err(LexError { message: "unterminated string literal".into(), line, col });
+        }
+        self.advance(); // closing quote
+        let end = self.i;
+
+        if has_interp {
+            if !literal.is_empty() {
+                let text = String::from_utf8(literal).map_err(|_| LexError {
+                    message: "string literal is not valid UTF-8".into(),
+                    line,
+                    col,
+                })?;
+                segments.push(StringSegment::Literal(text));
+            }
+            return Ok(Token {
+                kind: TokenKind::InterpolatedString,
+                lexeme: String::new(),
+                line,
+                col,
+                start,
+                end,
+                segments,
+            });
+        }
+
+        let value = String::from_utf8(literal).map_err(|_| LexError {
+            message: "string literal is not valid UTF-8".into(),
+            line,
+            col,
+        })?;
+        Ok(Token {
+            kind: TokenKind::String,
+            lexeme: value,
+            line,
+            col,
+            start,
+            end,
+            segments: Vec::new(),
+        })
+    }
+
+    /// Capture the source of an interpolation expression, starting just after
+    /// the opening `{`. Nested braces and quoted text are skipped so a string
+    /// inside the expression does not end the interpolation early.
+    fn interp_expr(&mut self, line: usize, col: usize) -> Result<String, LexError> {
+        let mut buf = Vec::new();
+        let mut depth = 1usize;
+        while let Some(&c) = self.peek() {
+            if c == b'"' || c == b'\'' {
+                let quote = c;
+                self.advance();
+                buf.push(quote);
+                while let Some(&s) = self.peek() {
+                    self.advance();
+                    buf.push(s);
+                    if s == b'\\' {
+                        if let Some(&e) = self.peek() {
+                            self.advance();
+                            buf.push(e);
+                        }
+                    } else if s == quote {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if c == b'{' {
+                depth += 1;
+                self.advance();
+                buf.push(c);
+                continue;
+            }
+            if c == b'}' {
+                depth -= 1;
+                self.advance();
+                if depth == 0 {
+                    break;
+                }
+                buf.push(c);
+                continue;
+            }
+            self.advance();
+            buf.push(c);
+        }
+        if depth != 0 {
+            return Err(LexError {
+                message: "unterminated string interpolation".into(),
+                line,
+                col,
+            });
+        }
+        let src = String::from_utf8(buf).map_err(|_| LexError {
+            message: "string interpolation is not valid UTF-8".into(),
+            line,
+            col,
+        })?;
+        let trimmed = src.trim();
+        if trimmed.is_empty() {
+            return Err(LexError {
+                message: "empty string interpolation".into(),
+                line,
+                col,
+            });
+        }
+        Ok(trimmed.to_string())
+    }
+
+    fn char_literal(&mut self, line: usize, col: usize, start: usize) -> Result<Token, LexError> {
+        let mut value = Vec::new();
+        while let Some(&c) = self.peek() {
+            if c == b'\'' {
+                break;
+            }
+            if c == b'\n' {
+                return Err(LexError {
+                    message: "unterminated character literal".into(),
+                    line,
+                    col,
+                });
             }
             let ch = self.advance();
             if ch == b'\\' {
@@ -241,8 +462,16 @@ impl<'a> Lexer<'a> {
                 match esc {
                     b'n' => value.push(b'\n'),
                     b't' => value.push(b'\t'),
+                    b'r' => value.push(b'\r'),
+                    b'0' => value.push(b'\0'),
+                    b'\'' => value.push(b'\''),
                     b'"' => value.push(b'"'),
                     b'\\' => value.push(b'\\'),
+                    b'u' => {
+                        let ch = self.unicode_escape(line, col)?;
+                        let mut buf = [0u8; 4];
+                        value.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
                     _ => {
                         return Err(LexError {
                             message: format!("invalid escape '\\{}'", esc as char),
@@ -255,23 +484,85 @@ impl<'a> Lexer<'a> {
                 value.push(ch);
             }
         }
-        if self.peek() != Some(&b'"') {
-            return Err(LexError { message: "unterminated string literal".into(), line, col });
+        if self.peek() != Some(&b'\'') {
+            return Err(LexError {
+                message: "unterminated character literal".into(),
+                line,
+                col,
+            });
         }
-        self.advance(); // closing quote
+        self.advance();
         let end = self.i;
-        let value = String::from_utf8(value).map_err(|_| LexError {
-            message: "string literal is not valid UTF-8".into(),
+        let text = String::from_utf8(value).map_err(|_| LexError {
+            message: "character literal is not valid UTF-8".into(),
             line,
             col,
         })?;
+        let mut chars = text.chars();
+        let ch = chars.next().ok_or_else(|| LexError {
+            message: "empty character literal".into(),
+            line,
+            col,
+        })?;
+        if chars.next().is_some() {
+            return Err(LexError {
+                message: "character literal must contain exactly one character".into(),
+                line,
+                col,
+            });
+        }
         Ok(Token {
-            kind: TokenKind::String,
-            lexeme: value,
+            kind: TokenKind::Char,
+            lexeme: ch.to_string(),
             line,
             col,
             start,
             end,
+            segments: Vec::new(),
+        })
+    }
+
+    fn unicode_escape(&mut self, line: usize, col: usize) -> Result<char, LexError> {
+        if self.peek() != Some(&b'{') {
+            return Err(LexError {
+                message: "expected '{' after '\\u'".into(),
+                line,
+                col,
+            });
+        }
+        self.advance();
+        let mut hex = String::new();
+        while let Some(&c) = self.peek() {
+            if c == b'}' {
+                break;
+            }
+            if !c.is_ascii_hexdigit() {
+                return Err(LexError {
+                    message: "invalid unicode escape".into(),
+                    line,
+                    col,
+                });
+            }
+            hex.push(c as char);
+            self.advance();
+        }
+        if self.peek() != Some(&b'}') {
+            return Err(LexError {
+                message: "unterminated unicode escape".into(),
+                line,
+                col,
+            });
+        }
+        self.advance();
+        let code = u32::from_str_radix(&hex, 16).map_err(|_| LexError {
+            message: "invalid unicode escape".into(),
+            line,
+            col,
+        })?;
+        char::from_u32(code).ok_or_else(|| LexError {
+            message: "invalid unicode scalar value".into(),
+            line,
+            col,
         })
     }
 
@@ -315,10 +606,23 @@ impl<'a> Lexer<'a> {
             "continue" => TokenKind::Continue,
             "return" => TokenKind::Return,
             "show" => TokenKind::Show,
+            "alias" => TokenKind::Alias,
             "true" => TokenKind::True,
             "false" => TokenKind::False,
             "nil" => TokenKind::Nil,
             "Int" => TokenKind::IntType,
+            "Int8" => TokenKind::Int8Type,
+            "Int16" => TokenKind::Int16Type,
+            "Int32" => TokenKind::Int32Type,
+            "Int64" => TokenKind::Int64Type,
+            "UInt" => TokenKind::UIntType,
+            "UInt8" => TokenKind::UInt8Type,
+            "UInt16" => TokenKind::UInt16Type,
+            "UInt32" => TokenKind::UInt32Type,
+            "UInt64" => TokenKind::UInt64Type,
+            "List" => TokenKind::ListType,
+            "Map" => TokenKind::MapType,
+            "Char" => TokenKind::CharType,
             "Double" => TokenKind::DoubleType,
             "Float" => TokenKind::FloatType,
             "Bool" => TokenKind::BoolType,
@@ -329,7 +633,15 @@ impl<'a> Lexer<'a> {
     }
 
     fn make_token(&self, kind: TokenKind, lexeme: &str, line: usize, col: usize, start: usize, end: usize) -> Token {
-        Token { kind, lexeme: lexeme.to_string(), line, col, start, end }
+        Token {
+            kind,
+            lexeme: lexeme.to_string(),
+            line,
+            col,
+            start,
+            end,
+            segments: Vec::new(),
+        }
     }
 
     fn slice(&self, start: usize, end: usize) -> String {

@@ -1,0 +1,46 @@
+alias Edad = Int;
+
+fn doble(n: Int) => Int {
+    return n * 2;
+}
+
+fn main() {
+    // Sized integers and conversions.
+    var a: Int8 = -128;
+    var b: Int8 = 127;
+    show(a);
+    show(b);
+    show(Int8(120) +% Int8(10));
+    show(Int16(1000));
+    show(Int32(-2000));
+    show(Int64(9000000000));
+    show(UInt8(255));
+    show(UInt16(65535));
+    show(UInt32(4000000000));
+    show(UInt64(18000000000));
+
+    // Conversions are constructors.
+    show(Int(3.9));
+    show(Double(7));
+    show(Float(2));
+    show(Int('A'));
+    show(Char(66));
+    show(String('V'));
+
+    // Characters and comparisons.
+    var letra: Char = 'V';
+    show(letra);
+    show(letra == 'V');
+    show(letra != 'X');
+
+    // String interpolation.
+    var nombre: String = "Velo";
+    var edad: Edad = 3;
+    show("Hola, {nombre}! tienes {edad} años.");
+    show("llave literal {{asi}}");
+    show("doble: {doble(21)}");
+
+    // Floating point.
+    show(1.5 + 2.5);
+    show(10.0 / 4.0);
+}

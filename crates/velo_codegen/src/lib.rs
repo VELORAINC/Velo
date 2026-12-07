@@ -55,40 +55,51 @@ impl Codegen {
         writeln!(pre, "target triple = \"x86_64-pc-linux-gnu\"").unwrap();
         writeln!(pre).unwrap();
         writeln!(pre, "%velo_string = type {{ i8*, i64 }}").unwrap();
+        writeln!(pre, "%velo_list = type {{ i8*, i64, i64, i64 }}").unwrap();
+        writeln!(pre, "%velo_map = type {{ i8*, i64, i64, i64 }}").unwrap();
         writeln!(pre).unwrap();
         writeln!(pre, "declare void @velo_show_int(i64)").unwrap();
+        writeln!(pre, "declare void @velo_show_uint(i64)").unwrap();
         writeln!(pre, "declare void @velo_show_double(double)").unwrap();
         writeln!(pre, "declare void @velo_show_float(float)").unwrap();
         writeln!(pre, "declare void @velo_show_bool(i1)").unwrap();
+        writeln!(pre, "declare void @velo_show_char(i32)").unwrap();
         writeln!(pre, "declare void @velo_show_string(%velo_string)").unwrap();
-        writeln!(
-            pre,
-            "declare void @velo_show_optional_int(i1, i64)"
-        )
-        .unwrap();
-        writeln!(
-            pre,
-            "declare void @velo_show_optional_double(i1, double)"
-        )
-        .unwrap();
-        writeln!(
-            pre,
-            "declare void @velo_show_optional_float(i1, float)"
-        )
-        .unwrap();
-        writeln!(
-            pre,
-            "declare void @velo_show_optional_bool(i1, i1)"
-        )
-        .unwrap();
-        writeln!(
-            pre,
-            "declare void @velo_show_optional_string(i1, %velo_string)"
-        )
-        .unwrap();
+        writeln!(pre, "declare void @velo_show_nil()").unwrap();
+        writeln!(pre, "declare void @velo_show_optional_int(i1, i64)").unwrap();
+        writeln!(pre, "declare void @velo_show_optional_double(i1, double)").unwrap();
+        writeln!(pre, "declare void @velo_show_optional_float(i1, float)").unwrap();
+        writeln!(pre, "declare void @velo_show_optional_bool(i1, i1)").unwrap();
+        writeln!(pre, "declare void @velo_show_optional_string(i1, %velo_string)").unwrap();
         writeln!(pre, "declare i1 @velo_string_eq(%velo_string, %velo_string)").unwrap();
         writeln!(pre, "declare void @velo_panic_div_zero()").unwrap();
         writeln!(pre, "declare void @velo_panic_nil_unwrap()").unwrap();
+        writeln!(pre).unwrap();
+        writeln!(pre, "declare %velo_string @velo_string_concat(%velo_string, %velo_string)").unwrap();
+        writeln!(pre, "declare %velo_string @velo_to_string_int(i64)").unwrap();
+        writeln!(pre, "declare %velo_string @velo_to_string_uint(i64)").unwrap();
+        writeln!(pre, "declare %velo_string @velo_to_string_double(double)").unwrap();
+        writeln!(pre, "declare %velo_string @velo_to_string_float(float)").unwrap();
+        writeln!(pre, "declare %velo_string @velo_to_string_bool(i1)").unwrap();
+        writeln!(pre, "declare %velo_string @velo_to_string_char(i32)").unwrap();
+        writeln!(pre, "declare void @velo_list_init(%velo_list*)").unwrap();
+        writeln!(pre, "declare void @velo_list_append(%velo_list*, i8*, i64)").unwrap();
+        writeln!(pre, "declare i8* @velo_list_at(%velo_list*, i64)").unwrap();
+        writeln!(pre, "declare i64 @velo_list_len(%velo_list*)").unwrap();
+        writeln!(pre, "declare void @velo_map_init(%velo_map*)").unwrap();
+        writeln!(
+            pre,
+            "declare void @velo_map_set(%velo_map*, i8*, i8*, i64, i64, i32)"
+        )
+        .unwrap();
+        writeln!(
+            pre,
+            "declare i8* @velo_map_get(%velo_map*, i8*, i64, i64, i32)"
+        )
+        .unwrap();
+        writeln!(pre, "declare i8* @velo_map_entry_key(%velo_map*, i64)").unwrap();
+        writeln!(pre, "declare i8* @velo_map_entry_val(%velo_map*, i64, i64)").unwrap();
+        writeln!(pre, "declare i64 @velo_map_len(%velo_map*)").unwrap();
         writeln!(pre).unwrap();
 
         for (name, value) in &self.str_consts {
@@ -238,6 +249,31 @@ impl Codegen {
                 );
                 Ok(false)
             }
+            TypedStmt::TupleDecl {
+                names,
+                types,
+                init,
+                ..
+            } => {
+                let val = self.emit_expr(init, out)?;
+                let agg_ty = llvm_type(&init.ty);
+                for (i, (name, elem_ty)) in names.iter().zip(types.iter()).enumerate() {
+                    let elem = self.fresh("%tup");
+                    writeln!(out, "  {} = extractvalue {} {}, {}", elem, agg_ty, val, i).unwrap();
+                    let lty = llvm_type(elem_ty);
+                    let ptr = self.fresh("%p");
+                    writeln!(out, "  {} = alloca {}", ptr, lty).unwrap();
+                    writeln!(out, "  store {} {}, {}* {}", lty, elem, lty, ptr).unwrap();
+                    self.declare(
+                        name.clone(),
+                        VarInfo {
+                            ptr,
+                            ty: elem_ty.clone(),
+                        },
+                    );
+                }
+                Ok(false)
+            }
             TypedStmt::Assign { name, value, .. } => {
                 let val = self.emit_expr(value, out)?;
                 let var = self
@@ -245,6 +281,64 @@ impl Codegen {
                     .ok_or_else(|| CodegenError::Message(format!("unknown var {name}")))?;
                 let lty = llvm_type(&var.ty);
                 writeln!(out, "  store {} {}, {}* {}", lty, val, lty, var.ptr).unwrap();
+                Ok(false)
+            }
+            TypedStmt::IndexAssign {
+                base,
+                base_ty,
+                index,
+                value,
+                ..
+            } => {
+                let var = self.lookup(base).ok_or_else(|| {
+                    CodegenError::Message(format!("unknown var {base}"))
+                })?;
+                let idx = self.emit_expr(index, out)?;
+                let val = self.emit_expr(value, out)?;
+                match base_ty {
+                    Type::Array(elem) => {
+                        let elem_ptr = self.fresh("%lsptr");
+                        writeln!(
+                            out,
+                            "  {} = call i8* @velo_list_at(%velo_list* {}, i64 {})",
+                            elem_ptr, var.ptr, idx
+                        )
+                        .unwrap();
+                        let typed = self.fresh("%lelem");
+                        let elty = llvm_type(elem);
+                        writeln!(
+                            out,
+                            "  {} = bitcast i8* {} to {}*",
+                            typed, elem_ptr, elty
+                        )
+                        .unwrap();
+                        writeln!(out, "  store {} {}, {}* {}", elty, val, elty, typed).unwrap();
+                    }
+                    Type::Dictionary(key, val_ty) => {
+                        let key_ptr = self.store_temp_value(key, &idx, out);
+                        let val_ptr = self.store_temp_value(val_ty, &val, out);
+                        let key_size = self.emit_sizeof(key, out);
+                        let val_size = self.emit_sizeof(val_ty, out);
+                        let kind = key_kind(key).ok_or_else(|| {
+                            CodegenError::Message(format!(
+                                "type '{}' is not a valid map key",
+                                key
+                            ))
+                        })?;
+                        writeln!(
+                            out,
+                            "  call void @velo_map_set(%velo_map* {}, i8* {}, i8* {}, i64 {}, i64 {}, i32 {})",
+                            var.ptr, key_ptr, val_ptr, key_size, val_size, kind
+                        )
+                        .unwrap();
+                    }
+                    other => {
+                        return Err(CodegenError::Message(format!(
+                            "type '{}' does not support subscript assignment",
+                            other
+                        )))
+                    }
+                }
                 Ok(false)
             }
             TypedStmt::If {
@@ -399,15 +493,6 @@ impl Codegen {
                 body,
                 ..
             } => {
-                let range = self.emit_expr(iterable, out)?;
-                let range_ty = llvm_type(&iterable.ty);
-                let start = self.fresh("%range_start");
-                writeln!(out, "  {} = extractvalue {} {}, 0", start, range_ty, range)
-                    .unwrap();
-                let end = self.fresh("%range_end");
-                writeln!(out, "  {} = extractvalue {} {}, 1", end, range_ty, range)
-                    .unwrap();
-
                 let id = self.loop_count;
                 self.loop_count += 1;
                 let cond_l = format!("forcond{id}");
@@ -418,7 +503,37 @@ impl Codegen {
                 let lty = llvm_type(ty);
                 let ptr = self.fresh("%forvar");
                 writeln!(out, "  {} = alloca {}", ptr, lty).unwrap();
-                writeln!(out, "  store {} {}, {}* {}", lty, start, lty, ptr).unwrap();
+
+                let is_list = matches!(iterable.ty, Type::Array(_));
+
+                // `current` holds the loop cursor (an integer index in both
+                // cases). For ranges it is the element itself; for lists it is
+                // the position used to fetch the next element.
+                let current_ptr = self.fresh("%forcur_ptr");
+                writeln!(out, "  {} = alloca i64", current_ptr).unwrap();
+
+                let limit = if is_list {
+                    let list = self.emit_expr(iterable, out)?;
+                    let listp = self.fresh("%forlist");
+                    writeln!(out, "  {} = alloca %velo_list", listp).unwrap();
+                    writeln!(out, "  store %velo_list {}, %velo_list* {}", list, listp).unwrap();
+                    writeln!(out, "  store i64 0, i64* {}", current_ptr).unwrap();
+                    Some(listp)
+                } else {
+                    let range = self.emit_expr(iterable, out)?;
+                    let range_ty = llvm_type(&iterable.ty);
+                    let start = self.fresh("%range_start");
+                    writeln!(out, "  {} = extractvalue {} {}, 0", start, range_ty, range)
+                        .unwrap();
+                    let end = self.fresh("%range_end");
+                    writeln!(out, "  {} = extractvalue {} {}, 1", end, range_ty, range)
+                        .unwrap();
+                    writeln!(out, "  store i64 {}, i64* {}", start, current_ptr).unwrap();
+                    let limit_ptr = self.fresh("%forlimit");
+                    writeln!(out, "  {} = alloca i64", limit_ptr).unwrap();
+                    writeln!(out, "  store i64 {}, i64* {}", end, limit_ptr).unwrap();
+                    Some(limit_ptr)
+                };
 
                 self.scopes.push(HashMap::new());
                 self.declare(
@@ -431,15 +546,35 @@ impl Codegen {
 
                 writeln!(out, "  br label %{}", cond_l).unwrap();
                 writeln!(out, "{}:", cond_l).unwrap();
-                let current = self.fresh("%forcur");
-                writeln!(out, "  {} = load {}, {}* {}", current, lty, lty, ptr).unwrap();
+                let current_val = self.fresh("%forcur");
+                writeln!(out, "  {} = load i64, i64* {}", current_val, current_ptr).unwrap();
+                let current = current_val;
                 let in_range = self.fresh("%forin");
-                writeln!(
-                    out,
-                    "  {} = icmp slt {} {}, {}",
-                    in_range, lty, current, end
-                )
-                .unwrap();
+                let limit = limit.unwrap();
+                if is_list {
+                    let len = self.fresh("%forlen");
+                    writeln!(
+                        out,
+                        "  {} = call i64 @velo_list_len(%velo_list* {})",
+                        len, limit
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "  {} = icmp slt i64 {}, {}",
+                        in_range, current, len
+                    )
+                    .unwrap();
+                } else {
+                    let end = self.fresh("%forend");
+                    writeln!(out, "  {} = load i64, i64* {}", end, limit).unwrap();
+                    writeln!(
+                        out,
+                        "  {} = icmp slt i64 {}, {}",
+                        in_range, current, end
+                    )
+                    .unwrap();
+                }
                 writeln!(
                     out,
                     "  br i1 {}, label %{}, label %{}",
@@ -448,6 +583,28 @@ impl Codegen {
                 .unwrap();
 
                 writeln!(out, "{}:", body_l).unwrap();
+                if is_list {
+                    let elem_ty = match &iterable.ty {
+                        Type::Array(elem) => elem.as_ref().clone(),
+                        _ => unreachable!(),
+                    };
+                    let elem_ptr = self.fresh("%forptr");
+                    writeln!(
+                        out,
+                        "  {} = call i8* @velo_list_at(%velo_list* {}, i64 {})",
+                        elem_ptr, limit, current
+                    )
+                    .unwrap();
+                    let typed = self.fresh("%forelem");
+                    let elty = llvm_type(&elem_ty);
+                    writeln!(out, "  {} = bitcast i8* {} to {}*", typed, elem_ptr, elty).unwrap();
+                    let value = self.fresh("%forval");
+                    writeln!(out, "  {} = load {}, {}* {}", value, elty, elty, typed).unwrap();
+                    writeln!(out, "  store {} {}, {}* {}", elty, value, elty, ptr).unwrap();
+                } else {
+                    writeln!(out, "  store i64 {}, i64* {}", current, ptr).unwrap();
+                }
+
                 self.loop_stack
                     .push((end_l.clone(), inc_l.clone()));
                 let body_term = self.emit_block(body, out, ret_ty, is_main);
@@ -459,8 +616,8 @@ impl Codegen {
 
                 writeln!(out, "{}:", inc_l).unwrap();
                 let next = self.fresh("%fornext");
-                writeln!(out, "  {} = add {} {}, 1", next, lty, current).unwrap();
-                writeln!(out, "  store {} {}, {}* {}", lty, next, lty, ptr).unwrap();
+                writeln!(out, "  {} = add i64 {}, 1", next, current).unwrap();
+                writeln!(out, "  store i64 {}, i64* {}", next, current_ptr).unwrap();
                 writeln!(out, "  br label %{}", cond_l).unwrap();
 
                 writeln!(out, "{}:", end_l).unwrap();
@@ -515,68 +672,717 @@ impl Codegen {
     }
 
     fn emit_show(&mut self, ty: &Type, val: &str, out: &mut String) -> Result<(), CodegenError> {
+        let text = self.emit_format_value(ty, val, out)?;
+        writeln!(
+            out,
+            "  call void @velo_show_string(%velo_string {})",
+            text
+        )
+        .unwrap();
+        Ok(())
+    }
+
+    /// Convert a value of any printable type into a `%velo_string` SSA value.
+    fn emit_format_value(
+        &mut self,
+        ty: &Type,
+        val: &str,
+        out: &mut String,
+    ) -> Result<String, CodegenError> {
         match ty {
-            Type::Int => {
-                writeln!(out, "  call void @velo_show_int(i64 {})", val).unwrap();
+            Type::String => Ok(val.to_string()),
+            Type::Bool => {
+                let dst = self.fresh("%fs");
+                writeln!(out, "  {} = call %velo_string @velo_to_string_bool(i1 {})", dst, val)
+                    .unwrap();
+                Ok(dst)
+            }
+            Type::Character => {
+                let dst = self.fresh("%fs");
+                writeln!(
+                    out,
+                    "  {} = call %velo_string @velo_to_string_char(i32 {})",
+                    dst, val
+                )
+                .unwrap();
+                Ok(dst)
             }
             Type::Double => {
-                writeln!(out, "  call void @velo_show_double(double {})", val).unwrap();
+                let dst = self.fresh("%fs");
+                writeln!(
+                    out,
+                    "  {} = call %velo_string @velo_to_string_double(double {})",
+                    dst, val
+                )
+                .unwrap();
+                Ok(dst)
             }
             Type::Float => {
-                writeln!(out, "  call void @velo_show_float(float {})", val).unwrap();
+                let dst = self.fresh("%fs");
+                writeln!(
+                    out,
+                    "  {} = call %velo_string @velo_to_string_float(float {})",
+                    dst, val
+                )
+                .unwrap();
+                Ok(dst)
             }
-            Type::Bool => {
-                writeln!(out, "  call void @velo_show_bool(i1 {})", val).unwrap();
-            }
-            Type::String => {
-                writeln!(out, "  call void @velo_show_string(%velo_string {})", val).unwrap();
-            }
-            Type::Optional(_) => {
-                let lty = llvm_type(ty);
-                let has = self.fresh("%has");
-                writeln!(out, "  {} = extractvalue {} {}, 0", has, lty, val).unwrap();
-                let payload = self.fresh("%val");
-                writeln!(out, "  {} = extractvalue {} {}, 1", payload, lty, val).unwrap();
-                let inner = ty.unwrapped().unwrap();
-                let fn_name = match inner {
-                    Type::Int => "velo_show_optional_int",
-                    Type::Double => "velo_show_optional_double",
-                    Type::Float => "velo_show_optional_float",
-                    Type::Bool => "velo_show_optional_bool",
-                    Type::String => "velo_show_optional_string",
-                    _ => {
-                        return Err(CodegenError::Message(format!(
-                            "show() does not support type '{}'",
-                            ty
-                        )));
-                    }
+            other if other.is_integer() => {
+                let (bits, signed) = other.integer_info().unwrap();
+                let lty = llvm_type(other);
+                let wide = if bits < 64 {
+                    let dst = self.fresh("%fx");
+                    let inst = if signed { "sext" } else { "zext" };
+                    writeln!(out, "  {} = {} {} {} to i64", dst, inst, lty, val).unwrap();
+                    dst
+                } else {
+                    val.to_string()
+                };
+                let dst = self.fresh("%fs");
+                let fname = if signed {
+                    "velo_to_string_int"
+                } else {
+                    "velo_to_string_uint"
                 };
                 writeln!(
                     out,
-                    "  call void @{}(i1 {}, {} {})",
-                    fn_name,
-                    has,
-                    llvm_type(inner),
-                    payload
+                    "  {} = call %velo_string @{}(i64 {})",
+                    dst, fname, wide
                 )
                 .unwrap();
+                Ok(dst)
             }
-            _ => {
-                return Err(CodegenError::Message(format!(
-                    "show() does not support type '{}'",
-                    ty
-                )));
+            Type::Optional(inner) => {
+                let agg = llvm_type(ty);
+                let has = self.fresh("%has");
+                writeln!(out, "  {} = extractvalue {} {}, 0", has, agg, val).unwrap();
+                let payload = self.fresh("%val");
+                writeln!(out, "  {} = extractvalue {} {}, 1", payload, agg, val).unwrap();
+
+                let id = self.if_count;
+                self.if_count += 1;
+                let some_l = format!("fmtsome{id}");
+                let none_l = format!("fmtnone{id}");
+                let end_l = format!("fmtend{id}");
+                let slot = self.fresh("%fmtslot");
+                writeln!(out, "  {} = alloca %velo_string", slot).unwrap();
+                writeln!(
+                    out,
+                    "  br i1 {}, label %{}, label %{}",
+                    has, some_l, none_l
+                )
+                .unwrap();
+                writeln!(out, "{}:", some_l).unwrap();
+                let some_val = self.emit_format_value(inner, &payload, out)?;
+                writeln!(
+                    out,
+                    "  store %velo_string {}, %velo_string* {}",
+                    some_val, slot
+                )
+                .unwrap();
+                writeln!(out, "  br label %{}", end_l).unwrap();
+                writeln!(out, "{}:", none_l).unwrap();
+                let none_val = self.emit_string_const("nil", out)?;
+                writeln!(
+                    out,
+                    "  store %velo_string {}, %velo_string* {}",
+                    none_val, slot
+                )
+                .unwrap();
+                writeln!(out, "  br label %{}", end_l).unwrap();
+                writeln!(out, "{}:", end_l).unwrap();
+                let dst = self.fresh("%fmtopt");
+                writeln!(
+                    out,
+                    "  {} = load %velo_string, %velo_string* {}",
+                    dst, slot
+                )
+                .unwrap();
+                Ok(dst)
             }
+            Type::Tuple(items) => {
+                let mut acc = self.emit_string_const("(", out)?;
+                for (i, item) in items.iter().enumerate() {
+                    let agg = llvm_type(ty);
+                    let elem = self.fresh("%tup");
+                    writeln!(out, "  {} = extractvalue {} {}, {}", elem, agg, val, i).unwrap();
+                    if i > 0 {
+                        let sep = self.emit_string_const(", ", out)?;
+                        acc = self.emit_concat(&acc, &sep, out);
+                    }
+                    let text = self.emit_format_value(item, &elem, out)?;
+                    acc = self.emit_concat(&acc, &text, out);
+                }
+                let close = self.emit_string_const(")", out)?;
+                Ok(self.emit_concat(&acc, &close, out))
+            }
+            Type::Array(elem) => self.emit_format_list(elem, val, out),
+            Type::Dictionary(key, value) => self.emit_format_map(key, value, val, out),
+            _ => Err(CodegenError::Message(format!(
+                "show() does not support type '{}'",
+                ty
+            ))),
         }
-        Ok(())
+    }
+
+    fn emit_concat(&mut self, a: &str, b: &str, out: &mut String) -> String {
+        let dst = self.fresh("%cat");
+        writeln!(
+            out,
+            "  {} = call %velo_string @velo_string_concat(%velo_string {}, %velo_string {})",
+            dst, a, b
+        )
+        .unwrap();
+        dst
+    }
+
+    fn emit_format_list(
+        &mut self,
+        elem: &Type,
+        val: &str,
+        out: &mut String,
+    ) -> Result<String, CodegenError> {
+        let listp = self.fresh("%fmtlist");
+        writeln!(out, "  {} = alloca %velo_list", listp).unwrap();
+        writeln!(out, "  store %velo_list {}, %velo_list* {}", val, listp).unwrap();
+        let acc = self.fresh("%fmtacc");
+        writeln!(out, "  {} = alloca %velo_string", acc).unwrap();
+        let open = self.emit_string_const("[", out)?;
+        writeln!(out, "  store %velo_string {}, %velo_string* {}", open, acc).unwrap();
+        let idx = self.fresh("%fmtidx");
+        writeln!(out, "  {} = alloca i64", idx).unwrap();
+        writeln!(out, "  store i64 0, i64* {}", idx).unwrap();
+
+        let id = self.loop_count;
+        self.loop_count += 1;
+        let cond_l = format!("fmtlistcond{id}");
+        let body_l = format!("fmtlistbody{id}");
+        let end_l = format!("fmtlistend{id}");
+        writeln!(out, "  br label %{}", cond_l).unwrap();
+        writeln!(out, "{}:", cond_l).unwrap();
+        let i = self.fresh("%fmti");
+        writeln!(out, "  {} = load i64, i64* {}", i, idx).unwrap();
+        let len = self.fresh("%fmtlen");
+        writeln!(out, "  {} = call i64 @velo_list_len(%velo_list* {})", len, listp).unwrap();
+        let in_range = self.fresh("%fmtin");
+        writeln!(out, "  {} = icmp slt i64 {}, {}", in_range, i, len).unwrap();
+        writeln!(
+            out,
+            "  br i1 {}, label %{}, label %{}",
+            in_range, body_l, end_l
+        )
+        .unwrap();
+
+        writeln!(out, "{}:", body_l).unwrap();
+        let not_first = self.fresh("%fmtnotfirst");
+        writeln!(out, "  {} = icmp ne i64 {}, 0", not_first, i).unwrap();
+        let sep_l = format!("fmtlistsep{id}");
+        let elem_l = format!("fmtlistelem{id}");
+        writeln!(
+            out,
+            "  br i1 {}, label %{}, label %{}",
+            not_first, sep_l, elem_l
+        )
+        .unwrap();
+        writeln!(out, "{}:", sep_l).unwrap();
+        let sep = self.emit_string_const(", ", out)?;
+        let acc_v = self.fresh("%fmtaccv");
+        writeln!(out, "  {} = load %velo_string, %velo_string* {}", acc_v, acc).unwrap();
+        let joined = self.emit_concat(&acc_v, &sep, out);
+        writeln!(out, "  store %velo_string {}, %velo_string* {}", joined, acc).unwrap();
+        writeln!(out, "  br label %{}", elem_l).unwrap();
+
+        writeln!(out, "{}:", elem_l).unwrap();
+        let elem_ptr = self.fresh("%fmtelemptr");
+        writeln!(
+            out,
+            "  {} = call i8* @velo_list_at(%velo_list* {}, i64 {})",
+            elem_ptr, listp, i
+        )
+        .unwrap();
+        let typed = self.fresh("%fmtelem");
+        let elty = llvm_type(elem);
+        writeln!(out, "  {} = bitcast i8* {} to {}*", typed, elem_ptr, elty).unwrap();
+        let elem_val = self.fresh("%fmtelemv");
+        writeln!(out, "  {} = load {}, {}* {}", elem_val, elty, elty, typed).unwrap();
+        let text = self.emit_format_value(elem, &elem_val, out)?;
+        let acc_v2 = self.fresh("%fmtaccv");
+        writeln!(out, "  {} = load %velo_string, %velo_string* {}", acc_v2, acc).unwrap();
+        let joined2 = self.emit_concat(&acc_v2, &text, out);
+        writeln!(out, "  store %velo_string {}, %velo_string* {}", joined2, acc).unwrap();
+        let next = self.fresh("%fmtnext");
+        writeln!(out, "  {} = add i64 {}, 1", next, i).unwrap();
+        writeln!(out, "  store i64 {}, i64* {}", next, idx).unwrap();
+        writeln!(out, "  br label %{}", cond_l).unwrap();
+
+        writeln!(out, "{}:", end_l).unwrap();
+        let acc_final = self.fresh("%fmtaccfinal");
+        writeln!(
+            out,
+            "  {} = load %velo_string, %velo_string* {}",
+            acc_final, acc
+        )
+        .unwrap();
+        let close = self.emit_string_const("]", out)?;
+        Ok(self.emit_concat(&acc_final, &close, out))
+    }
+
+    fn emit_format_map(
+        &mut self,
+        key_ty: &Type,
+        val_ty: &Type,
+        val: &str,
+        out: &mut String,
+    ) -> Result<String, CodegenError> {
+        let mapp = self.fresh("%fmtmap");
+        writeln!(out, "  {} = alloca %velo_map", mapp).unwrap();
+        writeln!(out, "  store %velo_map {}, %velo_map* {}", val, mapp).unwrap();
+        let acc = self.fresh("%fmtacc");
+        writeln!(out, "  {} = alloca %velo_string", acc).unwrap();
+        let open = self.emit_string_const("[", out)?;
+        writeln!(out, "  store %velo_string {}, %velo_string* {}", open, acc).unwrap();
+        let idx = self.fresh("%fmtidx");
+        writeln!(out, "  {} = alloca i64", idx).unwrap();
+        writeln!(out, "  store i64 0, i64* {}", idx).unwrap();
+        let key_size = self.emit_sizeof(key_ty, out);
+
+        let id = self.loop_count;
+        self.loop_count += 1;
+        let cond_l = format!("fmtmapcond{id}");
+        let body_l = format!("fmtmapbody{id}");
+        let end_l = format!("fmtmapend{id}");
+        writeln!(out, "  br label %{}", cond_l).unwrap();
+        writeln!(out, "{}:", cond_l).unwrap();
+        let i = self.fresh("%fmti");
+        writeln!(out, "  {} = load i64, i64* {}", i, idx).unwrap();
+        let len = self.fresh("%fmtlen");
+        writeln!(out, "  {} = call i64 @velo_map_len(%velo_map* {})", len, mapp).unwrap();
+        let in_range = self.fresh("%fmtin");
+        writeln!(out, "  {} = icmp slt i64 {}, {}", in_range, i, len).unwrap();
+        writeln!(
+            out,
+            "  br i1 {}, label %{}, label %{}",
+            in_range, body_l, end_l
+        )
+        .unwrap();
+
+        writeln!(out, "{}:", body_l).unwrap();
+        let not_first = self.fresh("%fmtnotfirst");
+        writeln!(out, "  {} = icmp ne i64 {}, 0", not_first, i).unwrap();
+        let sep_l = format!("fmtmapsep{id}");
+        let elem_l = format!("fmtmapelem{id}");
+        writeln!(
+            out,
+            "  br i1 {}, label %{}, label %{}",
+            not_first, sep_l, elem_l
+        )
+        .unwrap();
+        writeln!(out, "{}:", sep_l).unwrap();
+        let sep = self.emit_string_const(", ", out)?;
+        let acc_v = self.fresh("%fmtaccv");
+        writeln!(out, "  {} = load %velo_string, %velo_string* {}", acc_v, acc).unwrap();
+        let joined = self.emit_concat(&acc_v, &sep, out);
+        writeln!(out, "  store %velo_string {}, %velo_string* {}", joined, acc).unwrap();
+        writeln!(out, "  br label %{}", elem_l).unwrap();
+
+        writeln!(out, "{}:", elem_l).unwrap();
+        let key_ptr = self.fresh("%fmtkeyptr");
+        writeln!(
+            out,
+            "  {} = call i8* @velo_map_entry_key(%velo_map* {}, i64 {})",
+            key_ptr, mapp, i
+        )
+        .unwrap();
+        let key_typed = self.fresh("%fmtkey");
+        let key_lty = llvm_type(key_ty);
+        writeln!(
+            out,
+            "  {} = bitcast i8* {} to {}*",
+            key_typed, key_ptr, key_lty
+        )
+        .unwrap();
+        let key_val = self.fresh("%fmtkeyv");
+        writeln!(
+            out,
+            "  {} = load {}, {}* {}",
+            key_val, key_lty, key_lty, key_typed
+        )
+        .unwrap();
+        let key_text = self.emit_format_value(key_ty, &key_val, out)?;
+        let acc_k = self.fresh("%fmtacck");
+        writeln!(out, "  {} = load %velo_string, %velo_string* {}", acc_k, acc).unwrap();
+        let joined_k = self.emit_concat(&acc_k, &key_text, out);
+        writeln!(out, "  store %velo_string {}, %velo_string* {}", joined_k, acc).unwrap();
+        let colon = self.emit_string_const(": ", out)?;
+        let acc_c = self.fresh("%fmtaccc");
+        writeln!(out, "  {} = load %velo_string, %velo_string* {}", acc_c, acc).unwrap();
+        let joined_c = self.emit_concat(&acc_c, &colon, out);
+        writeln!(out, "  store %velo_string {}, %velo_string* {}", joined_c, acc).unwrap();
+
+        let val_ptr = self.fresh("%fmtvalptr");
+        writeln!(
+            out,
+            "  {} = call i8* @velo_map_entry_val(%velo_map* {}, i64 {}, i64 {})",
+            val_ptr, mapp, i, key_size
+        )
+        .unwrap();
+        let val_typed = self.fresh("%fmtval");
+        let val_lty = llvm_type(val_ty);
+        writeln!(
+            out,
+            "  {} = bitcast i8* {} to {}*",
+            val_typed, val_ptr, val_lty
+        )
+        .unwrap();
+        let entry_val = self.fresh("%fmtvalv");
+        writeln!(
+            out,
+            "  {} = load {}, {}* {}",
+            entry_val, val_lty, val_lty, val_typed
+        )
+        .unwrap();
+        let val_text = self.emit_format_value(val_ty, &entry_val, out)?;
+        let acc_vv = self.fresh("%fmtaccvv");
+        writeln!(out, "  {} = load %velo_string, %velo_string* {}", acc_vv, acc).unwrap();
+        let joined_v = self.emit_concat(&acc_vv, &val_text, out);
+        writeln!(out, "  store %velo_string {}, %velo_string* {}", joined_v, acc).unwrap();
+        let next = self.fresh("%fmtnext");
+        writeln!(out, "  {} = add i64 {}, 1", next, i).unwrap();
+        writeln!(out, "  store i64 {}, i64* {}", next, idx).unwrap();
+        writeln!(out, "  br label %{}", cond_l).unwrap();
+
+        writeln!(out, "{}:", end_l).unwrap();
+        let acc_final = self.fresh("%fmtaccfinal");
+        writeln!(
+            out,
+            "  {} = load %velo_string, %velo_string* {}",
+            acc_final, acc
+        )
+        .unwrap();
+        let close = self.emit_string_const("]", out)?;
+        Ok(self.emit_concat(&acc_final, &close, out))
+    }
+
+    fn store_temp_value(&mut self, ty: &Type, val: &str, out: &mut String) -> String {
+        let lty = llvm_type(ty);
+        let ptr = self.fresh("%tmp");
+        writeln!(out, "  {} = alloca {}", ptr, lty).unwrap();
+        writeln!(out, "  store {} {}, {}* {}", lty, val, lty, ptr).unwrap();
+        ptr
+    }
+
+    fn emit_sizeof(&mut self, ty: &Type, out: &mut String) -> String {
+        let lty = llvm_type(ty);
+        let gep = self.fresh("%szp");
+        writeln!(out, "  {} = getelementptr {}, {}* null, i64 1", gep, lty, lty).unwrap();
+        let sz = self.fresh("%sz");
+        writeln!(out, "  {} = ptrtoint {}* {} to i64", sz, lty, gep).unwrap();
+        sz
     }
 
     fn emit_expr(&mut self, expr: &TypedExpr, out: &mut String) -> Result<String, CodegenError> {
         match &expr.kind {
             TypedExprKind::Int(v) => Ok(v.to_string()),
             TypedExprKind::Float(v) => Ok(format_float_const(*v)),
+            TypedExprKind::Char(v) => Ok((*v as u32).to_string()),
             TypedExprKind::Bool(v) => Ok(if *v { "1".into() } else { "0".into() }),
             TypedExprKind::String(s) => self.emit_string_const(s, out),
+            TypedExprKind::Interpolation(parts) => {
+                let mut acc = self.emit_string_const("", out)?;
+                for part in parts {
+                    let text = match part {
+                        TypedInterpPart::Literal(text) => self.emit_string_const(text, out)?,
+                        TypedInterpPart::Expr(e) => {
+                            let value = self.emit_expr(e, out)?;
+                            self.emit_format_value(&e.ty, &value, out)?
+                        }
+                    };
+                    acc = self.emit_concat(&acc, &text, out);
+                }
+                Ok(acc)
+            }
+            TypedExprKind::Tuple(items) => {
+                let agg = llvm_type(&expr.ty);
+                let mut cur = "undef".to_string();
+                for (i, item) in items.iter().enumerate() {
+                    let value = self.emit_expr(item, out)?;
+                    let next = self.fresh("%tuple");
+                    writeln!(
+                        out,
+                        "  {} = insertvalue {} {}, {} {}, {}",
+                        next,
+                        agg,
+                        cur,
+                        llvm_type(&item.ty),
+                        value,
+                        i
+                    )
+                    .unwrap();
+                    cur = next;
+                }
+                Ok(cur)
+            }
+            TypedExprKind::ArrayLiteral(items) => {
+                let listp = self.fresh("%list");
+                writeln!(out, "  {} = alloca %velo_list", listp).unwrap();
+                writeln!(out, "  call void @velo_list_init(%velo_list* {})", listp).unwrap();
+                for item in items {
+                    let value = self.emit_expr(item, out)?;
+                    let slot = self.store_temp_value(&item.ty, &value, out);
+                    let bytes = self.fresh("%listbytes");
+                    writeln!(out, "  {} = bitcast {}* {} to i8*", bytes, llvm_type(&item.ty), slot)
+                        .unwrap();
+                    let size = self.emit_sizeof(&item.ty, out);
+                    writeln!(
+                        out,
+                        "  call void @velo_list_append(%velo_list* {}, i8* {}, i64 {})",
+                        listp, bytes, size
+                    )
+                    .unwrap();
+                }
+                let dst = self.fresh("%listv");
+                writeln!(out, "  {} = load %velo_list, %velo_list* {}", dst, listp).unwrap();
+                Ok(dst)
+            }
+            TypedExprKind::MapLiteral(entries) => {
+                let mapp = self.fresh("%map");
+                writeln!(out, "  {} = alloca %velo_map", mapp).unwrap();
+                writeln!(out, "  call void @velo_map_init(%velo_map* {})", mapp).unwrap();
+                for (key, value) in entries {
+                    let key_val = self.emit_expr(key, out)?;
+                    let val_val = self.emit_expr(value, out)?;
+                    let key_slot = self.store_temp_value(&key.ty, &key_val, out);
+                    let val_slot = self.store_temp_value(&value.ty, &val_val, out);
+                    let key_bytes = self.fresh("%keybytes");
+                    writeln!(
+                        out,
+                        "  {} = bitcast {}* {} to i8*",
+                        key_bytes,
+                        llvm_type(&key.ty),
+                        key_slot
+                    )
+                    .unwrap();
+                    let val_bytes = self.fresh("%valbytes");
+                    writeln!(
+                        out,
+                        "  {} = bitcast {}* {} to i8*",
+                        val_bytes,
+                        llvm_type(&value.ty),
+                        val_slot
+                    )
+                    .unwrap();
+                    let key_size = self.emit_sizeof(&key.ty, out);
+                    let val_size = self.emit_sizeof(&value.ty, out);
+                    let kind = key_kind(&key.ty).ok_or_else(|| {
+                        CodegenError::Message(format!(
+                            "type '{}' is not a valid map key",
+                            key.ty
+                        ))
+                    })?;
+                    writeln!(
+                        out,
+                        "  call void @velo_map_set(%velo_map* {}, i8* {}, i8* {}, i64 {}, i64 {}, i32 {})",
+                        mapp, key_bytes, val_bytes, key_size, val_size, kind
+                    )
+                    .unwrap();
+                }
+                let dst = self.fresh("%mapv");
+                writeln!(out, "  {} = load %velo_map, %velo_map* {}", dst, mapp).unwrap();
+                Ok(dst)
+            }
+            TypedExprKind::TupleIndex { base, index } => {
+                let value = self.emit_expr(base, out)?;
+                let dst = self.fresh("%tupidx");
+                writeln!(
+                    out,
+                    "  {} = extractvalue {} {}, {}",
+                    dst,
+                    llvm_type(&base.ty),
+                    value,
+                    index
+                )
+                .unwrap();
+                Ok(dst)
+            }
+            TypedExprKind::Subscript { base, index } => {
+                let base_val = self.emit_expr(base, out)?;
+                let index_val = self.emit_expr(index, out)?;
+                match &base.ty {
+                    Type::Array(elem) => {
+                        let listp = self.store_temp_value(&base.ty, &base_val, out);
+                        let elem_ptr = self.fresh("%subptr");
+                        writeln!(
+                            out,
+                            "  {} = call i8* @velo_list_at(%velo_list* {}, i64 {})",
+                            elem_ptr, listp, index_val
+                        )
+                        .unwrap();
+                        let typed = self.fresh("%subelem");
+                        let elty = llvm_type(elem);
+                        writeln!(out, "  {} = bitcast i8* {} to {}*", typed, elem_ptr, elty)
+                            .unwrap();
+                        let dst = self.fresh("%subval");
+                        writeln!(out, "  {} = load {}, {}* {}", dst, elty, elty, typed).unwrap();
+                        Ok(dst)
+                    }
+                    Type::Dictionary(key, value_ty) => {
+                        let mapp = self.store_temp_value(&base.ty, &base_val, out);
+                        let key_slot = self.store_temp_value(key, &index_val, out);
+                        let key_bytes = self.fresh("%subkey");
+                        writeln!(
+                            out,
+                            "  {} = bitcast {}* {} to i8*",
+                            key_bytes,
+                            llvm_type(key),
+                            key_slot
+                        )
+                        .unwrap();
+                        let key_size = self.emit_sizeof(key, out);
+                        let val_size = self.emit_sizeof(value_ty, out);
+                        let kind = key_kind(key).ok_or_else(|| {
+                            CodegenError::Message(format!(
+                                "type '{}' is not a valid map key",
+                                key
+                            ))
+                        })?;
+                        let found = self.fresh("%mapfind");
+                        writeln!(
+                            out,
+                            "  {} = call i8* @velo_map_get(%velo_map* {}, i8* {}, i64 {}, i64 {}, i32 {})",
+                            found, mapp, key_bytes, key_size, val_size, kind
+                        )
+                        .unwrap();
+                        let opt_ty = llvm_type(&expr.ty);
+                        let is_null = self.fresh("%mapnull");
+                        writeln!(out, "  {} = icmp eq i8* {}, null", is_null, found).unwrap();
+                        let id = self.if_count;
+                        self.if_count += 1;
+                        let some_l = format!("mapsome{id}");
+                        let none_l = format!("mapnone{id}");
+                        let end_l = format!("mapend{id}");
+                        writeln!(
+                            out,
+                            "  br i1 {}, label %{}, label %{}",
+                            is_null, none_l, some_l
+                        )
+                        .unwrap();
+                        writeln!(out, "{}:", some_l).unwrap();
+                        let typed = self.fresh("%mapval");
+                        let vty = llvm_type(value_ty);
+                        writeln!(out, "  {} = bitcast i8* {} to {}*", typed, found, vty).unwrap();
+                        let value = self.fresh("%mapvalv");
+                        writeln!(out, "  {} = load {}, {}* {}", value, vty, vty, typed).unwrap();
+                        let opt1 = self.fresh("%opt");
+                        writeln!(
+                            out,
+                            "  {} = insertvalue {} undef, {} {}, 1",
+                            opt1, opt_ty, vty, value
+                        )
+                        .unwrap();
+                        let opt2 = self.fresh("%opt");
+                        writeln!(
+                            out,
+                            "  {} = insertvalue {} {}, i1 1, 0",
+                            opt2, opt_ty, opt1
+                        )
+                        .unwrap();
+                        writeln!(out, "  br label %{}", end_l).unwrap();
+                        writeln!(out, "{}:", none_l).unwrap();
+                        writeln!(out, "  br label %{}", end_l).unwrap();
+                        writeln!(out, "{}:", end_l).unwrap();
+                        let dst = self.fresh("%mapopt");
+                        writeln!(
+                            out,
+                            "  {} = phi {} [ {}, %{} ], [ zeroinitializer, %{} ]",
+                            dst, opt_ty, opt2, some_l, none_l
+                        )
+                        .unwrap();
+                        Ok(dst)
+                    }
+                    other => Err(CodegenError::Message(format!(
+                        "type '{}' does not support subscripting",
+                        other
+                    ))),
+                }
+            }
+            TypedExprKind::Convert(inner) => {
+                let value = self.emit_expr(inner, out)?;
+                self.emit_convert(&inner.ty, &expr.ty, &value, out)
+            }
+            TypedExprKind::Count(value) => {
+                let val = self.emit_expr(value, out)?;
+                match &value.ty {
+                    Type::Array(_) => {
+                        let p = self.store_temp_value(&value.ty, &val, out);
+                        let dst = self.fresh("%count");
+                        writeln!(out, "  {} = call i64 @velo_list_len(%velo_list* {})", dst, p)
+                            .unwrap();
+                        Ok(dst)
+                    }
+                    Type::Dictionary(_, _) => {
+                        let p = self.store_temp_value(&value.ty, &val, out);
+                        let dst = self.fresh("%count");
+                        writeln!(out, "  {} = call i64 @velo_map_len(%velo_map* {})", dst, p)
+                            .unwrap();
+                        Ok(dst)
+                    }
+                    Type::String => {
+                        let dst = self.fresh("%count");
+                        writeln!(
+                            out,
+                            "  {} = extractvalue %velo_string {}, 1",
+                            dst, val
+                        )
+                        .unwrap();
+                        Ok(dst)
+                    }
+                    other => Err(CodegenError::Message(format!(
+                        "'count' does not support type '{}'",
+                        other
+                    ))),
+                }
+            }
+            TypedExprKind::Append { list, value } => {
+                let list_name = match &list.kind {
+                    TypedExprKind::Ident(name) => name.clone(),
+                    _ => {
+                        return Err(CodegenError::Message(
+                            "'append' target must be a variable".into(),
+                        ))
+                    }
+                };
+                let var = self.lookup(&list_name).ok_or_else(|| {
+                    CodegenError::Message(format!("unknown var {list_name}"))
+                })?;
+                let elem_ty = match &list.ty {
+                    Type::Array(elem) => elem.as_ref().clone(),
+                    other => {
+                        return Err(CodegenError::Message(format!(
+                            "'append' requires a List, found '{}'",
+                            other
+                        )))
+                    }
+                };
+                let value_val = self.emit_expr(value, out)?;
+                let slot = self.store_temp_value(&elem_ty, &value_val, out);
+                let bytes = self.fresh("%appendbytes");
+                writeln!(
+                    out,
+                    "  {} = bitcast {}* {} to i8*",
+                    bytes,
+                    llvm_type(&elem_ty),
+                    slot
+                )
+                .unwrap();
+                let size = self.emit_sizeof(&elem_ty, out);
+                writeln!(
+                    out,
+                    "  call void @velo_list_append(%velo_list* {}, i8* {}, i64 {})",
+                    var.ptr, bytes, size
+                )
+                .unwrap();
+                Ok("0".into())
+            }
             TypedExprKind::Nil => Ok("zeroinitializer".into()),
             TypedExprKind::Ident(name) => {
                 let var = self
@@ -596,8 +1402,9 @@ impl Codegen {
                         writeln!(out, "  {} = xor i1 {}, 1", dst, val).unwrap();
                     }
                     UnaryOp::Neg => match &inner.ty {
-                        Type::Int => {
-                            writeln!(out, "  {} = sub i64 0, {}", dst, val).unwrap();
+                        t if t.is_integer() => {
+                            let lty = llvm_type(t);
+                            writeln!(out, "  {} = sub {} 0, {}", dst, lty, val).unwrap();
                         }
                         Type::Double => {
                             writeln!(out, "  {} = fneg double {}", dst, val).unwrap();
@@ -741,22 +1548,36 @@ impl Codegen {
         let operand_ty = &left.ty;
         let _ = result_ty;
         match op {
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::AddWrap
+            | BinaryOp::SubWrap
+            | BinaryOp::MulWrap => {
                 let dst = self.fresh("%b");
                 match operand_ty {
-                    Type::Int => {
+                    Type::String => {
+                        writeln!(
+                            out,
+                            "  {} = call %velo_string @velo_string_concat(%velo_string {}, %velo_string {})",
+                            dst, l, r
+                        )
+                        .unwrap();
+                    }
+                    t if t.is_integer() => {
+                        let lty = llvm_type(t);
                         let inst = match op {
-                            BinaryOp::Add => "add",
-                            BinaryOp::Sub => "sub",
+                            BinaryOp::Add | BinaryOp::AddWrap => "add",
+                            BinaryOp::Sub | BinaryOp::SubWrap => "sub",
                             _ => "mul",
                         };
-                        writeln!(out, "  {} = {} i64 {}, {}", dst, inst, l, r).unwrap();
+                        writeln!(out, "  {} = {} {} {}, {}", dst, inst, lty, l, r).unwrap();
                     }
                     Type::Double | Type::Float => {
                         let lty = llvm_type(operand_ty);
                         let inst = match op {
-                            BinaryOp::Add => "fadd",
-                            BinaryOp::Sub => "fsub",
+                            BinaryOp::Add | BinaryOp::AddWrap => "fadd",
+                            BinaryOp::Sub | BinaryOp::SubWrap => "fsub",
                             _ => "fmul",
                         };
                         writeln!(out, "  {} = {} {} {}, {}", dst, inst, lty, l, r).unwrap();
@@ -771,13 +1592,15 @@ impl Codegen {
                 Ok(dst)
             }
             BinaryOp::Div | BinaryOp::Mod => match operand_ty {
-                Type::Int => {
+                t if t.is_integer() => {
+                    let lty = llvm_type(t);
+                    let (_, signed) = t.integer_info().unwrap();
                     let id = self.loop_count;
                     self.loop_count += 1;
                     let ok_l = format!("divok{id}");
                     let bad_l = format!("divzero{id}");
                     let iszero = self.fresh("%dz");
-                    writeln!(out, "  {} = icmp eq i64 {}, 0", iszero, r).unwrap();
+                    writeln!(out, "  {} = icmp eq {} {}, 0", iszero, lty, r).unwrap();
                     writeln!(
                         out,
                         "  br i1 {}, label %{}, label %{}",
@@ -789,12 +1612,13 @@ impl Codegen {
                     writeln!(out, "  unreachable").unwrap();
                     writeln!(out, "{}:", ok_l).unwrap();
                     let dst = self.fresh("%b");
-                    let inst = if matches!(op, BinaryOp::Div) {
-                        "sdiv"
-                    } else {
-                        "srem"
+                    let inst = match (matches!(op, BinaryOp::Div), signed) {
+                        (true, true) => "sdiv",
+                        (true, false) => "udiv",
+                        (false, true) => "srem",
+                        (false, false) => "urem",
                     };
-                    writeln!(out, "  {} = {} i64 {}, {}", dst, inst, l, r).unwrap();
+                    writeln!(out, "  {} = {} {} {}, {}", dst, inst, lty, l, r).unwrap();
                     Ok(dst)
                 }
                 Type::Double | Type::Float => {
@@ -826,14 +1650,28 @@ impl Codegen {
             BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte => {
                 let dst = self.fresh("%b");
                 match operand_ty {
-                    Type::Int => {
-                        let pred = match op {
-                            BinaryOp::Lt => "slt",
-                            BinaryOp::Lte => "sle",
-                            BinaryOp::Gt => "sgt",
-                            _ => "sge",
+                    t if t.is_integer() => {
+                        let (_, signed) = t.integer_info().unwrap();
+                        let pred = match (op, signed) {
+                            (BinaryOp::Lt, true) => "slt",
+                            (BinaryOp::Lte, true) => "sle",
+                            (BinaryOp::Gt, true) => "sgt",
+                            (_, true) => "sge",
+                            (BinaryOp::Lt, false) => "ult",
+                            (BinaryOp::Lte, false) => "ule",
+                            (BinaryOp::Gt, false) => "ugt",
+                            (_, false) => "uge",
                         };
-                        writeln!(out, "  {} = icmp {} i64 {}, {}", dst, pred, l, r).unwrap();
+                        writeln!(
+                            out,
+                            "  {} = icmp {} {} {}, {}",
+                            dst,
+                            pred,
+                            llvm_type(t),
+                            l,
+                            r
+                        )
+                        .unwrap();
                     }
                     Type::Double | Type::Float => {
                         let pred = match op {
@@ -865,6 +1703,81 @@ impl Codegen {
         }
     }
 
+    fn emit_convert(
+        &mut self,
+        from: &Type,
+        to: &Type,
+        val: &str,
+        out: &mut String,
+    ) -> Result<String, CodegenError> {
+        if from == to {
+            return Ok(val.to_string());
+        }
+        let from_ty = llvm_type(from);
+        let to_ty = llvm_type(to);
+        let dst = self.fresh("%conv");
+        match (from, to) {
+            (f, t) if f.is_integer() && t.is_integer() => {
+                let (fb, fs) = f.integer_info().unwrap();
+                let (tb, _) = t.integer_info().unwrap();
+                let inst = if tb > fb {
+                    if fs {
+                        "sext"
+                    } else {
+                        "zext"
+                    }
+                } else if tb < fb {
+                    "trunc"
+                } else {
+                    return Ok(val.to_string());
+                };
+                writeln!(out, "  {} = {} {} {} to {}", dst, inst, from_ty, val, to_ty).unwrap();
+            }
+            (Type::Character, t) if t.is_integer() => {
+                let (tb, _) = t.integer_info().unwrap();
+                if tb >= 32 {
+                    writeln!(out, "  {} = zext i32 {} to {}", dst, val, to_ty).unwrap();
+                } else {
+                    writeln!(out, "  {} = trunc i32 {} to {}", dst, val, to_ty).unwrap();
+                }
+            }
+            (f, Type::Character) if f.is_integer() => {
+                writeln!(out, "  {} = trunc {} {} to i32", dst, from_ty, val).unwrap();
+            }
+            (f, t) if f.is_integer() && t.is_float() => {
+                let (_, signed) = f.integer_info().unwrap();
+                let inst = if signed { "sitofp" } else { "uitofp" };
+                writeln!(out, "  {} = {} {} {} to {}", dst, inst, from_ty, val, to_ty).unwrap();
+            }
+            (f, t) if f.is_float() && t.is_integer() => {
+                let (_, signed) = t.integer_info().unwrap();
+                let inst = if signed { "fptosi" } else { "fptoui" };
+                writeln!(out, "  {} = {} {} {} to {}", dst, inst, from_ty, val, to_ty).unwrap();
+            }
+            (Type::Float, Type::Double) => {
+                writeln!(out, "  {} = fpext float {} to double", dst, val).unwrap();
+            }
+            (Type::Double, Type::Float) => {
+                writeln!(out, "  {} = fptrunc double {} to float", dst, val).unwrap();
+            }
+            (Type::Character, Type::String) => {
+                writeln!(
+                    out,
+                    "  {} = call %velo_string @velo_to_string_char(i32 {})",
+                    dst, val
+                )
+                .unwrap();
+            }
+            (f, t) => {
+                return Err(CodegenError::Message(format!(
+                    "cannot convert '{}' to '{}'",
+                    f, t
+                )))
+            }
+        }
+        Ok(dst)
+    }
+
     fn emit_value_eq(
         &mut self,
         l: &str,
@@ -873,10 +1786,43 @@ impl Codegen {
         out: &mut String,
     ) -> Result<String, CodegenError> {
         match ty {
-            Type::Int => {
+            t if t.is_integer() => {
                 let dst = self.fresh("%eq");
-                writeln!(out, "  {} = icmp eq i64 {}, {}", dst, l, r).unwrap();
+                writeln!(
+                    out,
+                    "  {} = icmp eq {} {}, {}",
+                    dst,
+                    llvm_type(t),
+                    l,
+                    r
+                )
+                .unwrap();
                 Ok(dst)
+            }
+            Type::Character => {
+                let dst = self.fresh("%eq");
+                writeln!(out, "  {} = icmp eq i32 {}, {}", dst, l, r).unwrap();
+                Ok(dst)
+            }
+            Type::Tuple(items) => {
+                let agg = llvm_type(ty);
+                let mut acc: Option<String> = None;
+                for (i, item) in items.iter().enumerate() {
+                    let lv = self.fresh("%teq");
+                    writeln!(out, "  {} = extractvalue {} {}, {}", lv, agg, l, i).unwrap();
+                    let rv = self.fresh("%teq");
+                    writeln!(out, "  {} = extractvalue {} {}, {}", rv, agg, r, i).unwrap();
+                    let eq = self.emit_value_eq(&lv, &rv, item, out)?;
+                    acc = Some(match acc {
+                        None => eq,
+                        Some(prev) => {
+                            let dst = self.fresh("%teq");
+                            writeln!(out, "  {} = and i1 {}, {}", dst, prev, eq).unwrap();
+                            dst
+                        }
+                    });
+                }
+                Ok(acc.unwrap_or_else(|| "1".to_string()))
             }
             Type::Double | Type::Float => {
                 let dst = self.fresh("%eq");
@@ -958,6 +1904,9 @@ impl Codegen {
         let some_l = format!("coalesce_some{id}");
         let none_l = format!("coalesce_none{id}");
         let end_l = format!("coalesce_end{id}");
+        let rty = llvm_type(result_ty);
+        let slot = self.fresh("%coalesce_slot");
+        writeln!(out, "  {} = alloca {}", slot, rty).unwrap();
         writeln!(
             out,
             "  br i1 {}, label %{}, label %{}",
@@ -973,25 +1922,17 @@ impl Codegen {
             writeln!(out, "  {} = extractvalue {} {}, 1", v, opt_ty, opt).unwrap();
             v
         };
+        writeln!(out, "  store {} {}, {}* {}", rty, some_val, rty, slot).unwrap();
         writeln!(out, "  br label %{}", end_l).unwrap();
 
         writeln!(out, "{}:", none_l).unwrap();
         let none_val = self.emit_expr(right, out)?;
+        writeln!(out, "  store {} {}, {}* {}", rty, none_val, rty, slot).unwrap();
         writeln!(out, "  br label %{}", end_l).unwrap();
 
         writeln!(out, "{}:", end_l).unwrap();
         let dst = self.fresh("%coalesced");
-        writeln!(
-            out,
-            "  {} = phi {} [ {}, %{} ], [ {}, %{} ]",
-            dst,
-            llvm_type(result_ty),
-            some_val,
-            some_l,
-            none_val,
-            none_l
-        )
-        .unwrap();
+        writeln!(out, "  {} = load {}, {}* {}", dst, rty, rty, slot).unwrap();
         Ok(dst)
     }
 
@@ -1058,7 +1999,11 @@ impl Default for Codegen {
 
 fn llvm_type(t: &Type) -> String {
     match t {
-        Type::Int => "i64".into(),
+        Type::Int | Type::Int64 | Type::UInt | Type::UInt64 => "i64".into(),
+        Type::Int32 | Type::UInt32 => "i32".into(),
+        Type::Int16 | Type::UInt16 => "i16".into(),
+        Type::Int8 | Type::UInt8 => "i8".into(),
+        Type::Character => "i32".into(),
         Type::Double => "double".into(),
         Type::Float => "float".into(),
         Type::Bool => "i1".into(),
@@ -1066,18 +2011,39 @@ fn llvm_type(t: &Type) -> String {
         Type::Void => "void".into(),
         Type::Optional(inner) => format!("{{ i1, {} }}", llvm_type(inner)),
         Type::Range(inner) => format!("{{ {}, {} }}", llvm_type(inner), llvm_type(inner)),
+        Type::Tuple(items) => {
+            let parts: Vec<String> = items.iter().map(llvm_type).collect();
+            format!("{{ {} }}", parts.join(", "))
+        }
+        Type::Array(_) => "%velo_list".into(),
+        Type::Dictionary(_, _) => "%velo_map".into(),
+        Type::Never => "void".into(),
         other => format!("; unsupported type: {other}"),
     }
 }
 
 fn default_value(t: &Type) -> String {
     match t {
-        Type::Int => "0".into(),
+        t if t.is_integer() => "0".into(),
+        Type::Character => "0".into(),
         Type::Double | Type::Float => "0.0".into(),
         Type::Bool => "0".into(),
-        Type::String | Type::Optional(_) | Type::Range(_) => "zeroinitializer".into(),
         Type::Void => String::new(),
         _ => "zeroinitializer".into(),
+    }
+}
+
+fn key_kind(t: &Type) -> Option<i32> {
+    if let Some((_, signed)) = t.integer_info() {
+        return Some(if signed { 1 } else { 2 });
+    }
+    match t {
+        Type::Float => Some(3),
+        Type::Double => Some(4),
+        Type::String => Some(5),
+        Type::Character => Some(6),
+        Type::Bool => Some(7),
+        _ => None,
     }
 }
 

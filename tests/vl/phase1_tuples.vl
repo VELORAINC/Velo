@@ -1,0 +1,26 @@
+fn par() => (Int, String) {
+    return (7, "siete");
+}
+
+fn main() {
+    var (x, y) = (10, 20);
+    show(x);
+    show(y);
+    show(x + y);
+
+    const triple = (1, "dos", true);
+    show(triple.0);
+    show(triple.1);
+    show(triple.2);
+    show(triple);
+
+    const resultado = par();
+    show(resultado.0);
+    show(resultado.1);
+
+    var (numero, texto) = par();
+    numero = numero + 1;
+    show(numero);
+    show(texto);
+    show("resultado: {resultado}");
+}
