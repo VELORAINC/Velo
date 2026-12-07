@@ -1508,6 +1508,165 @@ fn main() {
 }
 
 #[test]
+fn supports_list_and_map_mutation() {
+    let dir = tmp_dir("collections-mutation");
+    let file = write_vl(
+        &dir,
+        "collections.vl",
+        r#"
+fn main() {
+    var xs: List[Int] = [1, 2];
+    append(xs, 3);
+    xs[0] = 9;
+    show(xs);
+    show(count(xs));
+
+    var m: Map[String, Int] = ["a": 1];
+    m["a"] = 2;
+    m["b"] = 3;
+    show(count(m));
+    show(m["b"]!);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "[9, 2, 3]\n3\n2\n3\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_tuple_patterns_and_nested_closures() {
+    let dir = tmp_dir("tuples-closures");
+    let file = write_vl(
+        &dir,
+        "patterns.vl",
+        r#"
+fn classify(pair: (Int, Int)) => String {
+    match pair {
+        when (0, _): return "eje-y";
+        when (_, 0): return "eje-x";
+        when _: return "otro";
+    }
+}
+
+fn main() {
+    show(classify(pair: (0, 5)));
+    show(classify(pair: (5, 0)));
+    show(classify(pair: (5, 5)));
+
+    var a = 1;
+    var make = { (x: Int) => { (y: Int) => x + y + a } };
+    var add2 = make(2);
+    show(add2(3));
+    a = 10;
+    show(add2(3));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "eje-y\neje-x\notro\n6\n15\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_imported_structs() {
+    let dir = tmp_dir("struct-import");
+    write_vl(
+        &dir,
+        "point.vl",
+        r#"
+struct Point {
+    var x: Int;
+    var y: Int;
+    fn sum(a other: Point) => Point {
+        return Point(x: x + other.x, y: y + other.y);
+    }
+}
+"#,
+    );
+    let file = write_vl(
+        &dir,
+        "main.vl",
+        r#"
+import "point.vl";
+
+fn main() {
+    var p = Point(x: 1, y: 2);
+    var q = Point(x: 3, y: 4);
+    var r = p.sum(a: q);
+    show(r.x);
+    show(r.y);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "4\n6\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_method_defaults_and_variadics() {
+    let dir = tmp_dir("method-variadic");
+    let file = write_vl(
+        &dir,
+        "methods.vl",
+        r#"
+struct Math {
+    fn sum(base: Int, xs: Int...) => Int {
+        var total = base;
+        for x in xs {
+            total = total + x;
+        }
+        return total;
+    }
+}
+
+fn main() {
+    var m = Math();
+    show(m.sum(base: 10, 1, 2, 3));
+    show(m.sum(base: 5));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "16\n5\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_duplicate_function() {
+    let dir = tmp_dir("duplicate-function");
+    let file = write_vl(
+        &dir,
+        "duplicate.vl",
+        r#"
+fn f() => Int { return 1; }
+fn f() => Int { return 2; }
+
+fn main() {
+    show(f());
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("duplicate declaration 'f'"),
+        "stderr: {stderr}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn runs_file_based_examples() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/vl")
