@@ -35,12 +35,74 @@ pub struct Program {
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
     pub classes: Vec<ClassDecl>,
+    pub protocols: Vec<ProtocolDecl>,
+    pub extensions: Vec<ExtensionDecl>,
     pub functions: Vec<Function>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenericParam {
+    pub name: String,
+    pub constraints: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssociatedTypeDecl {
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssociatedTypeAlias {
+    pub name: String,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProtocolMethodDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropertyReq {
+    pub name: String,
+    pub ty: Type,
+    pub settable: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProtocolDecl {
+    pub name: String,
+    pub inherits: Vec<String>,
+    pub associated: Vec<AssociatedTypeDecl>,
+    pub methods: Vec<ProtocolMethodDecl>,
+    pub properties: Vec<PropertyReq>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtensionDecl {
+    pub target: String,
+    pub conformances: Vec<String>,
+    pub methods: Vec<MethodDecl>,
+    pub init: Option<InitDecl>,
+    pub subscript: Option<SubscriptDecl>,
+    pub type_aliases: Vec<AssociatedTypeAlias>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumDecl {
     pub name: String,
+    pub generic_params: Vec<GenericParam>,
+    pub conformances: Vec<String>,
+    pub type_aliases: Vec<AssociatedTypeAlias>,
     pub cases: Vec<EnumCaseDecl>,
     pub methods: Vec<MethodDecl>,
     pub span: Span,
@@ -56,7 +118,9 @@ pub struct EnumCaseDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClassDecl {
     pub name: String,
-    pub superclass: Option<String>,
+    pub generic_params: Vec<GenericParam>,
+    pub inherits: Vec<String>,
+    pub type_aliases: Vec<AssociatedTypeAlias>,
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<MethodDecl>,
     pub init: Option<InitDecl>,
@@ -74,6 +138,9 @@ pub struct DeinitDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDecl {
     pub name: String,
+    pub generic_params: Vec<GenericParam>,
+    pub conformances: Vec<String>,
+    pub type_aliases: Vec<AssociatedTypeAlias>,
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<MethodDecl>,
     pub init: Option<InitDecl>,
@@ -101,6 +168,7 @@ pub struct FieldDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MethodDecl {
     pub name: String,
+    pub generic_params: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub return_type: Type,
     pub body: Block,
@@ -132,6 +200,7 @@ pub struct Alias {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
     pub name: String,
+    pub generic_params: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub return_type: Type,
     pub body: Block,
@@ -196,6 +265,7 @@ pub enum Type {
     Named(String, Vec<Type>),
     Enum(String),
     ClassRef(String),
+    Protocol(String),
     TypeParam(String),
 }
 
@@ -295,7 +365,9 @@ impl fmt::Display for Type {
                 }
                 write!(f, ") => {}", ret)
             }
-            Type::Enum(name) | Type::ClassRef(name) => write!(f, "{}", name),
+            Type::Enum(name) | Type::ClassRef(name) | Type::Protocol(name) => {
+                write!(f, "{}", name)
+            }
             Type::Named(name, args) => {
                 write!(f, "{}", name)?;
                 if !args.is_empty() {
@@ -498,6 +570,7 @@ pub enum Expr {
     },
     Call {
         callee: String,
+        type_args: Vec<Type>,
         args: Vec<CallArg>,
         span: Span,
     },
@@ -634,6 +707,41 @@ pub struct TypedProgram {
     pub structs: Vec<TypedStruct>,
     pub enums: Vec<TypedEnum>,
     pub classes: Vec<TypedClass>,
+    pub protocols: Vec<TypedProtocol>,
+    pub conformances: Vec<Conformance>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedProtocol {
+    pub name: String,
+    pub slots: Vec<ProtocolSlot>,
+    pub associated: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProtocolSlot {
+    Method {
+        name: String,
+        params: Vec<Type>,
+        ret: Type,
+    },
+    PropertyGet {
+        name: String,
+        ty: Type,
+    },
+    PropertySet {
+        name: String,
+        ty: Type,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Conformance {
+    pub type_name: String,
+    pub protocol_name: String,
+    pub is_class: bool,
+    pub associated: Vec<(String, Type)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -805,6 +913,13 @@ pub enum TypedStmt {
         container: String,
         is_class: bool,
         index: TypedExpr,
+        value: TypedExpr,
+        span: Span,
+    },
+    ProtocolPropertySet {
+        base: String,
+        protocol: String,
+        slot: usize,
         value: TypedExpr,
         span: Span,
     },
@@ -1022,6 +1137,24 @@ pub enum TypedExprKind {
         target_name: String,
         target_id: usize,
         mode: CastMode,
+    },
+    ProtocolBox {
+        value: Box<TypedExpr>,
+        protocol: String,
+        type_name: String,
+        is_class: bool,
+    },
+    ProtocolMethodCall {
+        base: Box<TypedExpr>,
+        protocol: String,
+        slot: usize,
+        args: Vec<TypedCallArg>,
+    },
+    ProtocolPropertyGet {
+        base: Box<TypedExpr>,
+        protocol: String,
+        slot: usize,
+        ty: Type,
     },
     Group(Box<TypedExpr>),
     ForceUnwrap(Box<TypedExpr>),

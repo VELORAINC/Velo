@@ -56,6 +56,10 @@ pub enum TokenKind {
     Subscript,
     As,
     Is,
+    Protocol,
+    Extension,
+    AssociatedType,
+    TypeAlias,
     Underscore,
     True,
     False,
@@ -150,7 +154,12 @@ pub struct Lexer<'a> {
 
 impl<'a> Lexer<'a> {
     pub fn new(input: &'a str) -> Self {
-        Self { src: input.as_bytes(), i: 0, line: 1, col: 1 }
+        Self {
+            src: input.as_bytes(),
+            i: 0,
+            line: 1,
+            col: 1,
+        }
     }
 
     pub fn tokenize(mut self) -> Result<Vec<Token>, LexError> {
@@ -186,14 +195,26 @@ impl<'a> Lexer<'a> {
             b':' => TokenKind::Colon,
             b';' => TokenKind::Semicolon,
             b'+' => {
-                if self.match_byte(b'%') { TokenKind::PlusPercent } else { TokenKind::Plus }
+                if self.match_byte(b'%') {
+                    TokenKind::PlusPercent
+                } else {
+                    TokenKind::Plus
+                }
             }
             b'*' => {
-                if self.match_byte(b'%') { TokenKind::StarPercent } else { TokenKind::Star }
+                if self.match_byte(b'%') {
+                    TokenKind::StarPercent
+                } else {
+                    TokenKind::Star
+                }
             }
             b'%' => TokenKind::Percent,
             b'&' => {
-                if self.match_byte(b'&') { TokenKind::AmpAmp } else { TokenKind::Amp }
+                if self.match_byte(b'&') {
+                    TokenKind::AmpAmp
+                } else {
+                    TokenKind::Amp
+                }
             }
             b'|' => {
                 if self.match_byte(b'|') {
@@ -229,7 +250,11 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'!' => {
-                if self.match_byte(b'=') { TokenKind::BangEq } else { TokenKind::Bang }
+                if self.match_byte(b'=') {
+                    TokenKind::BangEq
+                } else {
+                    TokenKind::Bang
+                }
             }
             b'?' => {
                 if self.match_byte(b'?') {
@@ -258,10 +283,18 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'<' => {
-                if self.match_byte(b'=') { TokenKind::Lte } else { TokenKind::Lt }
+                if self.match_byte(b'=') {
+                    TokenKind::Lte
+                } else {
+                    TokenKind::Lt
+                }
             }
             b'>' => {
-                if self.match_byte(b'=') { TokenKind::Gte } else { TokenKind::Gt }
+                if self.match_byte(b'=') {
+                    TokenKind::Gte
+                } else {
+                    TokenKind::Gt
+                }
             }
             b'/' => TokenKind::Slash,
             b'"' => return self.string(line, col, start),
@@ -292,7 +325,9 @@ impl<'a> Lexer<'a> {
             }
             if self.peek() == Some(&b'/') && self.peek_next() == Some(&b'/') {
                 while let Some(&c) = self.peek() {
-                    if c == b'\n' { break; }
+                    if c == b'\n' {
+                        break;
+                    }
                     self.advance();
                 }
             } else {
@@ -312,7 +347,11 @@ impl<'a> Lexer<'a> {
                 break;
             }
             if c == b'\n' {
-                return Err(LexError { message: "unterminated string literal".into(), line, col });
+                return Err(LexError {
+                    message: "unterminated string literal".into(),
+                    line,
+                    col,
+                });
             }
             if c == b'\\' {
                 self.advance();
@@ -377,7 +416,11 @@ impl<'a> Lexer<'a> {
             }
         }
         if self.peek() != Some(&b'"') {
-            return Err(LexError { message: "unterminated string literal".into(), line, col });
+            return Err(LexError {
+                message: "unterminated string literal".into(),
+                line,
+                col,
+            });
         }
         self.advance(); // closing quote
         let end = self.i;
@@ -614,18 +657,29 @@ impl<'a> Lexer<'a> {
 
     fn number(&mut self, line: usize, col: usize, start: usize) -> Result<Token, LexError> {
         while let Some(&c) = self.peek() {
-            if c.is_ascii_digit() { self.advance(); } else { break; }
+            if c.is_ascii_digit() {
+                self.advance();
+            } else {
+                break;
+            }
         }
         let mut kind = TokenKind::Int;
         // A '.' is part of a float literal only when a digit follows it, so
         // future range operators such as '1...5' stay unambiguous.
         if self.peek() == Some(&b'.')
-            && self.peek_next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+            && self
+                .peek_next()
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false)
         {
             kind = TokenKind::Float;
             self.advance();
             while let Some(&c) = self.peek() {
-                if c.is_ascii_digit() { self.advance(); } else { break; }
+                if c.is_ascii_digit() {
+                    self.advance();
+                } else {
+                    break;
+                }
             }
         }
         let end = self.i;
@@ -635,7 +689,11 @@ impl<'a> Lexer<'a> {
 
     fn ident(&mut self, line: usize, col: usize, start: usize) -> Result<Token, LexError> {
         while let Some(&c) = self.peek() {
-            if is_ident_continue(c) { self.advance(); } else { break; }
+            if is_ident_continue(c) {
+                self.advance();
+            } else {
+                break;
+            }
         }
         let end = self.i;
         let lexeme = self.slice(start, end);
@@ -673,6 +731,10 @@ impl<'a> Lexer<'a> {
             "subscript" => TokenKind::Subscript,
             "as" => TokenKind::As,
             "is" => TokenKind::Is,
+            "protocol" => TokenKind::Protocol,
+            "extension" => TokenKind::Extension,
+            "associatedtype" => TokenKind::AssociatedType,
+            "typealias" => TokenKind::TypeAlias,
             "_" => TokenKind::Underscore,
             "true" => TokenKind::True,
             "false" => TokenKind::False,
@@ -700,7 +762,15 @@ impl<'a> Lexer<'a> {
         Ok(self.make_token(kind, &lexeme, line, col, start, end))
     }
 
-    fn make_token(&self, kind: TokenKind, lexeme: &str, line: usize, col: usize, start: usize, end: usize) -> Token {
+    fn make_token(
+        &self,
+        kind: TokenKind,
+        lexeme: &str,
+        line: usize,
+        col: usize,
+        start: usize,
+        end: usize,
+    ) -> Token {
         Token {
             kind,
             lexeme: lexeme.to_string(),
@@ -716,14 +786,25 @@ impl<'a> Lexer<'a> {
         String::from_utf8_lossy(&self.src[start..end]).to_string()
     }
 
-    fn is_at_end(&self) -> bool { self.i >= self.src.len() }
-    fn peek(&self) -> Option<&u8> { self.src.get(self.i) }
-    fn peek_next(&self) -> Option<&u8> { self.src.get(self.i + 1) }
+    fn is_at_end(&self) -> bool {
+        self.i >= self.src.len()
+    }
+    fn peek(&self) -> Option<&u8> {
+        self.src.get(self.i)
+    }
+    fn peek_next(&self) -> Option<&u8> {
+        self.src.get(self.i + 1)
+    }
 
     fn advance(&mut self) -> u8 {
         let c = self.src[self.i];
         self.i += 1;
-        if c == b'\n' { self.line += 1; self.col = 1; } else { self.col += 1; }
+        if c == b'\n' {
+            self.line += 1;
+            self.col = 1;
+        } else {
+            self.col += 1;
+        }
         c
     }
 
@@ -737,5 +818,9 @@ impl<'a> Lexer<'a> {
     }
 }
 
-fn is_ident_start(c: u8) -> bool { c.is_ascii_alphabetic() || c == b'_' }
-fn is_ident_continue(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' }
+fn is_ident_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_'
+}
+fn is_ident_continue(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}

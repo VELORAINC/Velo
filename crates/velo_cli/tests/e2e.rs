@@ -81,7 +81,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "Hello, Velo\n30\n20\n10\n0\n"
@@ -113,7 +117,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "true\ntrue\ntrue\ntrue\nfalse\n"
@@ -135,7 +143,10 @@ fn main() {
 "#,
     );
     let stderr = compile_error(&file);
-    assert!(stderr.contains("cannot assign to const"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("cannot assign to const"),
+        "stderr: {stderr}"
+    );
     assert!(stderr.contains("error[E3004]"), "stderr: {stderr}");
     let _ = fs::remove_dir_all(dir);
 }
@@ -211,7 +222,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "true\ntrue\nline\nbreak\n"
@@ -232,7 +247,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "hola, ñandú 🚀\n");
     let _ = fs::remove_dir_all(dir);
 }
@@ -255,7 +274,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "5\n");
     let _ = fs::remove_dir_all(dir);
 }
@@ -282,7 +305,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "-1\n1\n");
     let _ = fs::remove_dir_all(dir);
 }
@@ -308,7 +335,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "2\n");
     let _ = fs::remove_dir_all(dir);
 }
@@ -330,7 +361,10 @@ fn main() {
 "#,
     );
     let stderr = compile_error(&file);
-    assert!(stderr.contains("undefined variable 'hidden'"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("undefined variable 'hidden'"),
+        "stderr: {stderr}"
+    );
     assert!(stderr.contains("error[E3002]"), "stderr: {stderr}");
     let _ = fs::remove_dir_all(dir);
 }
@@ -352,7 +386,10 @@ fn main() {
 "#,
     );
     let stderr = compile_error(&file);
-    assert!(stderr.contains("duplicate declaration 'x'"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("duplicate declaration 'x'"),
+        "stderr: {stderr}"
+    );
     assert!(stderr.contains("error[E3008]"), "stderr: {stderr}");
     let _ = fs::remove_dir_all(dir);
 }
@@ -428,7 +465,10 @@ fn value() -> Int {
 "#,
     );
     let stderr = compile_error(&file);
-    assert!(stderr.contains("use '=>' instead of '->'"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("use '=>' instead of '->'"),
+        "stderr: {stderr}"
+    );
     assert!(stderr.contains("error[E1001]"), "stderr: {stderr}");
     let _ = fs::remove_dir_all(dir);
 }
@@ -452,7 +492,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "14\n20\nok\n");
     let _ = fs::remove_dir_all(dir);
 }
@@ -485,7 +529,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "42\nnil\n42\n42\n7\nfalse\ntrue\n"
@@ -530,7 +578,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "value\nnone\nfalse\nvalue\nfallback\n"
@@ -554,7 +606,10 @@ fn main() {
     let out = run_vl(&file);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("unexpectedly found nil"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("unexpectedly found nil"),
+        "stderr: {stderr}"
+    );
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -584,8 +639,15 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "hello\ntrue\n42\n11\n");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello\ntrue\n42\n11\n"
+    );
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -602,7 +664,10 @@ fn main() {
 "#,
     );
     let stderr = compile_error(&file);
-    assert!(stderr.contains("cannot infer the type of 'nil'"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("cannot infer the type of 'nil'"),
+        "stderr: {stderr}"
+    );
     assert!(stderr.contains("error[E3010]"), "stderr: {stderr}");
     let _ = fs::remove_dir_all(dir);
 }
@@ -641,7 +706,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "1.5\n2.25\n1.5\n3.75\n2.5\ntrue\ntrue\n-1.5\nnil\n2.5\n2.5\n"
@@ -705,7 +774,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "10\n1\n2\n3\n0\n1\n3\n4\n20\n30\n"
@@ -726,7 +799,10 @@ fn main() {
 "#,
     );
     let stderr = compile_error(&file);
-    assert!(stderr.contains("'break' outside of a loop"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("'break' outside of a loop"),
+        "stderr: {stderr}"
+    );
     assert!(stderr.contains("error[E3016]"), "stderr: {stderr}");
     let _ = fs::remove_dir_all(dir);
 }
@@ -746,7 +822,10 @@ fn main() {
 "#,
     );
     let stderr = compile_error(&file);
-    assert!(stderr.contains("requires a range of Int"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("requires a range of Int"),
+        "stderr: {stderr}"
+    );
     assert!(stderr.contains("error[E3015]"), "stderr: {stderr}");
     let _ = fs::remove_dir_all(dir);
 }
@@ -795,7 +874,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "cero\nbajo\nmedio\nalto\nsi\nrep 1\nrep 2\ndos\n"
@@ -834,7 +917,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "6\nfalse\n");
     let _ = fs::remove_dir_all(dir);
 }
@@ -862,7 +949,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "ana:30\nluis:25\n55\nana=30\nluis=25\n"
@@ -887,7 +978,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "hola\n");
     let _ = fs::remove_dir_all(dir);
 }
@@ -1000,7 +1095,10 @@ fn main() {
 "#,
     );
     let stderr = compile_error(&file);
-    assert!(stderr.contains("no enclosing loop or match labeled 'missing'"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("no enclosing loop or match labeled 'missing'"),
+        "stderr: {stderr}"
+    );
     assert!(stderr.contains("error[E3016]"), "stderr: {stderr}");
     let _ = fs::remove_dir_all(dir);
 }
@@ -1022,7 +1120,10 @@ fn main() {
 "#,
     );
     let stderr = compile_error(&file);
-    assert!(stderr.contains("'continue' target 'tag' is not a loop"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("'continue' target 'tag' is not a loop"),
+        "stderr: {stderr}"
+    );
     assert!(stderr.contains("error[E3016]"), "stderr: {stderr}");
     let _ = fs::remove_dir_all(dir);
 }
@@ -1066,7 +1167,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "Hola, Ana\n15\n12\n2.0\n11\n"
@@ -1121,7 +1226,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "42\n10\n15\n6\n2\n12\n15\n"
@@ -1226,7 +1335,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n");
     let _ = fs::remove_dir_all(dir);
 }
@@ -1293,7 +1406,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "false\ntrue\ntrue\nsin valor\ntrue\nfalse\n"
@@ -1358,7 +1475,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "14\n20\n1\n-128\n3\n3.5\n120\nA\nB\n65\nA\nHola, Velo! 3\n"
@@ -1400,7 +1521,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n6\n7\n4\n");
     let _ = fs::remove_dir_all(dir);
 }
@@ -1446,7 +1571,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "9\n0\n");
     let _ = fs::remove_dir_all(dir);
 }
@@ -1530,11 +1659,12 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        "[9, 2, 3]\n3\n2\n3\n"
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "[9, 2, 3]\n3\n2\n3\n");
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -1568,7 +1698,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "eje-y\neje-x\notro\n6\n15\n"
@@ -1608,7 +1742,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "4\n6\n");
     let _ = fs::remove_dir_all(dir);
 }
@@ -1638,7 +1776,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "16\n5\n");
     let _ = fs::remove_dir_all(dir);
 }
@@ -1697,7 +1839,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "number\nnum 7\nword\nword hola\nend\nend\n"
@@ -1740,7 +1886,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "3\nAB\n1\n2\n");
     let _ = fs::remove_dir_all(dir);
 }
@@ -1780,7 +1930,11 @@ fn main() {
 "#,
     );
     let out = run_vl(&file);
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "Velo\nhola Velo\ntrue\ntrue\nnil\nfalse\ntrue\nVelo\n"
@@ -1807,10 +1961,7 @@ fn main() {
 "#,
     );
     let stderr = compile_error(&file);
-    assert!(
-        stderr.contains("add 'override'"),
-        "stderr: {stderr}"
-    );
+    assert!(stderr.contains("add 'override'"), "stderr: {stderr}");
     assert!(stderr.contains("error[E3031]"), "stderr: {stderr}");
     let _ = fs::remove_dir_all(dir);
 }
@@ -1835,11 +1986,236 @@ fn main() {
 "#,
     );
     let stderr = compile_error(&file);
+    assert!(stderr.contains("is not exhaustive"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3027]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_generic_functions_and_types() {
+    let dir = tmp_dir("generics");
+    let file = write_vl(
+        &dir,
+        "generics.vl",
+        r#"
+struct Box<T> {
+    var value: T;
+    init(value: T) { self.value = value; }
+    fn get() => T { return value; }
+}
+
+enum Maybe<T> {
+    case none;
+    case some(T);
+    fn is_some() => Bool {
+        match self {
+            when Maybe.some(_): return true;
+            when Maybe.none: return false;
+        }
+    }
+}
+
+class Holder<T> {
+    var value: T;
+    init(value: T) { self.value = value; }
+    fn get() => T { return value; }
+}
+
+fn identity<T>(x: T) => T { return x; }
+
+fn main() {
+    var b = Box<Int>(value: 5);
+    show(b.get());
+    var h = Holder<String>(value: "hola");
+    show(h.get());
+    var m: Maybe<Int> = Maybe.some(7);
+    show(m.is_some());
+    match m {
+        when Maybe.some(n): show(n);
+        when Maybe.none: show("nada");
+    }
+    show(identity("x"));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "5\nhola\ntrue\n7\nx\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_protocols_and_dynamic_dispatch() {
+    let dir = tmp_dir("protocols");
+    let file = write_vl(
+        &dir,
+        "protocols.vl",
+        r#"
+protocol Shape {
+    var name: String { get };
+    fn area() => Double;
+}
+
+struct Circle: Shape {
+    var name: String;
+    var r: Double;
+    init(name: String, r: Double) { self.name = name; self.r = r; }
+    fn area() => Double { return 3.0 * r * r; }
+}
+
+struct Square: Shape {
+    var name: String;
+    var side: Double;
+    init(name: String, side: Double) { self.name = name; self.side = side; }
+    fn area() => Double { return side * side; }
+}
+
+fn main() {
+    var shapes: List[Shape] = [
+        Circle(name: "c", r: 2.0),
+        Square(name: "s", side: 3.0),
+    ];
+    for shape in shapes {
+        show(shape.name);
+        show(shape.area());
+    }
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "c\n12.0\ns\n9.0\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_protocol_constraints_and_associated_types() {
+    let dir = tmp_dir("assoc");
+    let file = write_vl(
+        &dir,
+        "associated.vl",
+        r#"
+protocol Container {
+    associatedtype Item;
+    fn first() => Item;
+}
+
+struct Box: Container {
+    var value: Int;
+    init(value: Int) { self.value = value; }
+    fn first() => Int { return value; }
+}
+
+fn show_first<C: Container>(c: C) {
+    show(c.first());
+}
+
+fn main() {
+    show_first(Box(value: 9));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "9\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_extensions_with_conformance() {
+    let dir = tmp_dir("extensions");
+    let file = write_vl(
+        &dir,
+        "extensions.vl",
+        r#"
+protocol Doubler {
+    fn doubled() => Int;
+}
+
+struct Number {
+    var value: Int;
+    init(value: Int) { self.value = value; }
+}
+
+extension Number: Doubler {
+    fn doubled() => Int { return value * 2; }
+}
+
+extension Number {
+    fn tripled() => Int { return value * 3; }
+}
+
+fn main() {
+    var n = Number(value: 4);
+    show(n.doubled());
+    show(n.tripled());
+    var d: Doubler = n;
+    show(d.doubled());
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "8\n12\n8\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_missing_protocol_requirement() {
+    let dir = tmp_dir("protocol-missing");
+    let file = write_vl(
+        &dir,
+        "protocol.vl",
+        r#"
+protocol P {
+    fn value() => Int;
+}
+struct S: P {
+}
+fn main() {
+    var s = S();
+    show(1);
+}
+"#,
+    );
+    let stderr = compile_error(&file);
     assert!(
-        stderr.contains("is not exhaustive"),
+        stderr.contains("does not satisfy protocol 'P': missing method 'value'"),
         "stderr: {stderr}"
     );
-    assert!(stderr.contains("error[E3027]"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3036]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_non_conforming_generic_constraint() {
+    let dir = tmp_dir("generic-constraint");
+    let file = write_vl(
+        &dir,
+        "constraint.vl",
+        r#"
+protocol P {
+    fn value() => Int;
+}
+struct S {
+    var x: Int;
+    init(x: Int) { self.x = x; }
+}
+fn use_p<T: P>(x: T) => Int { return x.value(); }
+fn main() {
+    show(use_p(S(x: 1)));
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("does not conform to 'P'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3037]"), "stderr: {stderr}");
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -1865,9 +2241,8 @@ fn runs_file_based_examples() {
             .and_then(|s| s.to_str())
             .expect("example file name");
         let expected_path = expected_dir.join(format!("{stem}.out"));
-        let expected = fs::read_to_string(&expected_path).unwrap_or_else(|e| {
-            panic!("missing expected output {}: {e}", expected_path.display())
-        });
+        let expected = fs::read_to_string(&expected_path)
+            .unwrap_or_else(|e| panic!("missing expected output {}: {e}", expected_path.display()));
         let out = run_vl(&file);
         assert!(
             out.status.success(),

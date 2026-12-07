@@ -4,7 +4,9 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use velo_ast::{Alias, ClassDecl, EnumDecl, Function, Program, StructDecl};
+use velo_ast::{
+    Alias, ClassDecl, EnumDecl, ExtensionDecl, Function, Program, ProtocolDecl, StructDecl,
+};
 
 #[derive(Parser)]
 #[command(name = "veloc", version, about = "Velo compiler v0.1")]
@@ -67,16 +69,27 @@ fn run_cli() -> Result<(), CliError> {
         Commands::EmitIr { input, out } => {
             let ir = compile_to_ir(&input)?;
             let out = out.unwrap_or_else(|| input.with_extension("ll"));
-            fs::write(&out, ir).map_err(|e| cli_err(format!("failed to write IR '{}': {e}", out.display())))?;
+            fs::write(&out, ir)
+                .map_err(|e| cli_err(format!("failed to write IR '{}': {e}", out.display())))?;
             println!("wrote {}", out.display());
         }
-        Commands::Build { input, out, emit_ir } => {
+        Commands::Build {
+            input,
+            out,
+            emit_ir,
+        } => {
             let ir = compile_to_ir(&input)?;
             let out = out.unwrap_or_else(|| input.with_extension(""));
-            let out = if out.as_os_str().is_empty() { PathBuf::from("a.out") } else { out };
+            let out = if out.as_os_str().is_empty() {
+                PathBuf::from("a.out")
+            } else {
+                out
+            };
             if emit_ir {
                 let ir_path = out.with_extension("ll");
-                fs::write(&ir_path, &ir).map_err(|e| cli_err(format!("failed to write IR '{}': {e}", ir_path.display())))?;
+                fs::write(&ir_path, &ir).map_err(|e| {
+                    cli_err(format!("failed to write IR '{}': {e}", ir_path.display()))
+                })?;
             }
             build_binary(&ir, &out)?;
             println!("built {}", out.display());
@@ -85,7 +98,9 @@ fn run_cli() -> Result<(), CliError> {
             let ir = compile_to_ir(&input)?;
             let tmp = temp_dir().join(format!("velo-run-{}", std::process::id()));
             build_binary(&ir, &tmp)?;
-            let status = Command::new(&tmp).status().map_err(|e| cli_err(format!("failed to run binary: {e}")))?;
+            let status = Command::new(&tmp)
+                .status()
+                .map_err(|e| cli_err(format!("failed to run binary: {e}")))?;
             let _ = fs::remove_file(&tmp);
             if !status.success() {
                 std::process::exit(status.code().unwrap_or(1));
@@ -102,9 +117,16 @@ fn compile_to_ir(input: &Path) -> Result<String, CliError> {
     let src = fs::read_to_string(input)
         .map_err(|e| cli_err(format!("failed to read '{}': {e}", input.display())))?;
     let mut analyzer = velo_sema::Analyzer::new();
-    let typed = analyzer
-        .analyze(&program)
-        .map_err(|e| cli_err(render_source_error(&input.display().to_string(), &src, e.line, e.col, &e.message, e.code)))?;
+    let typed = analyzer.analyze(&program).map_err(|e| {
+        cli_err(render_source_error(
+            &input.display().to_string(),
+            &src,
+            e.line,
+            e.col,
+            &e.message,
+            e.code,
+        ))
+    })?;
     let ir = velo_codegen::Codegen::new()
         .generate(&typed)
         .map_err(|e| cli_err(format!("{}: {}", input.display(), e)))?;
@@ -119,14 +141,11 @@ fn load_program(
     stack: &mut Vec<PathBuf>,
     loaded: &mut HashSet<PathBuf>,
 ) -> Result<Program, CliError> {
-    let canonical = input.canonicalize().map_err(|e| {
-        cli_err(format!("failed to read '{}': {e}", input.display()))
-    })?;
+    let canonical = input
+        .canonicalize()
+        .map_err(|e| cli_err(format!("failed to read '{}': {e}", input.display())))?;
     if stack.iter().any(|path| path == &canonical) {
-        return Err(cli_err(format!(
-            "circular import of '{}'",
-            input.display()
-        )));
+        return Err(cli_err(format!("circular import of '{}'", input.display())));
     }
     if loaded.contains(&canonical) {
         return Ok(Program {
@@ -135,6 +154,8 @@ fn load_program(
             structs: Vec::new(),
             enums: Vec::new(),
             classes: Vec::new(),
+            protocols: Vec::new(),
+            extensions: Vec::new(),
             functions: Vec::new(),
         });
     }
@@ -152,21 +173,25 @@ fn load_program(
             "E1001",
         ))
     })?;
-    let parsed = velo_parser::Parser::new(tokens).parse_program().map_err(|e| {
-        cli_err(render_source_error(
-            &input.display().to_string(),
-            &src,
-            e.line,
-            e.col,
-            &e.message,
-            "E2001",
-        ))
-    })?;
+    let parsed = velo_parser::Parser::new(tokens)
+        .parse_program()
+        .map_err(|e| {
+            cli_err(render_source_error(
+                &input.display().to_string(),
+                &src,
+                e.line,
+                e.col,
+                &e.message,
+                "E2001",
+            ))
+        })?;
 
     let mut aliases: Vec<Alias> = Vec::new();
     let mut structs: Vec<StructDecl> = Vec::new();
     let mut enums: Vec<EnumDecl> = Vec::new();
     let mut classes: Vec<ClassDecl> = Vec::new();
+    let mut protocols: Vec<ProtocolDecl> = Vec::new();
+    let mut extensions: Vec<ExtensionDecl> = Vec::new();
     let mut functions: Vec<Function> = Vec::new();
     let parent = input.parent().unwrap_or_else(|| Path::new("."));
     for import in &parsed.imports {
@@ -176,12 +201,16 @@ fn load_program(
         structs.extend(dep.structs);
         enums.extend(dep.enums);
         classes.extend(dep.classes);
+        protocols.extend(dep.protocols);
+        extensions.extend(dep.extensions);
         functions.extend(dep.functions);
     }
     aliases.extend(parsed.aliases);
     structs.extend(parsed.structs);
     enums.extend(parsed.enums);
     classes.extend(parsed.classes);
+    protocols.extend(parsed.protocols);
+    extensions.extend(parsed.extensions);
     functions.extend(parsed.functions);
 
     stack.pop();
@@ -192,6 +221,8 @@ fn load_program(
         structs,
         enums,
         classes,
+        protocols,
+        extensions,
         functions,
     })
 }
@@ -226,7 +257,11 @@ fn build_binary(ir: &str, out: &Path) -> Result<(), CliError> {
     let _ = fs::remove_file(&ir_path);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(cli_err(format!("clang failed while building '{}':\n{}", out.display(), stderr.trim())));
+        return Err(cli_err(format!(
+            "clang failed while building '{}':\n{}",
+            out.display(),
+            stderr.trim()
+        )));
     }
     Ok(())
 }
@@ -235,7 +270,9 @@ fn find_runtime() -> Result<PathBuf, CliError> {
     if let Some(rt) = std::env::var_os("VELO_RUNTIME") {
         let p = PathBuf::from(rt);
         if p.is_file() {
-            return p.canonicalize().map_err(|e| cli_err(format!("invalid VELO_RUNTIME: {e}")));
+            return p
+                .canonicalize()
+                .map_err(|e| cli_err(format!("invalid VELO_RUNTIME: {e}")));
         }
         return Err(cli_err(format!(
             "VELO_RUNTIME points to a missing file: {}",
@@ -259,12 +296,16 @@ fn find_runtime() -> Result<PathBuf, CliError> {
         candidates.push(home.join(".local/share/velo/runtime/velo_runtime.c"));
     }
 
-    candidates.push(PathBuf::from("/usr/local/share/velo/runtime/velo_runtime.c"));
+    candidates.push(PathBuf::from(
+        "/usr/local/share/velo/runtime/velo_runtime.c",
+    ));
     candidates.push(PathBuf::from("/usr/share/velo/runtime/velo_runtime.c"));
 
     for c in candidates {
         if c.is_file() {
-            return c.canonicalize().map_err(|e| cli_err(format!("invalid runtime path: {e}")));
+            return c
+                .canonicalize()
+                .map_err(|e| cli_err(format!("invalid runtime path: {e}")));
         }
     }
     Err(cli_err(
@@ -272,7 +313,14 @@ fn find_runtime() -> Result<PathBuf, CliError> {
     ))
 }
 
-fn render_source_error(file: &str, src: &str, line: usize, col: usize, message: &str, code: &str) -> String {
+fn render_source_error(
+    file: &str,
+    src: &str,
+    line: usize,
+    col: usize,
+    message: &str,
+    code: &str,
+) -> String {
     let line_text = src.lines().nth(line.saturating_sub(1)).unwrap_or("");
     let line_no = line.to_string();
     let gutter = " ".repeat(line_no.len());

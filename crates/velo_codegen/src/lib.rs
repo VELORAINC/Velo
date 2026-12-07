@@ -21,6 +21,8 @@ pub struct Codegen {
     structs: HashMap<String, TypedStruct>,
     enums: HashMap<String, TypedEnum>,
     classes: HashMap<String, TypedClass>,
+    protocols: HashMap<String, TypedProtocol>,
+    conformances: Vec<Conformance>,
     class_slots: HashMap<String, Vec<String>>,
     /// Enclosing loops and matches, used by `break`/`continue` and labels.
     control_stack: Vec<ControlFrame>,
@@ -55,6 +57,8 @@ impl Codegen {
             structs: HashMap::new(),
             enums: HashMap::new(),
             classes: HashMap::new(),
+            protocols: HashMap::new(),
+            conformances: Vec::new(),
             class_slots: HashMap::new(),
             control_stack: Vec::new(),
             fallthrough_stack: Vec::new(),
@@ -74,6 +78,10 @@ impl Codegen {
         for c in &program.classes {
             self.classes.insert(c.name.clone(), c.clone());
         }
+        for p in &program.protocols {
+            self.protocols.insert(p.name.clone(), p.clone());
+        }
+        self.conformances = program.conformances.clone();
         self.build_class_slots(program);
 
         let mut body = String::new();
@@ -113,6 +121,9 @@ impl Codegen {
                 self.emit_subscript(&c.name, true, sub, &mut body)?;
             }
         }
+        for conf in self.conformances.clone() {
+            self.emit_witness(&conf, &mut body)?;
+        }
         for f in &program.functions {
             if f.name != "main" {
                 self.emit_thunk(f, &mut body);
@@ -127,6 +138,7 @@ impl Codegen {
         writeln!(pre, "%velo_list = type {{ i8*, i64, i64, i64 }}").unwrap();
         writeln!(pre, "%velo_map = type {{ i8*, i64, i64, i64 }}").unwrap();
         writeln!(pre, "%velo_closure = type {{ i8*, i8* }}").unwrap();
+        writeln!(pre, "%velo_proto = type {{ i8*, i8* }}").unwrap();
         for s in &program.structs {
             let fields = s
                 .fields
@@ -148,13 +160,12 @@ impl Codegen {
                 })
                 .max()
                 .unwrap_or(0);
-            let payload = if payload == 0 { 1 } else { (payload + 7) / 8 * 8 };
-            writeln!(
-                pre,
-                "%enum.{} = type {{ i32, [{} x i8] }}",
-                e.name, payload
-            )
-            .unwrap();
+            let payload = if payload == 0 {
+                1
+            } else {
+                (payload + 7) / 8 * 8
+            };
+            writeln!(pre, "%enum.{} = type {{ i32, [{} x i8] }}", e.name, payload).unwrap();
         }
         for c in &program.classes {
             let mut fields = vec!["i8*".to_string()];
@@ -181,8 +192,16 @@ impl Codegen {
         writeln!(pre, "declare void @velo_show_optional_double(i1, double)").unwrap();
         writeln!(pre, "declare void @velo_show_optional_float(i1, float)").unwrap();
         writeln!(pre, "declare void @velo_show_optional_bool(i1, i1)").unwrap();
-        writeln!(pre, "declare void @velo_show_optional_string(i1, %velo_string)").unwrap();
-        writeln!(pre, "declare i1 @velo_string_eq(%velo_string, %velo_string)").unwrap();
+        writeln!(
+            pre,
+            "declare void @velo_show_optional_string(i1, %velo_string)"
+        )
+        .unwrap();
+        writeln!(
+            pre,
+            "declare i1 @velo_string_eq(%velo_string, %velo_string)"
+        )
+        .unwrap();
         writeln!(
             pre,
             "declare i32 @velo_string_next_char(%velo_string, i64*)"
@@ -191,7 +210,11 @@ impl Codegen {
         writeln!(pre, "declare void @velo_panic_div_zero()").unwrap();
         writeln!(pre, "declare void @velo_panic_nil_unwrap()").unwrap();
         writeln!(pre).unwrap();
-        writeln!(pre, "declare %velo_string @velo_string_concat(%velo_string, %velo_string)").unwrap();
+        writeln!(
+            pre,
+            "declare %velo_string @velo_string_concat(%velo_string, %velo_string)"
+        )
+        .unwrap();
         writeln!(pre, "declare %velo_string @velo_to_string_int(i64)").unwrap();
         writeln!(pre, "declare %velo_string @velo_to_string_uint(i64)").unwrap();
         writeln!(pre, "declare %velo_string @velo_to_string_double(double)").unwrap();
@@ -254,9 +277,7 @@ impl Codegen {
                     continue;
                 }
                 let mut slots = match &c.superclass {
-                    Some(parent) if done.contains(parent) => {
-                        self.class_slots[parent].clone()
-                    }
+                    Some(parent) if done.contains(parent) => self.class_slots[parent].clone(),
                     Some(_) => continue,
                     None => Vec::new(),
                 };
@@ -276,21 +297,13 @@ impl Codegen {
     }
 
     fn write_class_metadata(&self, c: &TypedClass, out: &mut String) {
-        let slots = self
-            .class_slots
-            .get(&c.name)
-            .cloned()
-            .unwrap_or_default();
+        let slots = self.class_slots.get(&c.name).cloned().unwrap_or_default();
         let mut entries = Vec::new();
         for slot in &slots {
             let mut cursor = Some(c.name.clone());
             let mut implementation: Option<(String, TypedMethod)> = None;
             while let Some(name) = cursor {
-                if let Some(method) = self.classes[&name]
-                    .methods
-                    .iter()
-                    .find(|m| &m.name == slot)
-                {
+                if let Some(method) = self.classes[&name].methods.iter().find(|m| &m.name == slot) {
                     implementation = Some((name.clone(), method.clone()));
                     break;
                 }
@@ -299,13 +312,14 @@ impl Codegen {
             entries.push(match implementation {
                 Some((owner, method)) => {
                     let sig = closure_fn_type(
-                        &method.params.iter().map(|p| p.ty.clone()).collect::<Vec<_>>(),
+                        &method
+                            .params
+                            .iter()
+                            .map(|p| p.ty.clone())
+                            .collect::<Vec<_>>(),
                         &method.return_type,
                     );
-                    format!(
-                        "i8* bitcast ({}* @{}_{} to i8*)",
-                        sig, owner, method.name
-                    )
+                    format!("i8* bitcast ({}* @{}_{} to i8*)", sig, owner, method.name)
                 }
                 None => "i8* null".to_string(),
             });
@@ -333,11 +347,7 @@ impl Codegen {
         .unwrap();
     }
 
-    fn emit_function(
-        &mut self,
-        f: &TypedFunction,
-        out: &mut String,
-    ) -> Result<(), CodegenError> {
+    fn emit_function(&mut self, f: &TypedFunction, out: &mut String) -> Result<(), CodegenError> {
         self.scopes.clear();
         self.scopes.push(HashMap::new());
         self.control_stack.clear();
@@ -366,7 +376,14 @@ impl Codegen {
         } else {
             llvm_ret.clone()
         };
-        writeln!(out, "define {} @{}({}) {{", sig_ret, fn_name, params.join(", ")).unwrap();
+        writeln!(
+            out,
+            "define {} @{}({}) {{",
+            sig_ret,
+            fn_name,
+            params.join(", ")
+        )
+        .unwrap();
         writeln!(out, "entry:").unwrap();
 
         for p in &f.params {
@@ -380,7 +397,13 @@ impl Codegen {
                 );
             } else {
                 let ptr = self.emit_box(&p.ty, &format!("%{}", p.name), out);
-                self.declare(p.name.clone(), VarInfo { ptr, ty: p.ty.clone() });
+                self.declare(
+                    p.name.clone(),
+                    VarInfo {
+                        ptr,
+                        ty: p.ty.clone(),
+                    },
+                );
             }
         }
 
@@ -428,13 +451,7 @@ impl Codegen {
         .unwrap();
         writeln!(out, "entry:").unwrap();
         if f.return_type == Type::Void {
-            writeln!(
-                out,
-                "  call void @{}({})",
-                f.name,
-                args.join(", ")
-            )
-            .unwrap();
+            writeln!(out, "  call void @{}({})", f.name, args.join(", ")).unwrap();
             writeln!(out, "  ret void").unwrap();
         } else {
             let result = self.fresh("%thunkres");
@@ -447,13 +464,7 @@ impl Codegen {
                 args.join(", ")
             )
             .unwrap();
-            writeln!(
-                out,
-                "  ret {} {}",
-                llvm_type(&f.return_type),
-                result
-            )
-            .unwrap();
+            writeln!(out, "  ret {} {}", llvm_type(&f.return_type), result).unwrap();
         }
         writeln!(out, "}}").unwrap();
         writeln!(out).unwrap();
@@ -492,12 +503,7 @@ impl Codegen {
                 .collect();
             let env_ty = format!("{{ {} }}", cap_tys.join(", "));
             let env_ptr = self.fresh("%envp");
-            writeln!(
-                out,
-                "  {} = bitcast i8* %__env to {}*",
-                env_ptr, env_ty
-            )
-            .unwrap();
+            writeln!(out, "  {} = bitcast i8* %__env to {}*", env_ptr, env_ty).unwrap();
             for (i, (name, ty)) in closure.captures.iter().enumerate() {
                 let field = self.fresh("%cap");
                 writeln!(
@@ -528,7 +534,13 @@ impl Codegen {
 
         for p in &closure.params {
             let ptr = self.emit_box(&p.ty, &format!("%{}", p.name), out);
-            self.declare(p.name.clone(), VarInfo { ptr, ty: p.ty.clone() });
+            self.declare(
+                p.name.clone(),
+                VarInfo {
+                    ptr,
+                    ty: p.ty.clone(),
+                },
+            );
         }
 
         let terminated = self.emit_block(&closure.body, out, &closure.return_type, false)?;
@@ -601,7 +613,13 @@ impl Codegen {
                 );
             } else {
                 let ptr = self.emit_box(&p.ty, &format!("%{}", p.name), out);
-                self.declare(p.name.clone(), VarInfo { ptr, ty: p.ty.clone() });
+                self.declare(
+                    p.name.clone(),
+                    VarInfo {
+                        ptr,
+                        ty: p.ty.clone(),
+                    },
+                );
             }
         }
         let terminated = self.emit_block(&m.body, out, &m.return_type, false)?;
@@ -664,7 +682,13 @@ impl Codegen {
                 );
             } else {
                 let ptr = self.emit_box(&p.ty, &format!("%{}", p.name), out);
-                self.declare(p.name.clone(), VarInfo { ptr, ty: p.ty.clone() });
+                self.declare(
+                    p.name.clone(),
+                    VarInfo {
+                        ptr,
+                        ty: p.ty.clone(),
+                    },
+                );
             }
         }
         let terminated = self.emit_block(&init.body, out, &Type::Void, false)?;
@@ -719,7 +743,13 @@ impl Codegen {
                 );
             } else {
                 let ptr = self.emit_box(&p.ty, &format!("%{}", p.name), out);
-                self.declare(p.name.clone(), VarInfo { ptr, ty: p.ty.clone() });
+                self.declare(
+                    p.name.clone(),
+                    VarInfo {
+                        ptr,
+                        ty: p.ty.clone(),
+                    },
+                );
             }
         }
         let terminated = self.emit_block(&m.body, out, &m.return_type, false)?;
@@ -768,12 +798,7 @@ impl Codegen {
         .unwrap();
         writeln!(out, "entry:").unwrap();
         let selfobj = self.fresh("%selfobj");
-        writeln!(
-            out,
-            "  {} = bitcast i8* %selfraw to {}*",
-            selfobj, lty
-        )
-        .unwrap();
+        writeln!(out, "  {} = bitcast i8* %selfraw to {}*", selfobj, lty).unwrap();
         let selfslot = self.fresh("%selfslot");
         writeln!(out, "  {} = alloca {}*", selfslot, lty).unwrap();
         writeln!(out, "  store {}* {}, {}** {}", lty, selfobj, lty, selfslot).unwrap();
@@ -795,7 +820,13 @@ impl Codegen {
                 );
             } else {
                 let ptr = self.emit_box(&p.ty, &format!("%{}", p.name), out);
-                self.declare(p.name.clone(), VarInfo { ptr, ty: p.ty.clone() });
+                self.declare(
+                    p.name.clone(),
+                    VarInfo {
+                        ptr,
+                        ty: p.ty.clone(),
+                    },
+                );
             }
         }
         let terminated = self.emit_block(&m.body, out, &m.return_type, false)?;
@@ -862,7 +893,13 @@ impl Codegen {
                 );
             } else {
                 let ptr = self.emit_box(&p.ty, &format!("%{}", p.name), out);
-                self.declare(p.name.clone(), VarInfo { ptr, ty: p.ty.clone() });
+                self.declare(
+                    p.name.clone(),
+                    VarInfo {
+                        ptr,
+                        ty: p.ty.clone(),
+                    },
+                );
             }
         }
         let terminated = self.emit_block(&init.body, out, &Type::Void, false)?;
@@ -904,6 +941,258 @@ impl Codegen {
             writeln!(out, "  ret void").unwrap();
         }
         writeln!(out, "}}").unwrap();
+        writeln!(out).unwrap();
+        Ok(())
+    }
+
+    fn emit_witness(&mut self, conf: &Conformance, out: &mut String) -> Result<(), CodegenError> {
+        let protocol = self
+            .protocols
+            .get(&conf.protocol_name)
+            .cloned()
+            .ok_or_else(|| {
+                CodegenError::Message(format!("unknown protocol '{}'", conf.protocol_name))
+            })?;
+        let type_ident = conf.type_name.replace('.', "_");
+        let proto_ident = conf.protocol_name.replace('.', "_");
+        let assoc: HashMap<String, Type> = conf.associated.iter().cloned().collect();
+        let mut entries = Vec::new();
+
+        for (index, slot) in protocol.slots.iter().enumerate() {
+            match slot {
+                ProtocolSlot::Method { name, params, ret } => {
+                    let params: Vec<Type> =
+                        params.iter().map(|t| substitute_type(t, &assoc)).collect();
+                    let ret = substitute_type(ret, &assoc);
+                    let thunk = format!("__velo_wit_{}_{}_m{}", type_ident, proto_ident, index);
+                    let mut thunk_params = vec!["i8* %self".to_string()];
+                    for (i, ty) in params.iter().enumerate() {
+                        thunk_params.push(format!("{} %p{}", llvm_type(ty), i));
+                    }
+                    writeln!(
+                        out,
+                        "define {} @{}({}) {{",
+                        llvm_type(&ret),
+                        thunk,
+                        thunk_params.join(", ")
+                    )
+                    .unwrap();
+                    writeln!(out, "entry:").unwrap();
+                    let mut call_args = Vec::new();
+                    if conf.is_class {
+                        call_args.push("i8* %self".to_string());
+                    } else {
+                        let selfty = format!("%struct.{}*", conf.type_name);
+                        let obj = self.fresh("%witobj");
+                        writeln!(out, "  {} = bitcast i8* %self to {}", obj, selfty).unwrap();
+                        call_args.push(format!("{} {}", selfty, obj));
+                    }
+                    for (i, ty) in params.iter().enumerate() {
+                        call_args.push(format!("{} %p{}", llvm_type(ty), i));
+                    }
+                    let (callee, concrete_ret) = if conf.is_class {
+                        let (owner, method) = self
+                            .find_class_method_owner(&conf.type_name, name)
+                            .ok_or_else(|| {
+                            CodegenError::Message(format!(
+                                "class '{}' has no method '{}' for protocol '{}'",
+                                conf.type_name, name, conf.protocol_name
+                            ))
+                        })?;
+                        (format!("{}_{}", owner, method.name), method.return_type)
+                    } else {
+                        let ret = self
+                            .structs
+                            .get(&conf.type_name)
+                            .and_then(|s| s.methods.iter().find(|m| m.name == *name))
+                            .map(|m| m.return_type.clone())
+                            .or_else(|| {
+                                self.enums
+                                    .get(&conf.type_name)
+                                    .and_then(|e| e.methods.iter().find(|m| m.name == *name))
+                                    .map(|m| m.return_type.clone())
+                            })
+                            .ok_or_else(|| {
+                                CodegenError::Message(format!(
+                                    "type '{}' has no method '{}' for protocol '{}'",
+                                    conf.type_name, name, conf.protocol_name
+                                ))
+                            })?;
+                        (format!("{}_{}", conf.type_name, name), ret)
+                    };
+                    if concrete_ret == Type::Void {
+                        writeln!(out, "  call void @{}({})", callee, call_args.join(", ")).unwrap();
+                        writeln!(out, "  ret void").unwrap();
+                    } else {
+                        let dst = self.fresh("%witret");
+                        writeln!(
+                            out,
+                            "  {} = call {} @{}({})",
+                            dst,
+                            llvm_type(&concrete_ret),
+                            callee,
+                            call_args.join(", ")
+                        )
+                        .unwrap();
+                        writeln!(out, "  ret {} {}", llvm_type(&ret), dst).unwrap();
+                    }
+                    writeln!(out, "}}").unwrap();
+                    writeln!(out).unwrap();
+                    let sig = closure_fn_type(&params, &ret);
+                    entries.push(format!("i8* bitcast ({}* @{} to i8*)", sig, thunk));
+                }
+                ProtocolSlot::PropertyGet { name, ty } => {
+                    let ty = substitute_type(ty, &assoc);
+                    let thunk = format!("__velo_wit_{}_{}_g{}", type_ident, proto_ident, index);
+                    writeln!(out, "define {} @{}(i8* %self) {{", llvm_type(&ty), thunk).unwrap();
+                    writeln!(out, "entry:").unwrap();
+                    let (lty, index_in_type, offset) = if conf.is_class {
+                        let c = self.classes.get(&conf.type_name).ok_or_else(|| {
+                            CodegenError::Message(format!("unknown class '{}'", conf.type_name))
+                        })?;
+                        let idx = c
+                            .all_fields
+                            .iter()
+                            .position(|f| &f.name == name)
+                            .ok_or_else(|| {
+                                CodegenError::Message(format!(
+                                    "class '{}' has no property '{}'",
+                                    conf.type_name, name
+                                ))
+                            })?;
+                        (format!("%class.{}", conf.type_name), idx, 1)
+                    } else {
+                        let s = self.structs.get(&conf.type_name).ok_or_else(|| {
+                            CodegenError::Message(format!("unknown struct '{}'", conf.type_name))
+                        })?;
+                        let idx =
+                            s.fields
+                                .iter()
+                                .position(|f| &f.name == name)
+                                .ok_or_else(|| {
+                                    CodegenError::Message(format!(
+                                        "struct '{}' has no property '{}'",
+                                        conf.type_name, name
+                                    ))
+                                })?;
+                        (format!("%struct.{}", conf.type_name), idx, 0)
+                    };
+                    let obj = self.fresh("%witobj");
+                    writeln!(out, "  {} = bitcast i8* %self to {}*", obj, lty).unwrap();
+                    let field = self.fresh("%witfield");
+                    writeln!(
+                        out,
+                        "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
+                        field,
+                        lty,
+                        lty,
+                        obj,
+                        index_in_type + offset
+                    )
+                    .unwrap();
+                    let value = self.fresh("%witval");
+                    writeln!(
+                        out,
+                        "  {} = load {}, {}* {}",
+                        value,
+                        llvm_type(&ty),
+                        llvm_type(&ty),
+                        field
+                    )
+                    .unwrap();
+                    writeln!(out, "  ret {} {}", llvm_type(&ty), value).unwrap();
+                    writeln!(out, "}}").unwrap();
+                    writeln!(out).unwrap();
+                    entries.push(format!(
+                        "i8* bitcast ({} (i8*)* @{} to i8*)",
+                        llvm_type(&ty),
+                        thunk
+                    ));
+                }
+                ProtocolSlot::PropertySet { name, ty } => {
+                    let ty = substitute_type(ty, &assoc);
+                    let thunk = format!("__velo_wit_{}_{}_s{}", type_ident, proto_ident, index);
+                    writeln!(
+                        out,
+                        "define void @{}(i8* %self, {} %value) {{",
+                        thunk,
+                        llvm_type(&ty)
+                    )
+                    .unwrap();
+                    writeln!(out, "entry:").unwrap();
+                    let (lty, index_in_type, offset) = if conf.is_class {
+                        let c = self.classes.get(&conf.type_name).ok_or_else(|| {
+                            CodegenError::Message(format!("unknown class '{}'", conf.type_name))
+                        })?;
+                        let idx = c
+                            .all_fields
+                            .iter()
+                            .position(|f| &f.name == name)
+                            .ok_or_else(|| {
+                                CodegenError::Message(format!(
+                                    "class '{}' has no property '{}'",
+                                    conf.type_name, name
+                                ))
+                            })?;
+                        (format!("%class.{}", conf.type_name), idx, 1)
+                    } else {
+                        let s = self.structs.get(&conf.type_name).ok_or_else(|| {
+                            CodegenError::Message(format!("unknown struct '{}'", conf.type_name))
+                        })?;
+                        let idx =
+                            s.fields
+                                .iter()
+                                .position(|f| &f.name == name)
+                                .ok_or_else(|| {
+                                    CodegenError::Message(format!(
+                                        "struct '{}' has no property '{}'",
+                                        conf.type_name, name
+                                    ))
+                                })?;
+                        (format!("%struct.{}", conf.type_name), idx, 0)
+                    };
+                    let obj = self.fresh("%witobj");
+                    writeln!(out, "  {} = bitcast i8* %self to {}*", obj, lty).unwrap();
+                    let field = self.fresh("%witfield");
+                    writeln!(
+                        out,
+                        "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
+                        field,
+                        lty,
+                        lty,
+                        obj,
+                        index_in_type + offset
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "  store {} %value, {}* {}",
+                        llvm_type(&ty),
+                        llvm_type(&ty),
+                        field
+                    )
+                    .unwrap();
+                    writeln!(out, "  ret void").unwrap();
+                    writeln!(out, "}}").unwrap();
+                    writeln!(out).unwrap();
+                    entries.push(format!(
+                        "i8* bitcast (void (i8*, {})* @{} to i8*)",
+                        llvm_type(&ty),
+                        thunk
+                    ));
+                }
+            }
+        }
+
+        writeln!(
+            out,
+            "@__velo_witness_{}_{} = global [{} x i8*] [{}]",
+            type_ident,
+            proto_ident,
+            entries.len(),
+            entries.join(", ")
+        )
+        .unwrap();
         writeln!(out).unwrap();
         Ok(())
     }
@@ -1070,9 +1359,7 @@ impl Codegen {
         is_main: bool,
     ) -> Result<bool, CodegenError> {
         match stmt {
-            TypedStmt::VarDecl {
-                name, ty, init, ..
-            } => {
+            TypedStmt::VarDecl { name, ty, init, .. } => {
                 let val = self.emit_expr(init, out)?;
                 let ptr = self.emit_box(ty, &val, out);
                 self.declare(
@@ -1085,10 +1372,7 @@ impl Codegen {
                 Ok(false)
             }
             TypedStmt::TupleDecl {
-                names,
-                types,
-                init,
-                ..
+                names, types, init, ..
             } => {
                 let val = self.emit_expr(init, out)?;
                 let agg_ty = llvm_type(&init.ty);
@@ -1132,20 +1416,19 @@ impl Codegen {
                     let c = self.classes.get(struct_name).cloned().ok_or_else(|| {
                         CodegenError::Message(format!("unknown class {struct_name}"))
                     })?;
-                    let field_ty = c
-                        .all_fields
-                        .get(*index)
-                        .map(|f| f.ty.clone())
-                        .ok_or_else(|| {
-                            CodegenError::Message(format!(
-                                "class '{}' has no field index {}",
-                                struct_name, index
-                            ))
-                        })?;
+                    let field_ty =
+                        c.all_fields
+                            .get(*index)
+                            .map(|f| f.ty.clone())
+                            .ok_or_else(|| {
+                                CodegenError::Message(format!(
+                                    "class '{}' has no field index {}",
+                                    struct_name, index
+                                ))
+                            })?;
                     let ptr_ty = format!("%class.{}*", c.name);
                     let obj = self.fresh("%obj");
-                    writeln!(out, "  {} = load {}, {}* {}", obj, ptr_ty, ptr_ty, var_ptr)
-                        .unwrap();
+                    writeln!(out, "  {} = load {}, {}* {}", obj, ptr_ty, ptr_ty, var_ptr).unwrap();
                     let lty = format!("%class.{}", c.name);
                     let field_ptr = self.fresh("%fieldptr");
                     writeln!(
@@ -1207,9 +1490,9 @@ impl Codegen {
                 value,
                 ..
             } => {
-                let var = self.lookup(base).ok_or_else(|| {
-                    CodegenError::Message(format!("unknown var {base}"))
-                })?;
+                let var = self
+                    .lookup(base)
+                    .ok_or_else(|| CodegenError::Message(format!("unknown var {base}")))?;
                 let idx = self.emit_expr(index, out)?;
                 let val = self.emit_expr(value, out)?;
                 match base_ty {
@@ -1223,12 +1506,8 @@ impl Codegen {
                         .unwrap();
                         let typed = self.fresh("%lelem");
                         let elty = llvm_type(elem);
-                        writeln!(
-                            out,
-                            "  {} = bitcast i8* {} to {}*",
-                            typed, elem_ptr, elty
-                        )
-                        .unwrap();
+                        writeln!(out, "  {} = bitcast i8* {} to {}*", typed, elem_ptr, elty)
+                            .unwrap();
                         writeln!(out, "  store {} {}, {}* {}", elty, val, elty, typed).unwrap();
                     }
                     Type::Dictionary(key, val_ty) => {
@@ -1237,10 +1516,7 @@ impl Codegen {
                         let key_size = self.emit_sizeof(key, out);
                         let val_size = self.emit_sizeof(val_ty, out);
                         let kind = key_kind(key).ok_or_else(|| {
-                            CodegenError::Message(format!(
-                                "type '{}' is not a valid map key",
-                                key
-                            ))
+                            CodegenError::Message(format!("type '{}' is not a valid map key", key))
                         })?;
                         writeln!(
                             out,
@@ -1253,7 +1529,7 @@ impl Codegen {
                         return Err(CodegenError::Message(format!(
                             "type '{}' does not support subscript assignment",
                             other
-                        )))
+                        )));
                     }
                 }
                 Ok(false)
@@ -1274,8 +1550,7 @@ impl Codegen {
                 let self_ptr = if *is_class {
                     let ptr_ty = format!("%class.{}*", container);
                     let obj = self.fresh("%obj");
-                    writeln!(out, "  {} = load {}, {}* {}", obj, ptr_ty, ptr_ty, var.ptr)
-                        .unwrap();
+                    writeln!(out, "  {} = load {}, {}* {}", obj, ptr_ty, ptr_ty, var.ptr).unwrap();
                     obj
                 } else {
                     var.ptr
@@ -1292,6 +1567,54 @@ impl Codegen {
                     self_ptr,
                     llvm_type(&index.ty),
                     idx,
+                    llvm_type(&value.ty),
+                    val
+                )
+                .unwrap();
+                Ok(false)
+            }
+            TypedStmt::ProtocolPropertySet {
+                base, slot, value, ..
+            } => {
+                let var = self
+                    .lookup(base)
+                    .ok_or_else(|| CodegenError::Message(format!("unknown var {base}")))?;
+                let base_val = self.fresh("%pbase");
+                writeln!(
+                    out,
+                    "  {} = load %velo_proto, %velo_proto* {}",
+                    base_val, var.ptr
+                )
+                .unwrap();
+                let data = self.fresh("%pdata");
+                writeln!(out, "  {} = extractvalue %velo_proto {}, 0", data, base_val).unwrap();
+                let witness = self.fresh("%pwitness");
+                writeln!(
+                    out,
+                    "  {} = extractvalue %velo_proto {}, 1",
+                    witness, base_val
+                )
+                .unwrap();
+                let slots = self.fresh("%pslots");
+                writeln!(out, "  {} = bitcast i8* {} to i8**", slots, witness).unwrap();
+                let slot_ptr = self.fresh("%pslot");
+                writeln!(
+                    out,
+                    "  {} = getelementptr i8*, i8** {}, i64 {}",
+                    slot_ptr, slots, slot
+                )
+                .unwrap();
+                let fnptr = self.fresh("%pfn");
+                writeln!(out, "  {} = load i8*, i8** {}", fnptr, slot_ptr).unwrap();
+                let sig = format!("void (i8*, {})", llvm_type(&value.ty));
+                let target = self.fresh("%ptarget");
+                writeln!(out, "  {} = bitcast i8* {} to {}*", target, fnptr, sig).unwrap();
+                let val = self.emit_expr(value, out)?;
+                writeln!(
+                    out,
+                    "  call void {}(i8* {}, {} {})",
+                    target,
+                    data,
                     llvm_type(&value.ty),
                     val
                 )
@@ -1414,10 +1737,7 @@ impl Codegen {
                 }
             }
             TypedStmt::While {
-                label,
-                cond,
-                body,
-                ..
+                label, cond, body, ..
             } => {
                 let id = self.loop_count;
                 self.loop_count += 1;
@@ -1449,10 +1769,7 @@ impl Codegen {
                 Ok(false)
             }
             TypedStmt::RepeatWhile {
-                label,
-                body,
-                cond,
-                ..
+                label, body, cond, ..
             } => {
                 let id = self.loop_count;
                 self.loop_count += 1;
@@ -1493,12 +1810,26 @@ impl Codegen {
             } => {
                 if matches!(iterable.ty, Type::Dictionary(_, _)) {
                     return self.emit_map_for_in(
-                        label, bindings, binding_tys, iterable, body, ret_ty, is_main, out,
+                        label,
+                        bindings,
+                        binding_tys,
+                        iterable,
+                        body,
+                        ret_ty,
+                        is_main,
+                        out,
                     );
                 }
                 if matches!(iterable.ty, Type::String) {
                     return self.emit_string_for_in(
-                        label, bindings, binding_tys, iterable, body, ret_ty, is_main, out,
+                        label,
+                        bindings,
+                        binding_tys,
+                        iterable,
+                        body,
+                        ret_ty,
+                        is_main,
+                        out,
                     );
                 }
 
@@ -1536,11 +1867,9 @@ impl Codegen {
                     let range = self.emit_expr(iterable, out)?;
                     let range_ty = llvm_type(&iterable.ty);
                     let start = self.fresh("%range_start");
-                    writeln!(out, "  {} = extractvalue {} {}, 0", start, range_ty, range)
-                        .unwrap();
+                    writeln!(out, "  {} = extractvalue {} {}, 0", start, range_ty, range).unwrap();
                     let end = self.fresh("%range_end");
-                    writeln!(out, "  {} = extractvalue {} {}, 1", end, range_ty, range)
-                        .unwrap();
+                    writeln!(out, "  {} = extractvalue {} {}, 1", end, range_ty, range).unwrap();
                     writeln!(out, "  store i64 {}, i64* {}", start, current_ptr).unwrap();
                     let limit_ptr = self.fresh("%forlimit");
                     writeln!(out, "  {} = alloca i64", limit_ptr).unwrap();
@@ -1572,21 +1901,11 @@ impl Codegen {
                         len, limit
                     )
                     .unwrap();
-                    writeln!(
-                        out,
-                        "  {} = icmp slt i64 {}, {}",
-                        in_range, current, len
-                    )
-                    .unwrap();
+                    writeln!(out, "  {} = icmp slt i64 {}, {}", in_range, current, len).unwrap();
                 } else {
                     let end = self.fresh("%forend");
                     writeln!(out, "  {} = load i64, i64* {}", end, limit).unwrap();
-                    writeln!(
-                        out,
-                        "  {} = icmp slt i64 {}, {}",
-                        in_range, current, end
-                    )
-                    .unwrap();
+                    writeln!(out, "  {} = icmp slt i64 {}, {}", in_range, current, end).unwrap();
                 }
                 writeln!(
                     out,
@@ -1741,12 +2060,17 @@ impl Codegen {
                 Ok(true)
             }
             TypedStmt::Fallthrough(span) => {
-                let target = self.fallthrough_stack.last().cloned().flatten().ok_or_else(|| {
-                    CodegenError::Message(format!(
-                        "line {}: 'fallthrough' cannot be used in the last match arm",
-                        span.line
-                    ))
-                })?;
+                let target = self
+                    .fallthrough_stack
+                    .last()
+                    .cloned()
+                    .flatten()
+                    .ok_or_else(|| {
+                        CodegenError::Message(format!(
+                            "line {}: 'fallthrough' cannot be used in the last match arm",
+                            span.line
+                        ))
+                    })?;
                 writeln!(out, "  br label %{}", target).unwrap();
                 Ok(true)
             }
@@ -1781,12 +2105,7 @@ impl Codegen {
 
     fn emit_show(&mut self, ty: &Type, val: &str, out: &mut String) -> Result<(), CodegenError> {
         let text = self.emit_format_value(ty, val, out)?;
-        writeln!(
-            out,
-            "  call void @velo_show_string(%velo_string {})",
-            text
-        )
-        .unwrap();
+        writeln!(out, "  call void @velo_show_string(%velo_string {})", text).unwrap();
         Ok(())
     }
 
@@ -1799,9 +2118,11 @@ impl Codegen {
     ) -> Result<String, CodegenError> {
         match ty {
             Type::Enum(name) => {
-                let e = self.enums.get(name).cloned().ok_or_else(|| {
-                    CodegenError::Message(format!("unknown enum {name}"))
-                })?;
+                let e = self
+                    .enums
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| CodegenError::Message(format!("unknown enum {name}")))?;
                 let agg = llvm_type(ty);
                 let tag = self.fresh("%enumtag");
                 writeln!(out, "  {} = extractvalue {} {}, 0", tag, agg, val).unwrap();
@@ -1824,12 +2145,7 @@ impl Codegen {
                         format!("enumstrnext{id}_{i}")
                     };
                     let cond = self.fresh("%enumcase");
-                    writeln!(
-                        out,
-                        "  {} = icmp eq i32 {}, {}",
-                        cond, tag, case.tag
-                    )
-                    .unwrap();
+                    writeln!(out, "  {} = icmp eq i32 {}, {}", cond, tag, case.tag).unwrap();
                     writeln!(
                         out,
                         "  br i1 {}, label %{}, label %{}",
@@ -1838,12 +2154,7 @@ impl Codegen {
                     .unwrap();
                     writeln!(out, "{}:", case_l).unwrap();
                     let text = self.emit_string_const(&case.name, out)?;
-                    writeln!(
-                        out,
-                        "  store %velo_string {}, %velo_string* {}",
-                        text, slot
-                    )
-                    .unwrap();
+                    writeln!(out, "  store %velo_string {}, %velo_string* {}", text, slot).unwrap();
                     writeln!(out, "  br label %{}", end_l).unwrap();
                     writeln!(out, "{}:", next_l).unwrap();
                 }
@@ -1857,19 +2168,18 @@ impl Codegen {
                 writeln!(out, "  br label %{}", end_l).unwrap();
                 writeln!(out, "{}:", end_l).unwrap();
                 let dst = self.fresh("%enumstrval");
-                writeln!(
-                    out,
-                    "  {} = load %velo_string, %velo_string* {}",
-                    dst, slot
-                )
-                .unwrap();
+                writeln!(out, "  {} = load %velo_string, %velo_string* {}", dst, slot).unwrap();
                 Ok(dst)
             }
             Type::String => Ok(val.to_string()),
             Type::Bool => {
                 let dst = self.fresh("%fs");
-                writeln!(out, "  {} = call %velo_string @velo_to_string_bool(i1 {})", dst, val)
-                    .unwrap();
+                writeln!(
+                    out,
+                    "  {} = call %velo_string @velo_to_string_bool(i1 {})",
+                    dst, val
+                )
+                .unwrap();
                 Ok(dst)
             }
             Type::Character => {
@@ -1941,12 +2251,7 @@ impl Codegen {
                 let end_l = format!("fmtend{id}");
                 let slot = self.fresh("%fmtslot");
                 writeln!(out, "  {} = alloca %velo_string", slot).unwrap();
-                writeln!(
-                    out,
-                    "  br i1 {}, label %{}, label %{}",
-                    has, some_l, none_l
-                )
-                .unwrap();
+                writeln!(out, "  br i1 {}, label %{}, label %{}", has, some_l, none_l).unwrap();
                 writeln!(out, "{}:", some_l).unwrap();
                 let some_val = self.emit_format_value(inner, &payload, out)?;
                 writeln!(
@@ -1967,12 +2272,7 @@ impl Codegen {
                 writeln!(out, "  br label %{}", end_l).unwrap();
                 writeln!(out, "{}:", end_l).unwrap();
                 let dst = self.fresh("%fmtopt");
-                writeln!(
-                    out,
-                    "  {} = load %velo_string, %velo_string* {}",
-                    dst, slot
-                )
-                .unwrap();
+                writeln!(out, "  {} = load %velo_string, %velo_string* {}", dst, slot).unwrap();
                 Ok(dst)
             }
             Type::Tuple(items) => {
@@ -2038,7 +2338,12 @@ impl Codegen {
         let i = self.fresh("%fmti");
         writeln!(out, "  {} = load i64, i64* {}", i, idx).unwrap();
         let len = self.fresh("%fmtlen");
-        writeln!(out, "  {} = call i64 @velo_list_len(%velo_list* {})", len, listp).unwrap();
+        writeln!(
+            out,
+            "  {} = call i64 @velo_list_len(%velo_list* {})",
+            len, listp
+        )
+        .unwrap();
         let in_range = self.fresh("%fmtin");
         writeln!(out, "  {} = icmp slt i64 {}, {}", in_range, i, len).unwrap();
         writeln!(
@@ -2062,9 +2367,19 @@ impl Codegen {
         writeln!(out, "{}:", sep_l).unwrap();
         let sep = self.emit_string_const(", ", out)?;
         let acc_v = self.fresh("%fmtaccv");
-        writeln!(out, "  {} = load %velo_string, %velo_string* {}", acc_v, acc).unwrap();
+        writeln!(
+            out,
+            "  {} = load %velo_string, %velo_string* {}",
+            acc_v, acc
+        )
+        .unwrap();
         let joined = self.emit_concat(&acc_v, &sep, out);
-        writeln!(out, "  store %velo_string {}, %velo_string* {}", joined, acc).unwrap();
+        writeln!(
+            out,
+            "  store %velo_string {}, %velo_string* {}",
+            joined, acc
+        )
+        .unwrap();
         writeln!(out, "  br label %{}", elem_l).unwrap();
 
         writeln!(out, "{}:", elem_l).unwrap();
@@ -2082,9 +2397,19 @@ impl Codegen {
         writeln!(out, "  {} = load {}, {}* {}", elem_val, elty, elty, typed).unwrap();
         let text = self.emit_format_value(elem, &elem_val, out)?;
         let acc_v2 = self.fresh("%fmtaccv");
-        writeln!(out, "  {} = load %velo_string, %velo_string* {}", acc_v2, acc).unwrap();
+        writeln!(
+            out,
+            "  {} = load %velo_string, %velo_string* {}",
+            acc_v2, acc
+        )
+        .unwrap();
         let joined2 = self.emit_concat(&acc_v2, &text, out);
-        writeln!(out, "  store %velo_string {}, %velo_string* {}", joined2, acc).unwrap();
+        writeln!(
+            out,
+            "  store %velo_string {}, %velo_string* {}",
+            joined2, acc
+        )
+        .unwrap();
         let next = self.fresh("%fmtnext");
         writeln!(out, "  {} = add i64 {}, 1", next, i).unwrap();
         writeln!(out, "  store i64 {}, i64* {}", next, idx).unwrap();
@@ -2131,7 +2456,12 @@ impl Codegen {
         let i = self.fresh("%fmti");
         writeln!(out, "  {} = load i64, i64* {}", i, idx).unwrap();
         let len = self.fresh("%fmtlen");
-        writeln!(out, "  {} = call i64 @velo_map_len(%velo_map* {})", len, mapp).unwrap();
+        writeln!(
+            out,
+            "  {} = call i64 @velo_map_len(%velo_map* {})",
+            len, mapp
+        )
+        .unwrap();
         let in_range = self.fresh("%fmtin");
         writeln!(out, "  {} = icmp slt i64 {}, {}", in_range, i, len).unwrap();
         writeln!(
@@ -2155,9 +2485,19 @@ impl Codegen {
         writeln!(out, "{}:", sep_l).unwrap();
         let sep = self.emit_string_const(", ", out)?;
         let acc_v = self.fresh("%fmtaccv");
-        writeln!(out, "  {} = load %velo_string, %velo_string* {}", acc_v, acc).unwrap();
+        writeln!(
+            out,
+            "  {} = load %velo_string, %velo_string* {}",
+            acc_v, acc
+        )
+        .unwrap();
         let joined = self.emit_concat(&acc_v, &sep, out);
-        writeln!(out, "  store %velo_string {}, %velo_string* {}", joined, acc).unwrap();
+        writeln!(
+            out,
+            "  store %velo_string {}, %velo_string* {}",
+            joined, acc
+        )
+        .unwrap();
         writeln!(out, "  br label %{}", elem_l).unwrap();
 
         writeln!(out, "{}:", elem_l).unwrap();
@@ -2185,14 +2525,34 @@ impl Codegen {
         .unwrap();
         let key_text = self.emit_format_value(key_ty, &key_val, out)?;
         let acc_k = self.fresh("%fmtacck");
-        writeln!(out, "  {} = load %velo_string, %velo_string* {}", acc_k, acc).unwrap();
+        writeln!(
+            out,
+            "  {} = load %velo_string, %velo_string* {}",
+            acc_k, acc
+        )
+        .unwrap();
         let joined_k = self.emit_concat(&acc_k, &key_text, out);
-        writeln!(out, "  store %velo_string {}, %velo_string* {}", joined_k, acc).unwrap();
+        writeln!(
+            out,
+            "  store %velo_string {}, %velo_string* {}",
+            joined_k, acc
+        )
+        .unwrap();
         let colon = self.emit_string_const(": ", out)?;
         let acc_c = self.fresh("%fmtaccc");
-        writeln!(out, "  {} = load %velo_string, %velo_string* {}", acc_c, acc).unwrap();
+        writeln!(
+            out,
+            "  {} = load %velo_string, %velo_string* {}",
+            acc_c, acc
+        )
+        .unwrap();
         let joined_c = self.emit_concat(&acc_c, &colon, out);
-        writeln!(out, "  store %velo_string {}, %velo_string* {}", joined_c, acc).unwrap();
+        writeln!(
+            out,
+            "  store %velo_string {}, %velo_string* {}",
+            joined_c, acc
+        )
+        .unwrap();
 
         let val_ptr = self.fresh("%fmtvalptr");
         writeln!(
@@ -2218,9 +2578,19 @@ impl Codegen {
         .unwrap();
         let val_text = self.emit_format_value(val_ty, &entry_val, out)?;
         let acc_vv = self.fresh("%fmtaccvv");
-        writeln!(out, "  {} = load %velo_string, %velo_string* {}", acc_vv, acc).unwrap();
+        writeln!(
+            out,
+            "  {} = load %velo_string, %velo_string* {}",
+            acc_vv, acc
+        )
+        .unwrap();
         let joined_v = self.emit_concat(&acc_vv, &val_text, out);
-        writeln!(out, "  store %velo_string {}, %velo_string* {}", joined_v, acc).unwrap();
+        writeln!(
+            out,
+            "  store %velo_string {}, %velo_string* {}",
+            joined_v, acc
+        )
+        .unwrap();
         let next = self.fresh("%fmtnext");
         writeln!(out, "  {} = add i64 {}, 1", next, i).unwrap();
         writeln!(out, "  store i64 {}, i64* {}", next, idx).unwrap();
@@ -2260,7 +2630,14 @@ impl Codegen {
 
     fn bitcast_to_i8(&mut self, value: &str, ty: &Type, out: &mut String) -> String {
         let dst = self.fresh("%as_i8");
-        writeln!(out, "  {} = bitcast {} {} to i8*", dst, llvm_type(ty), value).unwrap();
+        writeln!(
+            out,
+            "  {} = bitcast {} {} to i8*",
+            dst,
+            llvm_type(ty),
+            value
+        )
+        .unwrap();
         dst
     }
 
@@ -2270,6 +2647,22 @@ impl Codegen {
             let c = self.classes.get(&name)?;
             if let Some(init) = &c.init {
                 return Some((name, init.clone()));
+            }
+            cursor = c.superclass.clone();
+        }
+        None
+    }
+
+    fn find_class_method_owner(
+        &self,
+        class_name: &str,
+        method: &str,
+    ) -> Option<(String, TypedMethod)> {
+        let mut cursor = Some(class_name.to_string());
+        while let Some(name) = cursor {
+            let c = self.classes.get(&name)?;
+            if let Some(m) = c.methods.iter().find(|m| m.name == method) {
+                return Some((name, m.clone()));
             }
             cursor = c.superclass.clone();
         }
@@ -2291,17 +2684,18 @@ impl Codegen {
     fn emit_sizeof(&mut self, ty: &Type, out: &mut String) -> String {
         let lty = llvm_type(ty);
         let gep = self.fresh("%szp");
-        writeln!(out, "  {} = getelementptr {}, {}* null, i64 1", gep, lty, lty).unwrap();
+        writeln!(
+            out,
+            "  {} = getelementptr {}, {}* null, i64 1",
+            gep, lty, lty
+        )
+        .unwrap();
         let sz = self.fresh("%sz");
         writeln!(out, "  {} = ptrtoint {}* {} to i64", sz, lty, gep).unwrap();
         sz
     }
 
-    fn emit_lvalue(
-        &mut self,
-        expr: &TypedExpr,
-        _out: &mut String,
-    ) -> Result<String, CodegenError> {
+    fn emit_lvalue(&mut self, expr: &TypedExpr, _out: &mut String) -> Result<String, CodegenError> {
         match &expr.kind {
             TypedExprKind::Ident(name) => self
                 .lookup(name)
@@ -2363,8 +2757,14 @@ impl Codegen {
                     let value = self.emit_expr(item, out)?;
                     let slot = self.store_temp_value(&item.ty, &value, out);
                     let bytes = self.fresh("%listbytes");
-                    writeln!(out, "  {} = bitcast {}* {} to i8*", bytes, llvm_type(&item.ty), slot)
-                        .unwrap();
+                    writeln!(
+                        out,
+                        "  {} = bitcast {}* {} to i8*",
+                        bytes,
+                        llvm_type(&item.ty),
+                        slot
+                    )
+                    .unwrap();
                     let size = self.emit_sizeof(&item.ty, out);
                     writeln!(
                         out,
@@ -2407,10 +2807,7 @@ impl Codegen {
                     let key_size = self.emit_sizeof(&key.ty, out);
                     let val_size = self.emit_sizeof(&value.ty, out);
                     let kind = key_kind(&key.ty).ok_or_else(|| {
-                        CodegenError::Message(format!(
-                            "type '{}' is not a valid map key",
-                            key.ty
-                        ))
+                        CodegenError::Message(format!("type '{}' is not a valid map key", key.ty))
                     })?;
                     writeln!(
                         out,
@@ -2473,10 +2870,7 @@ impl Codegen {
                         let key_size = self.emit_sizeof(key, out);
                         let val_size = self.emit_sizeof(value_ty, out);
                         let kind = key_kind(key).ok_or_else(|| {
-                            CodegenError::Message(format!(
-                                "type '{}' is not a valid map key",
-                                key
-                            ))
+                            CodegenError::Message(format!("type '{}' is not a valid map key", key))
                         })?;
                         let found = self.fresh("%mapfind");
                         writeln!(
@@ -2513,12 +2907,8 @@ impl Codegen {
                         )
                         .unwrap();
                         let opt2 = self.fresh("%opt");
-                        writeln!(
-                            out,
-                            "  {} = insertvalue {} {}, i1 1, 0",
-                            opt2, opt_ty, opt1
-                        )
-                        .unwrap();
+                        writeln!(out, "  {} = insertvalue {} {}, i1 1, 0", opt2, opt_ty, opt1)
+                            .unwrap();
                         writeln!(out, "  br label %{}", end_l).unwrap();
                         writeln!(out, "{}:", none_l).unwrap();
                         writeln!(out, "  br label %{}", end_l).unwrap();
@@ -2580,8 +2970,12 @@ impl Codegen {
                     Type::Array(_) => {
                         let p = self.store_temp_value(&value.ty, &val, out);
                         let dst = self.fresh("%count");
-                        writeln!(out, "  {} = call i64 @velo_list_len(%velo_list* {})", dst, p)
-                            .unwrap();
+                        writeln!(
+                            out,
+                            "  {} = call i64 @velo_list_len(%velo_list* {})",
+                            dst, p
+                        )
+                        .unwrap();
                         Ok(dst)
                     }
                     Type::Dictionary(_, _) => {
@@ -2593,12 +2987,7 @@ impl Codegen {
                     }
                     Type::String => {
                         let dst = self.fresh("%count");
-                        writeln!(
-                            out,
-                            "  {} = extractvalue %velo_string {}, 1",
-                            dst, val
-                        )
-                        .unwrap();
+                        writeln!(out, "  {} = extractvalue %velo_string {}, 1", dst, val).unwrap();
                         Ok(dst)
                     }
                     other => Err(CodegenError::Message(format!(
@@ -2613,19 +3002,19 @@ impl Codegen {
                     _ => {
                         return Err(CodegenError::Message(
                             "'append' target must be a variable".into(),
-                        ))
+                        ));
                     }
                 };
-                let var = self.lookup(&list_name).ok_or_else(|| {
-                    CodegenError::Message(format!("unknown var {list_name}"))
-                })?;
+                let var = self
+                    .lookup(&list_name)
+                    .ok_or_else(|| CodegenError::Message(format!("unknown var {list_name}")))?;
                 let elem_ty = match &list.ty {
                     Type::Array(elem) => elem.as_ref().clone(),
                     other => {
                         return Err(CodegenError::Message(format!(
                             "'append' requires a List, found '{}'",
                             other
-                        )))
+                        )));
                     }
                 };
                 let value_val = self.emit_expr(value, out)?;
@@ -2659,9 +3048,11 @@ impl Codegen {
                 Ok(dst)
             }
             TypedExprKind::FunctionRef(name) => {
-                let f = self.functions.get(name).cloned().ok_or_else(|| {
-                    CodegenError::Message(format!("unknown function {name}"))
-                })?;
+                let f = self
+                    .functions
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| CodegenError::Message(format!("unknown function {name}")))?;
                 let param_tys: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
                 let sig = closure_fn_type(&param_tys, &f.return_type);
                 let fnptr = self.fresh("%fnptr");
@@ -2707,13 +3098,11 @@ impl Codegen {
                     )
                     .unwrap();
                     let size = self.fresh("%envsize");
-                    writeln!(out, "  {} = ptrtoint {}* {} to i64", size, env_ty, gep)
-                        .unwrap();
+                    writeln!(out, "  {} = ptrtoint {}* {} to i64", size, env_ty, gep).unwrap();
                     let raw = self.fresh("%envraw");
                     writeln!(out, "  {} = call i8* @malloc(i64 {})", raw, size).unwrap();
                     let envp = self.fresh("%envp");
-                    writeln!(out, "  {} = bitcast i8* {} to {}*", envp, raw, env_ty)
-                        .unwrap();
+                    writeln!(out, "  {} = bitcast i8* {} to {}*", envp, raw, env_ty).unwrap();
                     for (i, capture) in captures.iter().enumerate() {
                         let cell = self.emit_lvalue(capture, out)?;
                         let lty = llvm_type(&capture.ty);
@@ -2724,12 +3113,7 @@ impl Codegen {
                             field, env_ty, env_ty, envp, i
                         )
                         .unwrap();
-                        writeln!(
-                            out,
-                            "  store {}* {}, {}** {}",
-                            lty, cell, lty, field
-                        )
-                        .unwrap();
+                        writeln!(out, "  store {}* {}, {}** {}", lty, cell, lty, field).unwrap();
                     }
                     raw
                 };
@@ -2740,7 +3124,7 @@ impl Codegen {
                         return Err(CodegenError::Message(format!(
                             "closure expression has non-function type '{}'",
                             other
-                        )))
+                        )));
                     }
                 };
                 let sig = closure_fn_type(&params, &ret);
@@ -2766,6 +3150,156 @@ impl Codegen {
                 )
                 .unwrap();
                 Ok(closure)
+            }
+            TypedExprKind::ProtocolBox {
+                value,
+                protocol,
+                type_name,
+                is_class,
+            } => {
+                let val = self.emit_expr(value, out)?;
+                let p =
+                    self.protocols.get(protocol).cloned().ok_or_else(|| {
+                        CodegenError::Message(format!("unknown protocol {protocol}"))
+                    })?;
+                let data = if *is_class {
+                    self.bitcast_to_i8(&val, &value.ty, out)
+                } else {
+                    let size = static_size(&value.ty, &self.structs, &self.enums, &self.classes);
+                    let raw = self.fresh("%boxraw");
+                    writeln!(out, "  {} = call i8* @malloc(i64 {})", raw, size).unwrap();
+                    let slot = self.fresh("%boxslot");
+                    writeln!(
+                        out,
+                        "  {} = bitcast i8* {} to {}*",
+                        slot,
+                        raw,
+                        llvm_type(&value.ty)
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "  store {} {}, {}* {}",
+                        llvm_type(&value.ty),
+                        val,
+                        llvm_type(&value.ty),
+                        slot
+                    )
+                    .unwrap();
+                    raw
+                };
+                let type_ident = type_name.replace('.', "_");
+                let proto_ident = protocol.replace('.', "_");
+                let witness = self.fresh("%witness");
+                writeln!(
+                    out,
+                    "  {} = bitcast [{} x i8*]* @__velo_witness_{}_{} to i8*",
+                    witness,
+                    p.slots.len(),
+                    type_ident,
+                    proto_ident
+                )
+                .unwrap();
+                let partial = self.fresh("%proto");
+                writeln!(
+                    out,
+                    "  {} = insertvalue %velo_proto undef, i8* {}, 0",
+                    partial, data
+                )
+                .unwrap();
+                let result = self.fresh("%proto");
+                writeln!(
+                    out,
+                    "  {} = insertvalue %velo_proto {}, i8* {}, 1",
+                    result, partial, witness
+                )
+                .unwrap();
+                Ok(result)
+            }
+            TypedExprKind::ProtocolMethodCall {
+                base,
+                protocol,
+                slot,
+                args,
+            } => {
+                let base_val = self.emit_expr(base, out)?;
+                let data = self.fresh("%pdata");
+                writeln!(out, "  {} = extractvalue %velo_proto {}, 0", data, base_val).unwrap();
+                let witness = self.fresh("%pwitness");
+                writeln!(
+                    out,
+                    "  {} = extractvalue %velo_proto {}, 1",
+                    witness, base_val
+                )
+                .unwrap();
+                let slots = self.fresh("%pslots");
+                writeln!(out, "  {} = bitcast i8* {} to i8**", slots, witness).unwrap();
+                let slot_ptr = self.fresh("%pslot");
+                writeln!(
+                    out,
+                    "  {} = getelementptr i8*, i8** {}, i64 {}",
+                    slot_ptr, slots, slot
+                )
+                .unwrap();
+                let fnptr = self.fresh("%pfn");
+                writeln!(out, "  {} = load i8*, i8** {}", fnptr, slot_ptr).unwrap();
+                let params: Vec<Type> = args.iter().map(|a| a.value.ty.clone()).collect();
+                let sig = closure_fn_type(&params, &expr.ty);
+                let target = self.fresh("%ptarget");
+                writeln!(out, "  {} = bitcast i8* {} to {}*", target, fnptr, sig).unwrap();
+                let mut arg_strs = vec![format!("i8* {}", data)];
+                for a in args {
+                    let value = self.emit_expr(&a.value, out)?;
+                    arg_strs.push(format!("{} {}", llvm_type(&a.value.ty), value));
+                }
+                let result = self.fresh("%pcall");
+                writeln!(
+                    out,
+                    "  {} = call {} {}({})",
+                    result,
+                    llvm_type(&expr.ty),
+                    target,
+                    arg_strs.join(", ")
+                )
+                .unwrap();
+                Ok(result)
+            }
+            TypedExprKind::ProtocolPropertyGet { base, slot, ty, .. } => {
+                let base_val = self.emit_expr(base, out)?;
+                let data = self.fresh("%pdata");
+                writeln!(out, "  {} = extractvalue %velo_proto {}, 0", data, base_val).unwrap();
+                let witness = self.fresh("%pwitness");
+                writeln!(
+                    out,
+                    "  {} = extractvalue %velo_proto {}, 1",
+                    witness, base_val
+                )
+                .unwrap();
+                let slots = self.fresh("%pslots");
+                writeln!(out, "  {} = bitcast i8* {} to i8**", slots, witness).unwrap();
+                let slot_ptr = self.fresh("%pslot");
+                writeln!(
+                    out,
+                    "  {} = getelementptr i8*, i8** {}, i64 {}",
+                    slot_ptr, slots, slot
+                )
+                .unwrap();
+                let fnptr = self.fresh("%pfn");
+                writeln!(out, "  {} = load i8*, i8** {}", fnptr, slot_ptr).unwrap();
+                let sig = format!("{} (i8*)*", llvm_type(ty));
+                let target = self.fresh("%ptarget");
+                writeln!(out, "  {} = bitcast i8* {} to {}*", target, fnptr, sig).unwrap();
+                let result = self.fresh("%pget");
+                writeln!(
+                    out,
+                    "  {} = call {} {}(i8* {})",
+                    result,
+                    llvm_type(ty),
+                    target,
+                    data
+                )
+                .unwrap();
+                Ok(result)
             }
             TypedExprKind::Group(inner) => self.emit_expr(inner, out),
             TypedExprKind::Unary { op, expr: inner } => {
@@ -2800,9 +3334,10 @@ impl Codegen {
                 self.emit_binary(*op, left, right, &expr.ty, out)
             }
             TypedExprKind::Call { callee, args } => {
-                let f = self.functions.get(callee).cloned().ok_or_else(|| {
-                    CodegenError::Message(format!("unknown function {callee}"))
-                })?;
+                let f =
+                    self.functions.get(callee).cloned().ok_or_else(|| {
+                        CodegenError::Message(format!("unknown function {callee}"))
+                    })?;
                 let mut arg_strs = Vec::new();
                 for (a, p) in args.iter().zip(f.params.iter()) {
                     if p.inout {
@@ -2833,18 +3368,21 @@ impl Codegen {
             TypedExprKind::CallValue { callee, args } => {
                 let closure = self.emit_expr(callee, out)?;
                 let fnptr = self.fresh("%fnptr");
-                writeln!(out, "  {} = extractvalue %velo_closure {}, 0", fnptr, closure)
-                    .unwrap();
+                writeln!(
+                    out,
+                    "  {} = extractvalue %velo_closure {}, 0",
+                    fnptr, closure
+                )
+                .unwrap();
                 let env = self.fresh("%envp");
-                writeln!(out, "  {} = extractvalue %velo_closure {}, 1", env, closure)
-                    .unwrap();
+                writeln!(out, "  {} = extractvalue %velo_closure {}, 1", env, closure).unwrap();
                 let (params, ret) = match &callee.ty {
                     Type::Function(params, ret) => (params.clone(), ret.as_ref().clone()),
                     other => {
                         return Err(CodegenError::Message(format!(
                             "call target has non-function type '{}'",
                             other
-                        )))
+                        )));
                     }
                 };
                 let sig = closure_fn_type(&params, &ret);
@@ -2880,12 +3418,7 @@ impl Codegen {
                 if let Some(init) = &s.init {
                     let ptr = self.fresh("%init");
                     writeln!(out, "  {} = alloca {}", ptr, lty).unwrap();
-                    writeln!(
-                        out,
-                        "  store {} zeroinitializer, {}* {}",
-                        lty, lty, ptr
-                    )
-                    .unwrap();
+                    writeln!(out, "  store {} zeroinitializer, {}* {}", lty, lty, ptr).unwrap();
                     let mut arg_strs = vec![format!("{}* {}", lty, ptr)];
                     for (a, p) in args.iter().zip(init.params.iter()) {
                         if p.inout {
@@ -2936,9 +3469,10 @@ impl Codegen {
                 args,
                 ..
             } => {
-                let e = self.enums.get(enum_name).cloned().ok_or_else(|| {
-                    CodegenError::Message(format!("unknown enum {enum_name}"))
-                })?;
+                let e =
+                    self.enums.get(enum_name).cloned().ok_or_else(|| {
+                        CodegenError::Message(format!("unknown enum {enum_name}"))
+                    })?;
                 let lty = format!("%enum.{}", e.name);
                 if args.is_empty() {
                     let dst = self.fresh("%enumval");
@@ -3019,13 +3553,12 @@ impl Codegen {
                 Ok(dst)
             }
             TypedExprKind::ConstructClass {
-                class_name,
-                args,
-                ..
+                class_name, args, ..
             } => {
-                let c = self.classes.get(class_name).cloned().ok_or_else(|| {
-                    CodegenError::Message(format!("unknown class {class_name}"))
-                })?;
+                let c =
+                    self.classes.get(class_name).cloned().ok_or_else(|| {
+                        CodegenError::Message(format!("unknown class {class_name}"))
+                    })?;
                 let lty = format!("%class.{}", c.name);
                 let size_gep = self.fresh("%classsize_gep");
                 writeln!(
@@ -3096,16 +3629,16 @@ impl Codegen {
                     let c = self.classes.get(struct_name).cloned().ok_or_else(|| {
                         CodegenError::Message(format!("unknown class {struct_name}"))
                     })?;
-                    let field_ty = c
-                        .all_fields
-                        .get(*index)
-                        .map(|f| f.ty.clone())
-                        .ok_or_else(|| {
-                            CodegenError::Message(format!(
-                                "class '{}' has no field index {}",
-                                struct_name, index
-                            ))
-                        })?;
+                    let field_ty =
+                        c.all_fields
+                            .get(*index)
+                            .map(|f| f.ty.clone())
+                            .ok_or_else(|| {
+                                CodegenError::Message(format!(
+                                    "class '{}' has no field index {}",
+                                    struct_name, index
+                                ))
+                            })?;
                     let lty = format!("%class.{}", c.name);
                     let field_ptr = self.fresh("%fieldptr");
                     writeln!(
@@ -3133,16 +3666,12 @@ impl Codegen {
                     let s = self.structs.get(struct_name).cloned().ok_or_else(|| {
                         CodegenError::Message(format!("unknown struct {struct_name}"))
                     })?;
-                    let field_ty = s
-                        .fields
-                        .get(*index)
-                        .map(|f| f.ty.clone())
-                        .ok_or_else(|| {
-                            CodegenError::Message(format!(
-                                "struct '{}' has no field index {}",
-                                struct_name, index
-                            ))
-                        })?;
+                    let field_ty = s.fields.get(*index).map(|f| f.ty.clone()).ok_or_else(|| {
+                        CodegenError::Message(format!(
+                            "struct '{}' has no field index {}",
+                            struct_name, index
+                        ))
+                    })?;
                     let slot = self.store_temp_value(&base.ty, &value, out);
                     let lty = llvm_type(&base.ty);
                     let field_ptr = self.fresh("%fieldptr");
@@ -3173,14 +3702,12 @@ impl Codegen {
                 is_class,
             } => {
                 if *is_class {
-                    let m = self
-                        .find_class_method(struct_name, method)
-                        .ok_or_else(|| {
-                            CodegenError::Message(format!(
-                                "class '{}' has no method '{}'",
-                                struct_name, method
-                            ))
-                        })?;
+                    let m = self.find_class_method(struct_name, method).ok_or_else(|| {
+                        CodegenError::Message(format!(
+                            "class '{}' has no method '{}'",
+                            struct_name, method
+                        ))
+                    })?;
                     let slot = self.class_slots[struct_name]
                         .iter()
                         .position(|name| name == method)
@@ -3213,13 +3740,14 @@ impl Codegen {
                     .unwrap();
                     let fnptr = self.fresh("%fnptr");
                     writeln!(out, "  {} = load i8*, i8** {}", fnptr, slot_ptr).unwrap();
-                    let sig = closure_fn_type(&m.params.iter().map(|p| p.ty.clone()).collect::<Vec<_>>(), &m.return_type);
+                    let sig = closure_fn_type(
+                        &m.params.iter().map(|p| p.ty.clone()).collect::<Vec<_>>(),
+                        &m.return_type,
+                    );
                     let target = self.fresh("%target");
                     writeln!(out, "  {} = bitcast i8* {} to {}*", target, fnptr, sig).unwrap();
-                    let mut arg_strs = vec![format!(
-                        "i8* {}",
-                        self.bitcast_to_i8(&obj, &base.ty, out)
-                    )];
+                    let mut arg_strs =
+                        vec![format!("i8* {}", self.bitcast_to_i8(&obj, &base.ty, out))];
                     for (a, p) in args.iter().zip(m.params.iter()) {
                         if p.inout {
                             let target = self.emit_lvalue(&a.value, out)?;
@@ -3279,8 +3807,7 @@ impl Codegen {
                     }
                     let callee = format!("{}_{}", struct_name, m.name);
                     if m.return_type == Type::Void {
-                        writeln!(out, "  call void @{}({})", callee, arg_strs.join(", "))
-                            .unwrap();
+                        writeln!(out, "  call void @{}({})", callee, arg_strs.join(", ")).unwrap();
                         Ok("0".into())
                     } else {
                         let dst = self.fresh("%call");
@@ -3311,7 +3838,7 @@ impl Codegen {
                         return Err(CodegenError::Message(format!(
                             "optional field base has type '{}'",
                             other
-                        )))
+                        )));
                     }
                 };
                 let agg = llvm_type(&base.ty);
@@ -3322,33 +3849,32 @@ impl Codegen {
                 let opt_ty = llvm_type(&expr.ty);
                 let slot = self.fresh("%optslot");
                 writeln!(out, "  {} = alloca {}", slot, opt_ty).unwrap();
-                writeln!(out, "  store {} zeroinitializer, {}* {}", opt_ty, opt_ty, slot)
-                    .unwrap();
+                writeln!(
+                    out,
+                    "  store {} zeroinitializer, {}* {}",
+                    opt_ty, opt_ty, slot
+                )
+                .unwrap();
                 let id = self.if_count;
                 self.if_count += 1;
                 let some_l = format!("optsome{id}");
                 let end_l = format!("optend{id}");
-                writeln!(
-                    out,
-                    "  br i1 {}, label %{}, label %{}",
-                    has, some_l, end_l
-                )
-                .unwrap();
+                writeln!(out, "  br i1 {}, label %{}, label %{}", has, some_l, end_l).unwrap();
                 writeln!(out, "{}:", some_l).unwrap();
                 let (field_ty, field_ptr) = if *is_class {
                     let c = self.classes.get(struct_name).cloned().ok_or_else(|| {
                         CodegenError::Message(format!("unknown class {struct_name}"))
                     })?;
-                    let field_ty = c
-                        .all_fields
-                        .get(*index)
-                        .map(|f| f.ty.clone())
-                        .ok_or_else(|| {
-                            CodegenError::Message(format!(
-                                "class '{}' has no field index {}",
-                                struct_name, index
-                            ))
-                        })?;
+                    let field_ty =
+                        c.all_fields
+                            .get(*index)
+                            .map(|f| f.ty.clone())
+                            .ok_or_else(|| {
+                                CodegenError::Message(format!(
+                                    "class '{}' has no field index {}",
+                                    struct_name, index
+                                ))
+                            })?;
                     let lty = format!("%class.{}", c.name);
                     let field_ptr = self.fresh("%fieldptr");
                     writeln!(
@@ -3366,16 +3892,12 @@ impl Codegen {
                     let s = self.structs.get(struct_name).cloned().ok_or_else(|| {
                         CodegenError::Message(format!("unknown struct {struct_name}"))
                     })?;
-                    let field_ty = s
-                        .fields
-                        .get(*index)
-                        .map(|f| f.ty.clone())
-                        .ok_or_else(|| {
-                            CodegenError::Message(format!(
-                                "struct '{}' has no field index {}",
-                                struct_name, index
-                            ))
-                        })?;
+                    let field_ty = s.fields.get(*index).map(|f| f.ty.clone()).ok_or_else(|| {
+                        CodegenError::Message(format!(
+                            "struct '{}' has no field index {}",
+                            struct_name, index
+                        ))
+                    })?;
                     let tmp = self.store_temp_value(&inner_ty, &payload, out);
                     let lty = llvm_type(&inner_ty);
                     let field_ptr = self.fresh("%fieldptr");
@@ -3408,14 +3930,8 @@ impl Codegen {
                 )
                 .unwrap();
                 let p2 = self.fresh("%optval");
-                writeln!(
-                    out,
-                    "  {} = insertvalue {} {}, i1 1, 0",
-                    p2, opt_ty, p1
-                )
-                .unwrap();
-                writeln!(out, "  store {} {}, {}* {}", opt_ty, p2, opt_ty, slot)
-                    .unwrap();
+                writeln!(out, "  {} = insertvalue {} {}, i1 1, 0", p2, opt_ty, p1).unwrap();
+                writeln!(out, "  store {} {}, {}* {}", opt_ty, p2, opt_ty, slot).unwrap();
                 writeln!(out, "  br label %{}", end_l).unwrap();
                 writeln!(out, "{}:", end_l).unwrap();
                 let dst = self.fresh("%optres");
@@ -3436,7 +3952,7 @@ impl Codegen {
                         return Err(CodegenError::Message(format!(
                             "optional method base has type '{}'",
                             other
-                        )))
+                        )));
                     }
                 };
                 let agg = llvm_type(&base.ty);
@@ -3460,20 +3976,14 @@ impl Codegen {
                 } else {
                     let s = self.fresh("%optslot");
                     writeln!(out, "  {} = alloca {}", s, opt_ty).unwrap();
-                    writeln!(out, "  store {} zeroinitializer, {}* {}", opt_ty, opt_ty, s)
-                        .unwrap();
+                    writeln!(out, "  store {} zeroinitializer, {}* {}", opt_ty, opt_ty, s).unwrap();
                     s
                 };
                 let id = self.if_count;
                 self.if_count += 1;
                 let some_l = format!("optsome{id}");
                 let end_l = format!("optend{id}");
-                writeln!(
-                    out,
-                    "  br i1 {}, label %{}, label %{}",
-                    has, some_l, end_l
-                )
-                .unwrap();
+                writeln!(out, "  br i1 {}, label %{}, label %{}", has, some_l, end_l).unwrap();
                 writeln!(out, "{}:", some_l).unwrap();
 
                 let (m_params, m_ret) = if *is_class {
@@ -3556,8 +4066,7 @@ impl Codegen {
                         }
                     }
                     if m_ret == Type::Void {
-                        writeln!(out, "  call void {}({})", target, arg_strs.join(", "))
-                            .unwrap();
+                        writeln!(out, "  call void {}({})", target, arg_strs.join(", ")).unwrap();
                     } else {
                         let value = self.fresh("%call");
                         writeln!(
@@ -3580,14 +4089,8 @@ impl Codegen {
                         )
                         .unwrap();
                         let p2 = self.fresh("%optval");
-                        writeln!(
-                            out,
-                            "  {} = insertvalue {} {}, i1 1, 0",
-                            p2, opt_ty, p1
-                        )
-                        .unwrap();
-                        writeln!(out, "  store {} {}, {}* {}", opt_ty, p2, opt_ty, slot)
-                            .unwrap();
+                        writeln!(out, "  {} = insertvalue {} {}, i1 1, 0", p2, opt_ty, p1).unwrap();
+                        writeln!(out, "  store {} {}, {}* {}", opt_ty, p2, opt_ty, slot).unwrap();
                     }
                 } else {
                     let self_ptr = self.store_temp_value(&inner_ty, &payload, out);
@@ -3603,8 +4106,7 @@ impl Codegen {
                     }
                     let callee = format!("{}_{}", struct_name, method);
                     if m_ret == Type::Void {
-                        writeln!(out, "  call void @{}({})", callee, arg_strs.join(", "))
-                            .unwrap();
+                        writeln!(out, "  call void @{}({})", callee, arg_strs.join(", ")).unwrap();
                     } else {
                         let value = self.fresh("%call");
                         writeln!(
@@ -3627,14 +4129,8 @@ impl Codegen {
                         )
                         .unwrap();
                         let p2 = self.fresh("%optval");
-                        writeln!(
-                            out,
-                            "  {} = insertvalue {} {}, i1 1, 0",
-                            p2, opt_ty, p1
-                        )
-                        .unwrap();
-                        writeln!(out, "  store {} {}, {}* {}", opt_ty, p2, opt_ty, slot)
-                            .unwrap();
+                        writeln!(out, "  {} = insertvalue {} {}, i1 1, 0", p2, opt_ty, p1).unwrap();
+                        writeln!(out, "  store {} {}, {}* {}", opt_ty, p2, opt_ty, slot).unwrap();
                     }
                 }
                 writeln!(out, "  br label %{}", end_l).unwrap();
@@ -3643,8 +4139,7 @@ impl Codegen {
                     Ok("0".into())
                 } else {
                     let dst = self.fresh("%optres");
-                    writeln!(out, "  {} = load {}, {}* {}", dst, opt_ty, opt_ty, slot)
-                        .unwrap();
+                    writeln!(out, "  {} = load {}, {}* {}", dst, opt_ty, opt_ty, slot).unwrap();
                     Ok(dst)
                 }
             }
@@ -3685,8 +4180,7 @@ impl Codegen {
                 }
                 let callee = format!("{}_{}", parent, method);
                 if m.return_type == Type::Void {
-                    writeln!(out, "  call void @{}({})", callee, arg_strs.join(", "))
-                        .unwrap();
+                    writeln!(out, "  call void @{}({})", callee, arg_strs.join(", ")).unwrap();
                     Ok("0".into())
                 } else {
                     let dst = self.fresh("%call");
@@ -3727,10 +4221,7 @@ impl Codegen {
                     parent_ty
                 )
                 .unwrap();
-                let parent_init = self
-                    .classes
-                    .get(parent)
-                    .and_then(|c| c.init.clone());
+                let parent_init = self.classes.get(parent).and_then(|c| c.init.clone());
                 let mut arg_strs = vec![format!("{} {}", parent_ty, parent_ptr)];
                 if let Some(init) = &parent_init {
                     for (a, p) in args.iter().zip(init.params.iter()) {
@@ -3753,9 +4244,7 @@ impl Codegen {
                 Ok("0".into())
             }
             TypedExprKind::IsClass {
-                value,
-                target_id,
-                ..
+                value, target_id, ..
             } => {
                 let obj = self.emit_expr(value, out)?;
                 if let Type::Optional(inner) = &value.ty {
@@ -3772,12 +4261,7 @@ impl Codegen {
                     self.if_count += 1;
                     let check_l = format!("ischeck{id}");
                     let end_l = format!("isend{id}");
-                    writeln!(
-                        out,
-                        "  br i1 {}, label %{}, label %{}",
-                        has, check_l, end_l
-                    )
-                    .unwrap();
+                    writeln!(out, "  br i1 {}, label %{}, label %{}", has, check_l, end_l).unwrap();
                     writeln!(out, "{}:", check_l).unwrap();
                     let meta_slot = self.fresh("%metaslot");
                     writeln!(
@@ -3845,12 +4329,8 @@ impl Codegen {
                         let check_l = format!("castcheck{id}");
                         let ok_l = format!("castok{id}");
                         let bad_l = format!("castbad{id}");
-                        writeln!(
-                            out,
-                            "  br i1 {}, label %{}, label %{}",
-                            has, check_l, bad_l
-                        )
-                        .unwrap();
+                        writeln!(out, "  br i1 {}, label %{}, label %{}", has, check_l, bad_l)
+                            .unwrap();
                         writeln!(out, "{}:", check_l).unwrap();
                         let meta_slot = self.fresh("%metaslot");
                         writeln!(
@@ -3895,16 +4375,15 @@ impl Codegen {
                     let opt_ty = llvm_type(&expr.ty);
                     let slot = self.fresh("%castslot");
                     writeln!(out, "  {} = alloca {}", slot, opt_ty).unwrap();
-                    writeln!(out, "  store {} zeroinitializer, {}* {}", opt_ty, opt_ty, slot)
-                        .unwrap();
-                    let some_l = format!("castsome{id}");
-                    let end_l = format!("castend{id}");
                     writeln!(
                         out,
-                        "  br i1 {}, label %{}, label %{}",
-                        has, some_l, end_l
+                        "  store {} zeroinitializer, {}* {}",
+                        opt_ty, opt_ty, slot
                     )
                     .unwrap();
+                    let some_l = format!("castsome{id}");
+                    let end_l = format!("castend{id}");
+                    writeln!(out, "  br i1 {}, label %{}, label %{}", has, some_l, end_l).unwrap();
                     writeln!(out, "{}:", some_l).unwrap();
                     let meta_slot = self.fresh("%metaslot");
                     writeln!(
@@ -3948,13 +4427,11 @@ impl Codegen {
                         p2, opt_ty, p1, is_class
                     )
                     .unwrap();
-                    writeln!(out, "  store {} {}, {}* {}", opt_ty, p2, opt_ty, slot)
-                        .unwrap();
+                    writeln!(out, "  store {} {}, {}* {}", opt_ty, p2, opt_ty, slot).unwrap();
                     writeln!(out, "  br label %{}", end_l).unwrap();
                     writeln!(out, "{}:", end_l).unwrap();
                     let dst = self.fresh("%castres");
-                    writeln!(out, "  {} = load {}, {}* {}", dst, opt_ty, opt_ty, slot)
-                        .unwrap();
+                    writeln!(out, "  {} = load {}, {}* {}", dst, opt_ty, opt_ty, slot).unwrap();
                     return Ok(dst);
                 }
                 if *mode == CastMode::Static {
@@ -4019,14 +4496,13 @@ impl Codegen {
                 let opt_ty = llvm_type(&expr.ty);
                 let slot = self.fresh("%castslot");
                 writeln!(out, "  {} = alloca {}", slot, opt_ty).unwrap();
-                writeln!(out, "  store {} zeroinitializer, {}* {}", opt_ty, opt_ty, slot)
-                    .unwrap();
                 writeln!(
                     out,
-                    "  br i1 {}, label %{}, label %{}",
-                    cond, some_l, end_l
+                    "  store {} zeroinitializer, {}* {}",
+                    opt_ty, opt_ty, slot
                 )
                 .unwrap();
+                writeln!(out, "  br i1 {}, label %{}, label %{}", cond, some_l, end_l).unwrap();
                 writeln!(out, "{}:", some_l).unwrap();
                 let casted = self.fresh("%cast");
                 writeln!(
@@ -4046,12 +4522,7 @@ impl Codegen {
                 )
                 .unwrap();
                 let p2 = self.fresh("%castopt");
-                writeln!(
-                    out,
-                    "  {} = insertvalue {} {}, i1 1, 0",
-                    p2, opt_ty, p1
-                )
-                .unwrap();
+                writeln!(out, "  {} = insertvalue {} {}, i1 1, 0", p2, opt_ty, p1).unwrap();
                 writeln!(out, "  store {} {}, {}* {}", opt_ty, p2, opt_ty, slot).unwrap();
                 writeln!(out, "  br label %{}", end_l).unwrap();
                 writeln!(out, "{}:", end_l).unwrap();
@@ -4068,12 +4539,7 @@ impl Codegen {
                 self.loop_count += 1;
                 let bad_l = format!("unwrapnil{}", self.loop_count);
                 self.loop_count += 1;
-                writeln!(
-                    out,
-                    "  br i1 {}, label %{}, label %{}",
-                    has, ok_l, bad_l
-                )
-                .unwrap();
+                writeln!(out, "  br i1 {}, label %{}, label %{}", has, ok_l, bad_l).unwrap();
                 writeln!(out, "{}:", bad_l).unwrap();
                 writeln!(out, "  call void @velo_panic_nil_unwrap()").unwrap();
                 writeln!(out, "  unreachable").unwrap();
@@ -4159,19 +4625,9 @@ impl Codegen {
         let short_value = if op == BinaryOp::And { "0" } else { "1" };
         writeln!(out, "  store i1 {}, i1* {}", short_value, slot).unwrap();
         if op == BinaryOp::And {
-            writeln!(
-                out,
-                "  br i1 {}, label %{}, label %{}",
-                l, rhs_l, end_l
-            )
-            .unwrap();
+            writeln!(out, "  br i1 {}, label %{}, label %{}", l, rhs_l, end_l).unwrap();
         } else {
-            writeln!(
-                out,
-                "  br i1 {}, label %{}, label %{}",
-                l, end_l, rhs_l
-            )
-            .unwrap();
+            writeln!(out, "  br i1 {}, label %{}, label %{}", l, end_l, rhs_l).unwrap();
         }
 
         writeln!(out, "{}:", rhs_l).unwrap();
@@ -4254,12 +4710,7 @@ impl Codegen {
                     let bad_l = format!("divzero{id}");
                     let iszero = self.fresh("%dz");
                     writeln!(out, "  {} = icmp eq {} {}, 0", iszero, lty, r).unwrap();
-                    writeln!(
-                        out,
-                        "  br i1 {}, label %{}, label %{}",
-                        iszero, bad_l, ok_l
-                    )
-                    .unwrap();
+                    writeln!(out, "  br i1 {}, label %{}, label %{}", iszero, bad_l, ok_l).unwrap();
                     writeln!(out, "{}:", bad_l).unwrap();
                     writeln!(out, "  call void @velo_panic_div_zero()").unwrap();
                     writeln!(out, "  unreachable").unwrap();
@@ -4394,11 +4845,7 @@ impl Codegen {
                 let (fb, fs) = f.integer_info().unwrap();
                 let (tb, _) = t.integer_info().unwrap();
                 let inst = if tb > fb {
-                    if fs {
-                        "sext"
-                    } else {
-                        "zext"
-                    }
+                    if fs { "sext" } else { "zext" }
                 } else if tb < fb {
                     "trunc"
                 } else {
@@ -4445,7 +4892,7 @@ impl Codegen {
                 return Err(CodegenError::Message(format!(
                     "cannot convert '{}' to '{}'",
                     f, t
-                )))
+                )));
             }
         }
         Ok(dst)
@@ -4461,15 +4908,7 @@ impl Codegen {
         match ty {
             t if t.is_integer() => {
                 let dst = self.fresh("%eq");
-                writeln!(
-                    out,
-                    "  {} = icmp eq {} {}, {}",
-                    dst,
-                    llvm_type(t),
-                    l,
-                    r
-                )
-                .unwrap();
+                writeln!(out, "  {} = icmp eq {} {}, {}", dst, llvm_type(t), l, r).unwrap();
                 Ok(dst)
             }
             Type::Character => {
@@ -4499,15 +4938,7 @@ impl Codegen {
             }
             Type::Double | Type::Float => {
                 let dst = self.fresh("%eq");
-                writeln!(
-                    out,
-                    "  {} = fcmp oeq {} {}, {}",
-                    dst,
-                    llvm_type(ty),
-                    l,
-                    r
-                )
-                .unwrap();
+                writeln!(out, "  {} = fcmp oeq {} {}, {}", dst, llvm_type(ty), l, r).unwrap();
                 Ok(dst)
             }
             Type::Bool => {
@@ -4541,8 +4972,12 @@ impl Codegen {
                 let both_has = self.fresh("%bh");
                 writeln!(out, "  {} = and i1 {}, {}", both_has, l_has, r_has).unwrap();
                 let payload_ok = self.fresh("%pok");
-                writeln!(out, "  {} = and i1 {}, {}", payload_ok, both_has, payload_eq)
-                    .unwrap();
+                writeln!(
+                    out,
+                    "  {} = and i1 {}, {}",
+                    payload_ok, both_has, payload_eq
+                )
+                .unwrap();
 
                 let either = self.fresh("%eh");
                 writeln!(out, "  {} = or i1 {}, {}", either, l_has, r_has).unwrap();
@@ -4592,7 +5027,7 @@ impl Codegen {
                 return Err(CodegenError::Message(format!(
                     "map iteration requires a Map, found '{}'",
                     other
-                )))
+                )));
             }
         };
 
@@ -4606,12 +5041,7 @@ impl Codegen {
         let map_val = self.emit_expr(iterable, out)?;
         let map_ptr = self.fresh("%formap");
         writeln!(out, "  {} = alloca %velo_map", map_ptr).unwrap();
-        writeln!(
-            out,
-            "  store %velo_map {}, %velo_map* {}",
-            map_val, map_ptr
-        )
-        .unwrap();
+        writeln!(out, "  store %velo_map {}, %velo_map* {}", map_val, map_ptr).unwrap();
 
         let current_ptr = self.fresh("%mapcur_ptr");
         writeln!(out, "  {} = alloca i64", current_ptr).unwrap();
@@ -4645,12 +5075,7 @@ impl Codegen {
         )
         .unwrap();
         let in_range = self.fresh("%mapin");
-        writeln!(
-            out,
-            "  {} = icmp slt i64 {}, {}",
-            in_range, current, len
-        )
-        .unwrap();
+        writeln!(out, "  {} = icmp slt i64 {}, {}", in_range, current, len).unwrap();
         writeln!(
             out,
             "  br i1 {}, label %{}, label %{}",
@@ -4676,7 +5101,12 @@ impl Codegen {
 
         let key_ll = llvm_type(&key_ty);
         let key_typed = self.fresh("%mapkeytyped");
-        writeln!(out, "  {} = bitcast i8* {} to {}*", key_typed, key_ptr, key_ll).unwrap();
+        writeln!(
+            out,
+            "  {} = bitcast i8* {} to {}*",
+            key_typed, key_ptr, key_ll
+        )
+        .unwrap();
         let key_val = self.fresh("%mapkey");
         writeln!(
             out,
@@ -4687,7 +5117,12 @@ impl Codegen {
 
         let val_ll = llvm_type(&val_ty);
         let val_typed = self.fresh("%mapvaltyped");
-        writeln!(out, "  {} = bitcast i8* {} to {}*", val_typed, val_ptr, val_ll).unwrap();
+        writeln!(
+            out,
+            "  {} = bitcast i8* {} to {}*",
+            val_typed, val_ptr, val_ll
+        )
+        .unwrap();
         let val_val = self.fresh("%mapval");
         writeln!(
             out,
@@ -4811,16 +5246,16 @@ impl Codegen {
         let cursor = self.fresh("%strcursor");
         writeln!(out, "  {} = load i64, i64* {}", cursor, cursor_ptr).unwrap();
         let string = self.fresh("%strval");
-        writeln!(out, "  {} = load %velo_string, %velo_string* {}", string, string_ptr).unwrap();
+        writeln!(
+            out,
+            "  {} = load %velo_string, %velo_string* {}",
+            string, string_ptr
+        )
+        .unwrap();
         let len = self.fresh("%strlen");
         writeln!(out, "  {} = extractvalue %velo_string {}, 1", len, string).unwrap();
         let in_range = self.fresh("%strin");
-        writeln!(
-            out,
-            "  {} = icmp slt i64 {}, {}",
-            in_range, cursor, len
-        )
-        .unwrap();
+        writeln!(out, "  {} = icmp slt i64 {}, {}", in_range, cursor, len).unwrap();
         writeln!(
             out,
             "  br i1 {}, label %{}, label %{}",
@@ -4873,9 +5308,7 @@ impl Codegen {
             self.control_stack
                 .last()
                 .map(|frame| frame.break_target.clone())
-                .ok_or_else(|| {
-                    CodegenError::Message("'break' outside of a loop or match".into())
-                })
+                .ok_or_else(|| CodegenError::Message("'break' outside of a loop or match".into()))
         }
     }
 
@@ -4884,10 +5317,7 @@ impl Codegen {
             for frame in self.control_stack.iter().rev() {
                 if frame.label.as_deref() == Some(name.as_str()) {
                     return frame.continue_target.clone().ok_or_else(|| {
-                        CodegenError::Message(format!(
-                            "'continue' target '{}' is not a loop",
-                            name
-                        ))
+                        CodegenError::Message(format!("'continue' target '{}' is not a loop", name))
                     });
                 }
             }
@@ -4901,9 +5331,7 @@ impl Codegen {
                     return Ok(target.clone());
                 }
             }
-            Err(CodegenError::Message(
-                "'continue' outside of a loop".into(),
-            ))
+            Err(CodegenError::Message("'continue' outside of a loop".into()))
         }
     }
 
@@ -4945,13 +5373,8 @@ impl Codegen {
             payload_ptr, lty, lty, slot
         )
         .unwrap();
-        let array_len = static_size(
-            &enum_ty,
-            &self.structs,
-            &self.enums,
-            &self.classes,
-        )
-        .saturating_sub(4);
+        let array_len =
+            static_size(&enum_ty, &self.structs, &self.enums, &self.classes).saturating_sub(4);
         let casted = self.fresh("%payloadcast");
         writeln!(
             out,
@@ -4976,7 +5399,13 @@ impl Codegen {
                 )
                 .unwrap();
                 let cell = self.emit_box(ty, &value, out);
-                self.declare(name.clone(), VarInfo { ptr: cell, ty: ty.clone() });
+                self.declare(
+                    name.clone(),
+                    VarInfo {
+                        ptr: cell,
+                        ty: ty.clone(),
+                    },
+                );
             }
         }
         Ok(())
@@ -5009,12 +5438,7 @@ impl Codegen {
                 )
                 .unwrap();
                 let cond = self.fresh("%enumcase");
-                writeln!(
-                    out,
-                    "  {} = icmp eq i32 {}, {}",
-                    cond, subject_tag, tag
-                )
-                .unwrap();
+                writeln!(out, "  {} = icmp eq i32 {}, {}", cond, subject_tag, tag).unwrap();
                 Ok(Some(cond))
             }
             TypedPattern::Tuple(patterns) => {
@@ -5024,7 +5448,7 @@ impl Codegen {
                         return Err(CodegenError::Message(format!(
                             "tuple pattern applied to '{}'",
                             other
-                        )))
+                        )));
                     }
                 };
                 let agg = llvm_type(subject_ty);
@@ -5061,12 +5485,7 @@ impl Codegen {
                     let start_val = self.emit_expr(start, out)?;
                     let end_val = self.emit_expr(end, out)?;
                     let lower = self.fresh("%patlo");
-                    writeln!(
-                        out,
-                        "  {} = icmp sge i64 {}, {}",
-                        lower, subject, start_val
-                    )
-                    .unwrap();
+                    writeln!(out, "  {} = icmp sge i64 {}, {}", lower, subject, start_val).unwrap();
                     let upper = self.fresh("%pathi");
                     let pred = if *inclusive { "sle" } else { "slt" };
                     writeln!(
@@ -5106,12 +5525,7 @@ impl Codegen {
         let rty = llvm_type(result_ty);
         let slot = self.fresh("%coalesce_slot");
         writeln!(out, "  {} = alloca {}", slot, rty).unwrap();
-        writeln!(
-            out,
-            "  br i1 {}, label %{}, label %{}",
-            has, some_l, none_l
-        )
-        .unwrap();
+        writeln!(out, "  br i1 {}, label %{}, label %{}", has, some_l, none_l).unwrap();
 
         writeln!(out, "{}:", some_l).unwrap();
         let some_val = if result_ty.is_optional() {
@@ -5135,11 +5549,7 @@ impl Codegen {
         Ok(dst)
     }
 
-    fn emit_string_const(
-        &mut self,
-        s: &str,
-        out: &mut String,
-    ) -> Result<String, CodegenError> {
+    fn emit_string_const(&mut self, s: &str, out: &mut String) -> Result<String, CodegenError> {
         let name = format!(".str{}", self.str_count);
         self.str_count += 1;
         self.str_consts.push((name.clone(), s.to_string()));
@@ -5220,6 +5630,7 @@ fn llvm_type(t: &Type) -> String {
         Type::Named(name, _) => format!("%struct.{name}"),
         Type::Enum(name) => format!("%enum.{name}"),
         Type::ClassRef(name) => format!("%class.{name}*"),
+        Type::Protocol(_) => "%velo_proto".into(),
         Type::Never => "void".into(),
         other => format!("; unsupported type: {other}"),
     }
@@ -5227,6 +5638,27 @@ fn llvm_type(t: &Type) -> String {
 
 fn align8(value: usize) -> usize {
     (value + 7) / 8 * 8
+}
+
+fn substitute_type(ty: &Type, map: &HashMap<String, Type>) -> Type {
+    match ty {
+        Type::TypeParam(name) => map.get(name).cloned().unwrap_or_else(|| ty.clone()),
+        Type::Named(name, args) if args.is_empty() => {
+            map.get(name).cloned().unwrap_or_else(|| ty.clone())
+        }
+        Type::Optional(inner) => Type::Optional(Box::new(substitute_type(inner, map))),
+        Type::Array(inner) => Type::Array(Box::new(substitute_type(inner, map))),
+        Type::Dictionary(k, v) => Type::Dictionary(
+            Box::new(substitute_type(k, map)),
+            Box::new(substitute_type(v, map)),
+        ),
+        Type::Tuple(items) => Type::Tuple(items.iter().map(|i| substitute_type(i, map)).collect()),
+        Type::Function(params, ret) => Type::Function(
+            params.iter().map(|p| substitute_type(p, map)).collect(),
+            Box::new(substitute_type(ret, map)),
+        ),
+        _ => ty.clone(),
+    }
 }
 
 fn static_size(
@@ -5239,13 +5671,9 @@ fn static_size(
         Type::Bool | Type::Int8 | Type::UInt8 => 1,
         Type::Int16 | Type::UInt16 => 2,
         Type::Int32 | Type::UInt32 | Type::Float | Type::Character => 4,
-        Type::Int
-        | Type::Int64
-        | Type::UInt
-        | Type::UInt64
-        | Type::Double
-        | Type::ClassRef(_) => 8,
+        Type::Int | Type::Int64 | Type::UInt | Type::UInt64 | Type::Double | Type::ClassRef(_) => 8,
         Type::String => 16,
+        Type::Protocol(_) => 16,
         Type::Range(_) => 16,
         Type::Array(_) | Type::Dictionary(_, _) => 32,
         Type::Function(_, _) => 16,

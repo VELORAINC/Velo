@@ -88,6 +88,31 @@ struct ClassSig {
 }
 
 #[derive(Clone)]
+struct ProtocolMethodSig {
+    name: String,
+    params: Vec<ParamSig>,
+    ret: Type,
+}
+
+#[derive(Clone)]
+struct PropertyReqSig {
+    name: String,
+    ty: Type,
+    settable: bool,
+}
+
+#[derive(Clone)]
+struct ProtocolSig {
+    name: String,
+    inherits: Vec<String>,
+    associated: Vec<String>,
+    methods: Vec<ProtocolMethodSig>,
+    properties: Vec<PropertyReqSig>,
+    slots: Vec<ProtocolSlot>,
+    span: Span,
+}
+
+#[derive(Clone)]
 struct SubscriptSig {
     param: ParamSig,
     ret: Type,
@@ -117,6 +142,24 @@ pub struct Analyzer {
     structs: HashMap<String, StructSig>,
     enums: HashMap<String, EnumSig>,
     classes: HashMap<String, ClassSig>,
+    generic_structs: HashMap<String, StructDecl>,
+    generic_enums: HashMap<String, EnumDecl>,
+    generic_classes: HashMap<String, ClassDecl>,
+    generic_functions: HashMap<String, Function>,
+    protocols: HashMap<String, ProtocolSig>,
+    extensions: Vec<ExtensionDecl>,
+    type_subst: Vec<HashMap<String, Type>>,
+    pending_structs: Vec<(String, StructDecl, HashMap<String, Type>)>,
+    pending_enums: Vec<(String, EnumDecl, HashMap<String, Type>)>,
+    pending_classes: Vec<(String, ClassDecl, HashMap<String, Type>)>,
+    pending_functions: Vec<(String, Function, HashMap<String, Type>)>,
+    instantiated_functions: HashMap<String, TypedFunction>,
+    pending_conformances: Vec<(String, String)>,
+    conformances: Vec<Conformance>,
+    conformance_map: HashMap<String, Vec<String>>,
+    generic_conformances: HashMap<String, Vec<String>>,
+    generic_class_inherits: HashMap<String, Vec<String>>,
+    decl_aliases: HashMap<String, Vec<AssociatedTypeAlias>>,
     current_struct: Option<String>,
     current_class: Option<String>,
     current_enum: Option<String>,
@@ -143,6 +186,24 @@ impl Analyzer {
             structs: HashMap::new(),
             enums: HashMap::new(),
             classes: HashMap::new(),
+            generic_structs: HashMap::new(),
+            generic_enums: HashMap::new(),
+            generic_classes: HashMap::new(),
+            generic_functions: HashMap::new(),
+            protocols: HashMap::new(),
+            extensions: Vec::new(),
+            type_subst: Vec::new(),
+            pending_structs: Vec::new(),
+            pending_enums: Vec::new(),
+            pending_classes: Vec::new(),
+            pending_functions: Vec::new(),
+            instantiated_functions: HashMap::new(),
+            pending_conformances: Vec::new(),
+            conformances: Vec::new(),
+            conformance_map: HashMap::new(),
+            generic_conformances: HashMap::new(),
+            generic_class_inherits: HashMap::new(),
+            decl_aliases: HashMap::new(),
             current_struct: None,
             current_class: None,
             current_enum: None,
@@ -163,6 +224,36 @@ impl Analyzer {
     }
 
     pub fn analyze(&mut self, program: &Program) -> Result<TypedProgram, SemaError> {
+        for p in &program.protocols {
+            if builtin_type(&p.name).is_some() {
+                return Err(err_code(
+                    p.span,
+                    format!("cannot redefine built-in type '{}'", p.name),
+                    "E3019",
+                ));
+            }
+            if self.protocols.contains_key(&p.name) {
+                return Err(err_code(
+                    p.span,
+                    format!("duplicate protocol '{}'", p.name),
+                    "E3019",
+                ));
+            }
+            self.protocols.insert(
+                p.name.clone(),
+                ProtocolSig {
+                    name: p.name.clone(),
+                    inherits: Vec::new(),
+                    associated: Vec::new(),
+                    methods: Vec::new(),
+                    properties: Vec::new(),
+                    slots: Vec::new(),
+                    span: p.span,
+                },
+            );
+        }
+        self.extensions = program.extensions.clone();
+
         // Register struct names first so fields and aliases can refer to each
         // other regardless of declaration order.
         for s in &program.structs {
@@ -173,12 +264,27 @@ impl Analyzer {
                     "E3019",
                 ));
             }
-            if self.structs.contains_key(&s.name) {
+            if self.structs.contains_key(&s.name)
+                || self.enums.contains_key(&s.name)
+                || self.classes.contains_key(&s.name)
+                || self.generic_structs.contains_key(&s.name)
+                || self.generic_enums.contains_key(&s.name)
+                || self.generic_classes.contains_key(&s.name)
+                || self.protocols.contains_key(&s.name)
+            {
                 return Err(err_code(
                     s.span,
                     format!("duplicate type '{}'", s.name),
                     "E3019",
                 ));
+            }
+            self.decl_aliases
+                .insert(s.name.clone(), s.type_aliases.clone());
+            if !s.generic_params.is_empty() {
+                self.generic_conformances
+                    .insert(s.name.clone(), s.conformances.clone());
+                self.generic_structs.insert(s.name.clone(), s.clone());
+                continue;
             }
             self.structs.insert(
                 s.name.clone(),
@@ -201,12 +307,27 @@ impl Analyzer {
                     "E3019",
                 ));
             }
-            if self.structs.contains_key(&e.name) || self.enums.contains_key(&e.name) {
+            if self.structs.contains_key(&e.name)
+                || self.enums.contains_key(&e.name)
+                || self.classes.contains_key(&e.name)
+                || self.generic_structs.contains_key(&e.name)
+                || self.generic_enums.contains_key(&e.name)
+                || self.generic_classes.contains_key(&e.name)
+                || self.protocols.contains_key(&e.name)
+            {
                 return Err(err_code(
                     e.span,
                     format!("duplicate type '{}'", e.name),
                     "E3019",
                 ));
+            }
+            self.decl_aliases
+                .insert(e.name.clone(), e.type_aliases.clone());
+            if !e.generic_params.is_empty() {
+                self.generic_conformances
+                    .insert(e.name.clone(), e.conformances.clone());
+                self.generic_enums.insert(e.name.clone(), e.clone());
+                continue;
             }
             self.enums.insert(
                 e.name.clone(),
@@ -230,6 +351,10 @@ impl Analyzer {
             if self.structs.contains_key(&c.name)
                 || self.enums.contains_key(&c.name)
                 || self.classes.contains_key(&c.name)
+                || self.generic_structs.contains_key(&c.name)
+                || self.generic_enums.contains_key(&c.name)
+                || self.generic_classes.contains_key(&c.name)
+                || self.protocols.contains_key(&c.name)
             {
                 return Err(err_code(
                     c.span,
@@ -237,13 +362,21 @@ impl Analyzer {
                     "E3019",
                 ));
             }
+            self.decl_aliases
+                .insert(c.name.clone(), c.type_aliases.clone());
+            if !c.generic_params.is_empty() {
+                self.generic_class_inherits
+                    .insert(c.name.clone(), c.inherits.clone());
+                self.generic_classes.insert(c.name.clone(), c.clone());
+                continue;
+            }
             let class_id = self.next_class_id;
             self.next_class_id += 1;
             self.classes.insert(
                 c.name.clone(),
                 ClassSig {
                     name: c.name.clone(),
-                    superclass: c.superclass.clone(),
+                    superclass: None,
                     fields: Vec::new(),
                     all_fields: Vec::new(),
                     methods: HashMap::new(),
@@ -267,6 +400,10 @@ impl Analyzer {
             if self.structs.contains_key(&a.name)
                 || self.enums.contains_key(&a.name)
                 || self.classes.contains_key(&a.name)
+                || self.generic_structs.contains_key(&a.name)
+                || self.generic_enums.contains_key(&a.name)
+                || self.generic_classes.contains_key(&a.name)
+                || self.protocols.contains_key(&a.name)
             {
                 return Err(err_code(
                     a.span,
@@ -287,8 +424,17 @@ impl Analyzer {
                 || self.structs.contains_key(&f.name)
                 || self.enums.contains_key(&f.name)
                 || self.classes.contains_key(&f.name)
+                || self.generic_structs.contains_key(&f.name)
+                || self.generic_enums.contains_key(&f.name)
+                || self.generic_classes.contains_key(&f.name)
+                || self.generic_functions.contains_key(&f.name)
+                || self.protocols.contains_key(&f.name)
             {
                 return Err(err(f.span, format!("duplicate declaration '{}'", f.name)));
+            }
+            if !f.generic_params.is_empty() {
+                self.generic_functions.insert(f.name.clone(), f.clone());
+                continue;
             }
             let params = f
                 .params
@@ -296,10 +442,14 @@ impl Analyzer {
                 .map(|p| self.param_sig(p))
                 .collect::<Result<Vec<_>, SemaError>>()?;
             let ret = self.resolve_type(&f.return_type, f.span)?;
-            self.functions.insert(f.name.clone(), FuncSig { params, ret });
+            self.functions
+                .insert(f.name.clone(), FuncSig { params, ret });
         }
 
         for s in &program.structs {
+            if !s.generic_params.is_empty() {
+                continue;
+            }
             self.type_scopes.push(s.name.clone());
             let mut fields: Vec<FieldSig> = Vec::new();
             for f in &s.fields {
@@ -384,6 +534,9 @@ impl Analyzer {
         }
 
         for e in &program.enums {
+            if !e.generic_params.is_empty() {
+                continue;
+            }
             self.type_scopes.push(e.name.clone());
             let mut cases: Vec<EnumCaseSig> = Vec::new();
             for (tag, c) in e.cases.iter().enumerate() {
@@ -440,19 +593,31 @@ impl Analyzer {
 
         let mut own_class_fields: HashMap<String, Vec<FieldSig>> = HashMap::new();
         for c in &program.classes {
-            self.type_scopes.push(c.name.clone());
-            if let Some(parent) = &c.superclass {
-                if !self.classes.contains_key(parent) {
-                    return Err(err_code(
-                        c.span,
-                        format!("unknown superclass '{}'", parent),
-                        "E3019",
-                    ));
-                }
+            if !c.generic_params.is_empty() {
+                continue;
             }
+            let class_parents: Vec<String> = c
+                .inherits
+                .iter()
+                .filter(|name| self.classes.contains_key(*name))
+                .cloned()
+                .collect();
+            if class_parents.len() > 1 {
+                return Err(err_code(
+                    c.span,
+                    "a class can inherit from at most one superclass",
+                    "E3019",
+                ));
+            }
+            let superclass = class_parents.first().cloned();
+            self.classes.get_mut(&c.name).expect("class").superclass = superclass.clone();
+            self.type_scopes.push(c.name.clone());
             let mut fields = Vec::new();
             for f in &c.fields {
-                if fields.iter().any(|existing: &FieldSig| existing.name == f.name) {
+                if fields
+                    .iter()
+                    .any(|existing: &FieldSig| existing.name == f.name)
+                {
                     return Err(err_code(
                         f.span,
                         format!("duplicate field '{}'", f.name),
@@ -473,12 +638,12 @@ impl Analyzer {
         let mut all_fields: HashMap<String, Vec<FieldSig>> = HashMap::new();
         for _ in 0..program.classes.len() + 1 {
             for c in &program.classes {
-                if all_fields.contains_key(&c.name) {
+                if !c.generic_params.is_empty() || all_fields.contains_key(&c.name) {
                     continue;
                 }
-                match &c.superclass {
+                match self.classes[&c.name].superclass.clone() {
                     Some(parent) => {
-                        if let Some(parent_fields) = all_fields.get(parent) {
+                        if let Some(parent_fields) = all_fields.get(&parent) {
                             let mut combined = parent_fields.clone();
                             combined.extend(
                                 own_class_fields
@@ -501,7 +666,12 @@ impl Analyzer {
                 }
             }
         }
-        if all_fields.len() != program.classes.len() {
+        let concrete_classes = program
+            .classes
+            .iter()
+            .filter(|c| c.generic_params.is_empty())
+            .count();
+        if all_fields.len() != concrete_classes {
             return Err(err_code(
                 program
                     .classes
@@ -514,6 +684,9 @@ impl Analyzer {
         }
 
         for c in &program.classes {
+            if !c.generic_params.is_empty() {
+                continue;
+            }
             self.type_scopes.push(c.name.clone());
             let mut methods: HashMap<String, MethodSig> = HashMap::new();
             for m in &c.methods {
@@ -576,8 +749,11 @@ impl Analyzer {
 
         // Validate overrides now that every class method table is known.
         for c in &program.classes {
+            if !c.generic_params.is_empty() {
+                continue;
+            }
             let mut ancestors = Vec::new();
-            let mut cursor = c.superclass.clone();
+            let mut cursor = self.classes[&c.name].superclass.clone();
             while let Some(name) = cursor {
                 ancestors.push(name.clone());
                 cursor = self
@@ -596,14 +772,17 @@ impl Analyzer {
                             m.span,
                             format!("method '{}' does not override anything", m.name),
                             "E3031",
-                        ))
+                        ));
                     }
                     (false, Some(_)) => {
                         return Err(err_code(
                             m.span,
-                            format!("method '{}' overrides a superclass method; add 'override'", m.name),
+                            format!(
+                                "method '{}' overrides a superclass method; add 'override'",
+                                m.name
+                            ),
                             "E3031",
-                        ))
+                        ));
                     }
                     (true, Some(parent_method)) => {
                         if own.func.params.len() != parent_method.func.params.len()
@@ -627,9 +806,16 @@ impl Analyzer {
             }
         }
 
+        self.resolve_protocols(program)?;
+        self.apply_extensions()?;
+        self.check_conformances(program)?;
+
         // Defaults are checked after every signature is known, so a default
         // may call other functions regardless of declaration order.
         for f in &program.functions {
+            if !f.generic_params.is_empty() {
+                continue;
+            }
             let params = self.functions[&f.name].params.clone();
             let defaults = self.check_defaults(&f.params, &params)?;
             let sig = self.functions.get_mut(&f.name).expect("function signature");
@@ -638,6 +824,9 @@ impl Analyzer {
             }
         }
         for s in &program.structs {
+            if !s.generic_params.is_empty() {
+                continue;
+            }
             for m in &s.methods {
                 let params = self.structs[&s.name].methods[&m.name].func.params.clone();
                 let defaults = self.check_defaults(&m.params, &params)?;
@@ -675,6 +864,9 @@ impl Analyzer {
         }
 
         for e in &program.enums {
+            if !e.generic_params.is_empty() {
+                continue;
+            }
             for m in &e.methods {
                 let params = self.enums[&e.name].methods[&m.name].func.params.clone();
                 let defaults = self.check_defaults(&m.params, &params)?;
@@ -692,6 +884,9 @@ impl Analyzer {
         }
 
         for c in &program.classes {
+            if !c.generic_params.is_empty() {
+                continue;
+            }
             for m in &c.methods {
                 let params = self.classes[&c.name].methods[&m.name].func.params.clone();
                 let defaults = self.check_defaults(&m.params, &params)?;
@@ -751,11 +946,22 @@ impl Analyzer {
 
         let mut functions = Vec::new();
         for f in &program.functions {
+            if !f.generic_params.is_empty() {
+                continue;
+            }
             functions.push(self.check_function(f)?);
+        }
+
+        while let Some((mangled, decl, subst)) = self.pending_functions.pop() {
+            let typed = self.check_generic_function_instantiation(&mangled, &decl, &subst)?;
+            functions.push(typed);
         }
 
         let mut typed_structs = Vec::new();
         for s in &program.structs {
+            if !s.generic_params.is_empty() {
+                continue;
+            }
             let mut methods = Vec::new();
             for m in &s.methods {
                 methods.push(self.check_method(&s.name, m)?);
@@ -790,6 +996,9 @@ impl Analyzer {
 
         let mut typed_enums = Vec::new();
         for e in &program.enums {
+            if !e.generic_params.is_empty() {
+                continue;
+            }
             let mut methods = Vec::new();
             for m in &e.methods {
                 methods.push(self.check_enum_method(&e.name, m)?);
@@ -814,6 +1023,9 @@ impl Analyzer {
 
         let mut typed_classes = Vec::new();
         for c in &program.classes {
+            if !c.generic_params.is_empty() {
+                continue;
+            }
             let mut methods = Vec::new();
             for m in &c.methods {
                 methods.push(self.check_class_method(&c.name, m)?);
@@ -833,7 +1045,7 @@ impl Analyzer {
             let sig = self.classes.get(&c.name).expect("class signature").clone();
             typed_classes.push(TypedClass {
                 name: c.name.clone(),
-                superclass: c.superclass.clone(),
+                superclass: self.classes[&c.name].superclass.clone(),
                 fields: sig
                     .fields
                     .iter()
@@ -863,16 +1075,1407 @@ impl Analyzer {
             });
         }
 
+        for ext in self.extensions.clone() {
+            for m in &ext.methods {
+                let typed = self.check_extension_method(&ext.target, m)?;
+                if let Some(s) = typed_structs.iter_mut().find(|s| s.name == ext.target) {
+                    s.methods.push(typed);
+                } else if let Some(e) = typed_enums.iter_mut().find(|e| e.name == ext.target) {
+                    e.methods.push(typed);
+                } else if let Some(c) = typed_classes.iter_mut().find(|c| c.name == ext.target) {
+                    c.methods.push(typed);
+                }
+            }
+        }
+
+        loop {
+            let mut progressed = false;
+            if let Some((mangled, decl, subst)) = self.pending_structs.pop() {
+                self.type_subst.push(subst);
+                let mut methods = Vec::new();
+                for m in &decl.methods {
+                    methods.push(self.check_method(&mangled, m)?);
+                }
+                let init = match &decl.init {
+                    Some(i) => Some(self.check_init(&mangled, i)?),
+                    None => None,
+                };
+                let subscript = match &decl.subscript {
+                    Some(sub) => Some(self.check_subscript(&mangled, false, sub)?),
+                    None => None,
+                };
+                self.type_subst.pop();
+                let sig = self.structs[&mangled].clone();
+                typed_structs.push(TypedStruct {
+                    name: mangled,
+                    fields: sig
+                        .fields
+                        .iter()
+                        .map(|f| TypedField {
+                            name: f.name.clone(),
+                            ty: f.ty.clone(),
+                            mutable: f.mutable,
+                            span: f.span,
+                        })
+                        .collect(),
+                    methods,
+                    init,
+                    subscript,
+                    span: sig.span,
+                });
+                progressed = true;
+            }
+            if let Some((mangled, decl, subst)) = self.pending_enums.pop() {
+                self.type_subst.push(subst);
+                let mut methods = Vec::new();
+                for m in &decl.methods {
+                    methods.push(self.check_enum_method(&mangled, m)?);
+                }
+                self.type_subst.pop();
+                let sig = self.enums[&mangled].clone();
+                typed_enums.push(TypedEnum {
+                    name: mangled,
+                    cases: sig
+                        .cases
+                        .iter()
+                        .map(|c| TypedEnumCase {
+                            name: c.name.clone(),
+                            associated: c.associated.clone(),
+                            tag: c.tag,
+                            span: c.span,
+                        })
+                        .collect(),
+                    methods,
+                    span: sig.span,
+                });
+                progressed = true;
+            }
+            if let Some((mangled, decl, subst)) = self.pending_classes.pop() {
+                self.type_subst.push(subst);
+                let mut methods = Vec::new();
+                for m in &decl.methods {
+                    methods.push(self.check_class_method(&mangled, m)?);
+                }
+                let init = match &decl.init {
+                    Some(i) => Some(self.check_class_init(&mangled, i)?),
+                    None => None,
+                };
+                let deinit = match &decl.deinit {
+                    Some(d) => Some(self.check_class_deinit(&mangled, d)?),
+                    None => None,
+                };
+                let subscript = match &decl.subscript {
+                    Some(sub) => Some(self.check_subscript(&mangled, true, sub)?),
+                    None => None,
+                };
+                self.type_subst.pop();
+                let sig = self.classes[&mangled].clone();
+                typed_classes.push(TypedClass {
+                    name: mangled,
+                    superclass: sig.superclass.clone(),
+                    fields: sig
+                        .fields
+                        .iter()
+                        .map(|f| TypedField {
+                            name: f.name.clone(),
+                            ty: f.ty.clone(),
+                            mutable: f.mutable,
+                            span: f.span,
+                        })
+                        .collect(),
+                    methods,
+                    init,
+                    deinit,
+                    subscript,
+                    class_id: sig.class_id,
+                    all_fields: sig
+                        .all_fields
+                        .iter()
+                        .map(|f| TypedField {
+                            name: f.name.clone(),
+                            ty: f.ty.clone(),
+                            mutable: f.mutable,
+                            span: f.span,
+                        })
+                        .collect(),
+                    span: sig.span,
+                });
+                progressed = true;
+            }
+            while let Some((mangled, decl, subst)) = self.pending_functions.pop() {
+                let typed = self.check_generic_function_instantiation(&mangled, &decl, &subst)?;
+                functions.push(typed);
+                progressed = true;
+            }
+            if !progressed
+                && self.pending_structs.is_empty()
+                && self.pending_enums.is_empty()
+                && self.pending_classes.is_empty()
+                && self.pending_functions.is_empty()
+            {
+                break;
+            }
+        }
+
+        while let Some((ty, proto)) = self.pending_conformances.pop() {
+            self.check_conformance(&ty, &proto)?;
+        }
+
+        let typed_protocols = self
+            .protocols
+            .values()
+            .map(|p| TypedProtocol {
+                name: p.name.clone(),
+                slots: p.slots.clone(),
+                associated: p.associated.clone(),
+                span: p.span,
+            })
+            .collect();
+
         Ok(TypedProgram {
             functions,
             closures: std::mem::take(&mut self.closures),
             structs: typed_structs,
             enums: typed_enums,
             classes: typed_classes,
+            protocols: typed_protocols,
+            conformances: self.conformances.clone(),
         })
     }
 
-    fn param_sig(&self, p: &Param) -> Result<ParamSig, SemaError> {
+    fn apply_extensions(&mut self) -> Result<(), SemaError> {
+        for ext in self.extensions.clone() {
+            let target = ext.target.clone();
+            let mut aliases = self.decl_aliases.get(&target).cloned().unwrap_or_default();
+            aliases.extend(ext.type_aliases.clone());
+            self.decl_aliases.insert(target.clone(), aliases);
+
+            for m in &ext.methods {
+                let params = m
+                    .params
+                    .iter()
+                    .map(|p| self.param_sig(p))
+                    .collect::<Result<Vec<_>, SemaError>>()?;
+                let ret = self.resolve_type(&m.return_type, m.span)?;
+                let sig = MethodSig {
+                    func: FuncSig { params, ret },
+                    mutating: m.mutating,
+                    is_override: false,
+                };
+                if let Some(s) = self.structs.get_mut(&target) {
+                    if s.methods.contains_key(&m.name) {
+                        return Err(err_code(
+                            m.span,
+                            format!("duplicate method '{}' in extension of '{}'", m.name, target),
+                            "E3019",
+                        ));
+                    }
+                    s.methods.insert(m.name.clone(), sig);
+                } else if let Some(e) = self.enums.get_mut(&target) {
+                    if e.methods.contains_key(&m.name) {
+                        return Err(err_code(
+                            m.span,
+                            format!("duplicate method '{}' in extension of '{}'", m.name, target),
+                            "E3019",
+                        ));
+                    }
+                    e.methods.insert(m.name.clone(), sig);
+                } else if let Some(c) = self.classes.get_mut(&target) {
+                    if c.methods.contains_key(&m.name) {
+                        return Err(err_code(
+                            m.span,
+                            format!("duplicate method '{}' in extension of '{}'", m.name, target),
+                            "E3019",
+                        ));
+                    }
+                    c.methods.insert(m.name.clone(), sig);
+                } else if self.generic_structs.contains_key(&target)
+                    || self.generic_enums.contains_key(&target)
+                    || self.generic_classes.contains_key(&target)
+                {
+                    return Err(err_code(
+                        m.span,
+                        "extensions of generic types are not supported yet",
+                        "E3019",
+                    ));
+                } else {
+                    return Err(err_code(
+                        ext.span,
+                        format!("cannot extend unknown type '{}'", target),
+                        "E3019",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn unify_assoc(
+        &self,
+        req: &Type,
+        concrete: &Type,
+        associated: &[String],
+        map: &mut HashMap<String, Type>,
+    ) -> Result<(), SemaError> {
+        let bind =
+            |name: &str, ty: &Type, map: &mut HashMap<String, Type>| -> Result<(), SemaError> {
+                if let Some(existing) = map.get(name) {
+                    if existing != ty {
+                        return Err(err_code(
+                            Span::dummy(),
+                            format!(
+                                "associated type '{}' inferred as both '{}' and '{}'",
+                                name, existing, ty
+                            ),
+                            "E3036",
+                        ));
+                    }
+                } else {
+                    map.insert(name.to_string(), ty.clone());
+                }
+                Ok(())
+            };
+        match (req, concrete) {
+            (Type::TypeParam(name), ty) if associated.contains(name) => bind(name, ty, map),
+            (Type::Named(name, args), ty) if args.is_empty() && associated.contains(name) => {
+                bind(name, ty, map)
+            }
+            (Type::Optional(a), Type::Optional(b)) => self.unify_assoc(a, b, associated, map),
+            (Type::Array(a), Type::Array(b)) => self.unify_assoc(a, b, associated, map),
+            (Type::Dictionary(ak, av), Type::Dictionary(bk, bv)) => {
+                self.unify_assoc(ak, bk, associated, map)?;
+                self.unify_assoc(av, bv, associated, map)
+            }
+            (Type::Tuple(a), Type::Tuple(b)) if a.len() == b.len() => {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    self.unify_assoc(x, y, associated, map)?;
+                }
+                Ok(())
+            }
+            (Type::Function(ap, ar), Type::Function(bp, br)) if ap.len() == bp.len() => {
+                for (x, y) in ap.iter().zip(bp.iter()) {
+                    self.unify_assoc(x, y, associated, map)?;
+                }
+                self.unify_assoc(ar, br, associated, map)
+            }
+            (Type::Named(_, a), Type::Named(_, b)) if a.len() == b.len() => {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    self.unify_assoc(x, y, associated, map)?;
+                }
+                Ok(())
+            }
+            (Type::Enum(_), Type::Enum(_))
+            | (Type::ClassRef(_), Type::ClassRef(_))
+            | (Type::Named(_, _), Type::Named(_, _)) => Ok(()),
+            _ => Ok(()),
+        }
+    }
+
+    fn substitute_assoc(ty: &Type, map: &HashMap<String, Type>) -> Type {
+        match ty {
+            Type::TypeParam(name) => map.get(name).cloned().unwrap_or_else(|| ty.clone()),
+            Type::Named(name, args) if args.is_empty() => {
+                map.get(name).cloned().unwrap_or_else(|| ty.clone())
+            }
+            Type::Optional(inner) => Type::Optional(Box::new(Self::substitute_assoc(inner, map))),
+            Type::Array(inner) => Type::Array(Box::new(Self::substitute_assoc(inner, map))),
+            Type::Dictionary(k, v) => Type::Dictionary(
+                Box::new(Self::substitute_assoc(k, map)),
+                Box::new(Self::substitute_assoc(v, map)),
+            ),
+            Type::Tuple(items) => Type::Tuple(
+                items
+                    .iter()
+                    .map(|item| Self::substitute_assoc(item, map))
+                    .collect(),
+            ),
+            Type::Function(params, ret) => Type::Function(
+                params
+                    .iter()
+                    .map(|p| Self::substitute_assoc(p, map))
+                    .collect(),
+                Box::new(Self::substitute_assoc(ret, map)),
+            ),
+            _ => ty.clone(),
+        }
+    }
+
+    fn check_conformance(&mut self, type_name: &str, protocol_name: &str) -> Result<(), SemaError> {
+        let protocol = self.protocols.get(protocol_name).cloned().ok_or_else(|| {
+            err_code(
+                Span::dummy(),
+                format!("unknown protocol '{}'", protocol_name),
+                "E3036",
+            )
+        })?;
+        let is_class = self.classes.contains_key(type_name);
+        let mut assoc_map: HashMap<String, Type> = HashMap::new();
+        if let Some(aliases) = self.decl_aliases.get(type_name).cloned() {
+            for alias in &aliases {
+                if protocol.associated.contains(&alias.name) {
+                    assoc_map.insert(
+                        alias.name.clone(),
+                        self.resolve_type(&alias.ty, alias.span)?,
+                    );
+                }
+            }
+        }
+
+        for req in &protocol.methods {
+            let concrete = if let Some(s) = self.structs.get(type_name) {
+                s.methods.get(&req.name).cloned()
+            } else if let Some(e) = self.enums.get(type_name) {
+                e.methods.get(&req.name).cloned()
+            } else if is_class {
+                self.lookup_class_method(type_name, &req.name)
+                    .map(|(_, m)| m)
+            } else {
+                None
+            };
+            let concrete = concrete.ok_or_else(|| {
+                err_code(
+                    Span::dummy(),
+                    format!(
+                        "type '{}' does not satisfy protocol '{}': missing method '{}'",
+                        type_name, protocol_name, req.name
+                    ),
+                    "E3036",
+                )
+            })?;
+            if concrete.func.params.len() != req.params.len() {
+                return Err(err_code(
+                    Span::dummy(),
+                    format!(
+                        "method '{}' has a different parameter count than protocol '{}' requires",
+                        req.name, protocol_name
+                    ),
+                    "E3036",
+                ));
+            }
+            for (req_param, conc_param) in req.params.iter().zip(concrete.func.params.iter()) {
+                self.unify_assoc(
+                    &req_param.ty,
+                    &conc_param.ty,
+                    &protocol.associated,
+                    &mut assoc_map,
+                )?;
+            }
+            self.unify_assoc(
+                &req.ret,
+                &concrete.func.ret,
+                &protocol.associated,
+                &mut assoc_map,
+            )?;
+            for (req_param, conc_param) in req.params.iter().zip(concrete.func.params.iter()) {
+                let req_ty = Self::substitute_assoc(&req_param.ty, &assoc_map);
+                if req_ty != conc_param.ty {
+                    return Err(err_code(
+                        Span::dummy(),
+                        format!(
+                            "method '{}' parameter type '{}' does not match '{}'",
+                            req.name, conc_param.ty, req_ty
+                        ),
+                        "E3036",
+                    ));
+                }
+            }
+            let req_ret = Self::substitute_assoc(&req.ret, &assoc_map);
+            if req_ret != concrete.func.ret {
+                return Err(err_code(
+                    Span::dummy(),
+                    format!(
+                        "method '{}' return type '{}' does not match '{}'",
+                        req.name, concrete.func.ret, req_ret
+                    ),
+                    "E3036",
+                ));
+            }
+        }
+
+        for prop in &protocol.properties {
+            let (found_ty, mutable) = if let Some(s) = self.structs.get(type_name) {
+                s.fields
+                    .iter()
+                    .find(|f| f.name == prop.name)
+                    .map(|f| (f.ty.clone(), f.mutable))
+                    .ok_or_else(|| {
+                        err_code(
+                            Span::dummy(),
+                            format!(
+                                "type '{}' does not satisfy protocol '{}': missing property '{}'",
+                                type_name, protocol_name, prop.name
+                            ),
+                            "E3036",
+                        )
+                    })?
+            } else if let Some(c) = self.classes.get(type_name) {
+                c.all_fields
+                    .iter()
+                    .find(|f| f.name == prop.name)
+                    .map(|f| (f.ty.clone(), true))
+                    .ok_or_else(|| {
+                        err_code(
+                            Span::dummy(),
+                            format!(
+                                "class '{}' does not satisfy protocol '{}': missing property '{}'",
+                                type_name, protocol_name, prop.name
+                            ),
+                            "E3036",
+                        )
+                    })?
+            } else {
+                return Err(err_code(
+                    Span::dummy(),
+                    format!(
+                        "type '{}' does not satisfy protocol '{}': missing property '{}'",
+                        type_name, protocol_name, prop.name
+                    ),
+                    "E3036",
+                ));
+            };
+            self.unify_assoc(&prop.ty, &found_ty, &protocol.associated, &mut assoc_map)?;
+            let req_ty = Self::substitute_assoc(&prop.ty, &assoc_map);
+            if req_ty != found_ty {
+                return Err(err_code(
+                    Span::dummy(),
+                    format!(
+                        "property '{}' type '{}' does not match '{}'",
+                        prop.name, found_ty, req_ty
+                    ),
+                    "E3036",
+                ));
+            }
+            if prop.settable && !mutable {
+                return Err(err_code(
+                    Span::dummy(),
+                    format!(
+                        "property '{}' must be mutable to satisfy protocol '{}'",
+                        prop.name, protocol_name
+                    ),
+                    "E3036",
+                ));
+            }
+        }
+
+        for a in &protocol.associated {
+            if !assoc_map.contains_key(a) {
+                return Err(err_code(
+                    Span::dummy(),
+                    format!(
+                        "type '{}' does not bind associated type '{}' of protocol '{}'",
+                        type_name, a, protocol_name
+                    ),
+                    "E3036",
+                ));
+            }
+        }
+
+        let associated: Vec<(String, Type)> = assoc_map
+            .iter()
+            .map(|(name, ty)| (name.clone(), ty.clone()))
+            .collect();
+        self.conformance_map
+            .entry(type_name.to_string())
+            .or_default()
+            .push(protocol_name.to_string());
+        self.conformances.push(Conformance {
+            type_name: type_name.to_string(),
+            protocol_name: protocol_name.to_string(),
+            is_class,
+            associated: associated.clone(),
+        });
+        let mut parents = protocol.inherits.clone();
+        let mut i = 0;
+        while i < parents.len() {
+            if let Some(parent) = self.protocols.get(&parents[i]).cloned() {
+                for grand in parent.inherits {
+                    if !parents.contains(&grand) {
+                        parents.push(grand);
+                    }
+                }
+            }
+            i += 1;
+        }
+        for parent in parents {
+            if !self
+                .conformance_map
+                .get(type_name)
+                .map(|list| list.contains(&parent))
+                .unwrap_or(false)
+            {
+                self.conformance_map
+                    .entry(type_name.to_string())
+                    .or_default()
+                    .push(parent.clone());
+                self.conformances.push(Conformance {
+                    type_name: type_name.to_string(),
+                    protocol_name: parent,
+                    is_class,
+                    associated: associated.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn check_conformances(&mut self, program: &Program) -> Result<(), SemaError> {
+        let mut requests: Vec<(String, String)> = Vec::new();
+        for s in &program.structs {
+            if s.generic_params.is_empty() {
+                for p in &s.conformances {
+                    requests.push((s.name.clone(), p.clone()));
+                }
+            }
+        }
+        for e in &program.enums {
+            if e.generic_params.is_empty() {
+                for p in &e.conformances {
+                    requests.push((e.name.clone(), p.clone()));
+                }
+            }
+        }
+        for c in &program.classes {
+            if c.generic_params.is_empty() {
+                for p in &c.inherits {
+                    if self.protocols.contains_key(p) {
+                        requests.push((c.name.clone(), p.clone()));
+                    } else if !self.classes.contains_key(p) {
+                        return Err(err_code(
+                            c.span,
+                            format!("unknown superclass or protocol '{}'", p),
+                            "E3019",
+                        ));
+                    }
+                }
+            }
+        }
+        for ext in &self.extensions {
+            for p in &ext.conformances {
+                requests.push((ext.target.clone(), p.clone()));
+            }
+        }
+        for (ty, proto) in requests {
+            self.check_conformance(&ty, &proto)?;
+        }
+        let mut additions = Vec::new();
+        for c in &program.classes {
+            if !c.generic_params.is_empty() {
+                continue;
+            }
+            if let Some(parent) = self.classes[&c.name].superclass.clone() {
+                for conf in self
+                    .conformances
+                    .iter()
+                    .filter(|conf| conf.type_name == parent)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                {
+                    if !self
+                        .conformance_map
+                        .get(&c.name)
+                        .map(|list| list.contains(&conf.protocol_name))
+                        .unwrap_or(false)
+                    {
+                        additions.push(Conformance {
+                            type_name: c.name.clone(),
+                            protocol_name: conf.protocol_name.clone(),
+                            is_class: true,
+                            associated: conf.associated.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        for conf in additions {
+            self.conformance_map
+                .entry(conf.type_name.clone())
+                .or_default()
+                .push(conf.protocol_name.clone());
+            self.conformances.push(conf);
+        }
+        Ok(())
+    }
+
+    fn resolve_protocols(&mut self, program: &Program) -> Result<(), SemaError> {
+        let mut resolved: Vec<String> = Vec::new();
+        loop {
+            let mut progressed = false;
+            for p in &program.protocols {
+                if resolved.contains(&p.name) {
+                    continue;
+                }
+                if !p
+                    .inherits
+                    .iter()
+                    .all(|parent| self.protocols.contains_key(parent) && resolved.contains(parent))
+                {
+                    continue;
+                }
+
+                let mut methods = Vec::new();
+                let mut properties = Vec::new();
+                let mut slots = Vec::new();
+                let mut associated: Vec<String> = Vec::new();
+                for parent in &p.inherits {
+                    let sig = &self.protocols[parent];
+                    for m in &sig.methods {
+                        if !methods
+                            .iter()
+                            .any(|existing: &ProtocolMethodSig| existing.name == m.name)
+                        {
+                            methods.push(m.clone());
+                        }
+                    }
+                    for prop in &sig.properties {
+                        if !properties
+                            .iter()
+                            .any(|existing: &PropertyReqSig| existing.name == prop.name)
+                        {
+                            properties.push(prop.clone());
+                        }
+                    }
+                    for slot in &sig.slots {
+                        slots.push(slot.clone());
+                    }
+                    for a in &sig.associated {
+                        if !associated.contains(a) {
+                            associated.push(a.clone());
+                        }
+                    }
+                }
+                for a in &p.associated {
+                    if !associated.contains(&a.name) {
+                        associated.push(a.name.clone());
+                    }
+                }
+
+                let mut subst = HashMap::new();
+                for name in &associated {
+                    subst.insert(name.clone(), Type::TypeParam(name.clone()));
+                }
+                self.type_subst.push(subst);
+
+                for m in &p.methods {
+                    let params = m
+                        .params
+                        .iter()
+                        .map(|param| self.param_sig(param))
+                        .collect::<Result<Vec<_>, SemaError>>()?;
+                    let ret = self.resolve_type(&m.return_type, m.span)?;
+                    if !methods.iter().any(|existing| existing.name == m.name) {
+                        methods.push(ProtocolMethodSig {
+                            name: m.name.clone(),
+                            params: params.clone(),
+                            ret: ret.clone(),
+                        });
+                        slots.push(ProtocolSlot::Method {
+                            name: m.name.clone(),
+                            params: params.iter().map(|p| p.ty.clone()).collect(),
+                            ret,
+                        });
+                    }
+                }
+                for prop in &p.properties {
+                    let ty = self.resolve_type(&prop.ty, prop.span)?;
+                    if !properties.iter().any(|existing| existing.name == prop.name) {
+                        properties.push(PropertyReqSig {
+                            name: prop.name.clone(),
+                            ty: ty.clone(),
+                            settable: prop.settable,
+                        });
+                        slots.push(ProtocolSlot::PropertyGet {
+                            name: prop.name.clone(),
+                            ty: ty.clone(),
+                        });
+                        if prop.settable {
+                            slots.push(ProtocolSlot::PropertySet {
+                                name: prop.name.clone(),
+                                ty,
+                            });
+                        }
+                    }
+                }
+                self.type_subst.pop();
+
+                let sig = self.protocols.get_mut(&p.name).expect("protocol");
+                sig.inherits = p.inherits.clone();
+                sig.associated = associated;
+                sig.methods = methods;
+                sig.properties = properties;
+                sig.slots = slots;
+                resolved.push(p.name.clone());
+                progressed = true;
+            }
+            if resolved.len() == program.protocols.len() {
+                break;
+            }
+            if !progressed {
+                return Err(err_code(
+                    program
+                        .protocols
+                        .first()
+                        .map(|p| p.span)
+                        .unwrap_or(Span::dummy()),
+                    "protocol inheritance cycle detected",
+                    "E3019",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn user_type_name(&self, ty: &Type) -> Option<String> {
+        match ty {
+            Type::Named(name, _) | Type::Enum(name) | Type::ClassRef(name) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    fn mangle_type_name(&self, ty: &Type) -> String {
+        match ty {
+            Type::Void => "Void".into(),
+            Type::Never => "Never".into(),
+            Type::Int => "Int".into(),
+            Type::Int8 => "Int8".into(),
+            Type::Int16 => "Int16".into(),
+            Type::Int32 => "Int32".into(),
+            Type::Int64 => "Int64".into(),
+            Type::UInt => "UInt".into(),
+            Type::UInt8 => "UInt8".into(),
+            Type::UInt16 => "UInt16".into(),
+            Type::UInt32 => "UInt32".into(),
+            Type::UInt64 => "UInt64".into(),
+            Type::Double => "Double".into(),
+            Type::Float => "Float".into(),
+            Type::Bool => "Bool".into(),
+            Type::Character => "Char".into(),
+            Type::String => "String".into(),
+            Type::Optional(inner) => format!("Opt_{}", self.mangle_type_name(inner)),
+            Type::Range(inner) => format!("Range_{}", self.mangle_type_name(inner)),
+            Type::Tuple(items) => format!(
+                "Tup_{}",
+                items
+                    .iter()
+                    .map(|t| self.mangle_type_name(t))
+                    .collect::<Vec<_>>()
+                    .join("_")
+            ),
+            Type::Array(inner) => format!("List_{}", self.mangle_type_name(inner)),
+            Type::Dictionary(k, v) => format!(
+                "Map_{}_{}",
+                self.mangle_type_name(k),
+                self.mangle_type_name(v)
+            ),
+            Type::Function(params, ret) => format!(
+                "Fn_{}_{}",
+                params
+                    .iter()
+                    .map(|t| self.mangle_type_name(t))
+                    .collect::<Vec<_>>()
+                    .join("_"),
+                self.mangle_type_name(ret)
+            ),
+            Type::Named(name, args) => {
+                let base = name.replace('.', "_");
+                if args.is_empty() {
+                    base
+                } else {
+                    format!(
+                        "{}__{}",
+                        base,
+                        args.iter()
+                            .map(|t| self.mangle_type_name(t))
+                            .collect::<Vec<_>>()
+                            .join("_")
+                    )
+                }
+            }
+            Type::Enum(name) | Type::ClassRef(name) | Type::Protocol(name) => {
+                name.replace('.', "_")
+            }
+            Type::TypeParam(name) => name.clone(),
+        }
+    }
+
+    fn mangle_instantiation(&self, base: &str, args: &[Type]) -> String {
+        format!(
+            "{}__{}",
+            base.replace('.', "_"),
+            args.iter()
+                .map(|t| self.mangle_type_name(t))
+                .collect::<Vec<_>>()
+                .join("_")
+        )
+    }
+
+    fn type_conforms(&self, ty: &Type, protocol: &str) -> bool {
+        let name = match ty {
+            Type::Named(name, _) | Type::Enum(name) | Type::ClassRef(name) => name.clone(),
+            _ => return false,
+        };
+        if self
+            .conformance_map
+            .get(&name)
+            .map(|list| list.iter().any(|p| p == protocol))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if let Some(c) = self.classes.get(&name) {
+            let mut cursor = c.superclass.clone();
+            while let Some(parent) = cursor {
+                if self
+                    .conformance_map
+                    .get(&parent)
+                    .map(|list| list.iter().any(|p| p == protocol))
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+                cursor = self.classes.get(&parent).and_then(|p| p.superclass.clone());
+            }
+        }
+        false
+    }
+
+    fn unify_generic(
+        &self,
+        param: &Type,
+        arg: &Type,
+        names: &[String],
+        map: &mut HashMap<String, Type>,
+    ) -> Result<(), SemaError> {
+        match (param, arg) {
+            (Type::Named(name, args), ty) if args.is_empty() && names.contains(name) => {
+                if let Some(existing) = map.get(name) {
+                    if existing != ty {
+                        return Err(err_code(
+                            Span::dummy(),
+                            format!(
+                                "generic parameter '{}' inferred as both '{}' and '{}'",
+                                name, existing, ty
+                            ),
+                            "E3037",
+                        ));
+                    }
+                } else {
+                    map.insert(name.clone(), ty.clone());
+                }
+                Ok(())
+            }
+            (Type::Optional(a), Type::Optional(b)) => self.unify_generic(a, b, names, map),
+            (Type::Array(a), Type::Array(b)) => self.unify_generic(a, b, names, map),
+            (Type::Dictionary(ak, av), Type::Dictionary(bk, bv)) => {
+                self.unify_generic(ak, bk, names, map)?;
+                self.unify_generic(av, bv, names, map)
+            }
+            (Type::Tuple(a), Type::Tuple(b)) if a.len() == b.len() => {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    self.unify_generic(x, y, names, map)?;
+                }
+                Ok(())
+            }
+            (Type::Function(ap, ar), Type::Function(bp, br)) if ap.len() == bp.len() => {
+                for (x, y) in ap.iter().zip(bp.iter()) {
+                    self.unify_generic(x, y, names, map)?;
+                }
+                self.unify_generic(ar, br, names, map)
+            }
+            (Type::Named(_, a), Type::Named(_, b)) if a.len() == b.len() => {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    self.unify_generic(x, y, names, map)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn infer_type_args(
+        &self,
+        params: &[GenericParam],
+        pairs: &[(Type, Type)],
+        span: Span,
+    ) -> Result<Vec<Type>, SemaError> {
+        let names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+        let mut map = HashMap::new();
+        for (param_ty, arg_ty) in pairs {
+            self.unify_generic(param_ty, arg_ty, &names, &mut map)?;
+        }
+        let mut ordered = Vec::new();
+        for name in &names {
+            ordered.push(map.get(name).cloned().ok_or_else(|| {
+                err_code(
+                    span,
+                    format!("cannot infer generic parameter '{}'", name),
+                    "E3037",
+                )
+            })?);
+        }
+        Ok(ordered)
+    }
+
+    fn instantiate_generic_type(
+        &mut self,
+        name: &str,
+        args: &[Type],
+        span: Span,
+    ) -> Result<Type, SemaError> {
+        let args: Vec<Type> = args
+            .iter()
+            .map(|t| self.resolve_type(t, span))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mangled = self.mangle_instantiation(name, &args);
+
+        if let Some(template) = self.generic_structs.get(name).cloned() {
+            if self.structs.contains_key(&mangled) {
+                return Ok(Type::Named(mangled, Vec::new()));
+            }
+            let names: Vec<String> = template
+                .generic_params
+                .iter()
+                .map(|p| p.name.clone())
+                .collect();
+            if names.len() != args.len() {
+                return Err(err_code(
+                    span,
+                    format!(
+                        "generic type '{}' expects {} type argument(s), got {}",
+                        name,
+                        names.len(),
+                        args.len()
+                    ),
+                    "E3037",
+                ));
+            }
+            for (param, ty) in template.generic_params.iter().zip(args.iter()) {
+                for constraint in &param.constraints {
+                    if !self.type_conforms(ty, constraint) {
+                        return Err(err_code(
+                            span,
+                            format!("type '{}' does not conform to '{}'", ty, constraint),
+                            "E3037",
+                        ));
+                    }
+                }
+            }
+            self.structs.insert(
+                mangled.clone(),
+                StructSig {
+                    name: mangled.clone(),
+                    fields: Vec::new(),
+                    methods: HashMap::new(),
+                    init: None,
+                    subscript: None,
+                    span: template.span,
+                },
+            );
+            let subst: HashMap<String, Type> =
+                names.iter().cloned().zip(args.iter().cloned()).collect();
+            self.type_subst.push(subst.clone());
+
+            let mut fields = Vec::new();
+            for f in &template.fields {
+                fields.push(FieldSig {
+                    name: f.name.clone(),
+                    ty: self.resolve_type(&f.ty, f.span)?,
+                    mutable: f.mutable,
+                    span: f.span,
+                });
+            }
+            let mut methods = HashMap::new();
+            for m in &template.methods {
+                let params = m
+                    .params
+                    .iter()
+                    .map(|p| self.param_sig(p))
+                    .collect::<Result<Vec<_>, SemaError>>()?;
+                let ret = self.resolve_type(&m.return_type, m.span)?;
+                methods.insert(
+                    m.name.clone(),
+                    MethodSig {
+                        func: FuncSig { params, ret },
+                        mutating: m.mutating,
+                        is_override: false,
+                    },
+                );
+            }
+            let init = match &template.init {
+                Some(i) => Some(FuncSig {
+                    params: i
+                        .params
+                        .iter()
+                        .map(|p| self.param_sig(p))
+                        .collect::<Result<Vec<_>, SemaError>>()?,
+                    ret: Type::Void,
+                }),
+                None => None,
+            };
+            let subscript = match &template.subscript {
+                Some(sub) => Some(SubscriptSig {
+                    param: self.param_sig(&sub.param)?,
+                    ret: self.resolve_type(&sub.return_type, sub.span)?,
+                    has_setter: sub.set_body.is_some(),
+                    span: sub.span,
+                }),
+                None => None,
+            };
+            let aliases = template
+                .type_aliases
+                .iter()
+                .map(|a| {
+                    Ok(AssociatedTypeAlias {
+                        name: a.name.clone(),
+                        ty: self.resolve_type(&a.ty, a.span)?,
+                        span: a.span,
+                    })
+                })
+                .collect::<Result<Vec<_>, SemaError>>()?;
+            self.type_subst.pop();
+
+            let sig = self.structs.get_mut(&mangled).expect("generic struct");
+            sig.fields = fields;
+            sig.methods = methods;
+            sig.init = init;
+            sig.subscript = subscript;
+            self.decl_aliases.insert(mangled.clone(), aliases);
+            if let Some(confs) = self.generic_conformances.get(name) {
+                for p in confs {
+                    self.pending_conformances.push((mangled.clone(), p.clone()));
+                }
+            }
+            self.pending_structs
+                .push((mangled.clone(), template, subst));
+            return Ok(Type::Named(mangled, Vec::new()));
+        }
+
+        if let Some(template) = self.generic_enums.get(name).cloned() {
+            if self.enums.contains_key(&mangled) {
+                return Ok(Type::Enum(mangled));
+            }
+            let names: Vec<String> = template
+                .generic_params
+                .iter()
+                .map(|p| p.name.clone())
+                .collect();
+            if names.len() != args.len() {
+                return Err(err_code(
+                    span,
+                    format!(
+                        "generic enum '{}' expects {} type argument(s), got {}",
+                        name,
+                        names.len(),
+                        args.len()
+                    ),
+                    "E3037",
+                ));
+            }
+            for (param, ty) in template.generic_params.iter().zip(args.iter()) {
+                for constraint in &param.constraints {
+                    if !self.type_conforms(ty, constraint) {
+                        return Err(err_code(
+                            span,
+                            format!("type '{}' does not conform to '{}'", ty, constraint),
+                            "E3037",
+                        ));
+                    }
+                }
+            }
+            self.enums.insert(
+                mangled.clone(),
+                EnumSig {
+                    name: mangled.clone(),
+                    cases: Vec::new(),
+                    methods: HashMap::new(),
+                    span: template.span,
+                },
+            );
+            let subst: HashMap<String, Type> =
+                names.iter().cloned().zip(args.iter().cloned()).collect();
+            self.type_subst.push(subst.clone());
+            let mut cases = Vec::new();
+            for (tag, c) in template.cases.iter().enumerate() {
+                let associated = c
+                    .associated
+                    .iter()
+                    .map(|t| self.resolve_type(t, c.span))
+                    .collect::<Result<Vec<_>, _>>()?;
+                cases.push(EnumCaseSig {
+                    name: c.name.clone(),
+                    associated,
+                    tag,
+                    span: c.span,
+                });
+            }
+            let mut methods = HashMap::new();
+            for m in &template.methods {
+                let params = m
+                    .params
+                    .iter()
+                    .map(|p| self.param_sig(p))
+                    .collect::<Result<Vec<_>, SemaError>>()?;
+                let ret = self.resolve_type(&m.return_type, m.span)?;
+                methods.insert(
+                    m.name.clone(),
+                    MethodSig {
+                        func: FuncSig { params, ret },
+                        mutating: m.mutating,
+                        is_override: false,
+                    },
+                );
+            }
+            let aliases = template
+                .type_aliases
+                .iter()
+                .map(|a| {
+                    Ok(AssociatedTypeAlias {
+                        name: a.name.clone(),
+                        ty: self.resolve_type(&a.ty, a.span)?,
+                        span: a.span,
+                    })
+                })
+                .collect::<Result<Vec<_>, SemaError>>()?;
+            self.type_subst.pop();
+            let sig = self.enums.get_mut(&mangled).expect("generic enum");
+            sig.cases = cases;
+            sig.methods = methods;
+            self.decl_aliases.insert(mangled.clone(), aliases);
+            if let Some(confs) = self.generic_conformances.get(name) {
+                for p in confs {
+                    self.pending_conformances.push((mangled.clone(), p.clone()));
+                }
+            }
+            self.pending_enums.push((mangled.clone(), template, subst));
+            return Ok(Type::Enum(mangled));
+        }
+
+        if let Some(template) = self.generic_classes.get(name).cloned() {
+            if self.classes.contains_key(&mangled) {
+                return Ok(Type::ClassRef(mangled));
+            }
+            let names: Vec<String> = template
+                .generic_params
+                .iter()
+                .map(|p| p.name.clone())
+                .collect();
+            if names.len() != args.len() {
+                return Err(err_code(
+                    span,
+                    format!(
+                        "generic class '{}' expects {} type argument(s), got {}",
+                        name,
+                        names.len(),
+                        args.len()
+                    ),
+                    "E3037",
+                ));
+            }
+            for (param, ty) in template.generic_params.iter().zip(args.iter()) {
+                for constraint in &param.constraints {
+                    if !self.type_conforms(ty, constraint) {
+                        return Err(err_code(
+                            span,
+                            format!("type '{}' does not conform to '{}'", ty, constraint),
+                            "E3037",
+                        ));
+                    }
+                }
+            }
+            let class_id = self.next_class_id;
+            self.next_class_id += 1;
+            self.classes.insert(
+                mangled.clone(),
+                ClassSig {
+                    name: mangled.clone(),
+                    superclass: None,
+                    fields: Vec::new(),
+                    all_fields: Vec::new(),
+                    methods: HashMap::new(),
+                    init: None,
+                    subscript: None,
+                    has_deinit: template.deinit.is_some(),
+                    class_id,
+                    span: template.span,
+                },
+            );
+            let subst: HashMap<String, Type> =
+                names.iter().cloned().zip(args.iter().cloned()).collect();
+            self.type_subst.push(subst.clone());
+            let superclass = template
+                .inherits
+                .iter()
+                .find(|n| self.classes.contains_key(*n))
+                .cloned();
+            let mut fields = Vec::new();
+            for f in &template.fields {
+                fields.push(FieldSig {
+                    name: f.name.clone(),
+                    ty: self.resolve_type(&f.ty, f.span)?,
+                    mutable: f.mutable,
+                    span: f.span,
+                });
+            }
+            let mut all_fields = superclass
+                .as_ref()
+                .and_then(|p| self.classes.get(p))
+                .map(|p| p.all_fields.clone())
+                .unwrap_or_default();
+            all_fields.extend(fields.clone());
+            let mut methods = HashMap::new();
+            for m in &template.methods {
+                let params = m
+                    .params
+                    .iter()
+                    .map(|p| self.param_sig(p))
+                    .collect::<Result<Vec<_>, SemaError>>()?;
+                let ret = self.resolve_type(&m.return_type, m.span)?;
+                methods.insert(
+                    m.name.clone(),
+                    MethodSig {
+                        func: FuncSig { params, ret },
+                        mutating: false,
+                        is_override: m.is_override,
+                    },
+                );
+            }
+            let init = match &template.init {
+                Some(i) => Some(FuncSig {
+                    params: i
+                        .params
+                        .iter()
+                        .map(|p| self.param_sig(p))
+                        .collect::<Result<Vec<_>, SemaError>>()?,
+                    ret: Type::Void,
+                }),
+                None => None,
+            };
+            let subscript = match &template.subscript {
+                Some(sub) => Some(SubscriptSig {
+                    param: self.param_sig(&sub.param)?,
+                    ret: self.resolve_type(&sub.return_type, sub.span)?,
+                    has_setter: sub.set_body.is_some(),
+                    span: sub.span,
+                }),
+                None => None,
+            };
+            let aliases = template
+                .type_aliases
+                .iter()
+                .map(|a| {
+                    Ok(AssociatedTypeAlias {
+                        name: a.name.clone(),
+                        ty: self.resolve_type(&a.ty, a.span)?,
+                        span: a.span,
+                    })
+                })
+                .collect::<Result<Vec<_>, SemaError>>()?;
+            self.type_subst.pop();
+            let sig = self.classes.get_mut(&mangled).expect("generic class");
+            sig.superclass = superclass;
+            sig.fields = fields;
+            sig.all_fields = all_fields;
+            sig.methods = methods;
+            sig.init = init;
+            sig.subscript = subscript;
+            self.decl_aliases.insert(mangled.clone(), aliases);
+            for p in &template.inherits {
+                if self.protocols.contains_key(p) {
+                    self.pending_conformances.push((mangled.clone(), p.clone()));
+                }
+            }
+            self.pending_classes
+                .push((mangled.clone(), template, subst));
+            return Ok(Type::ClassRef(mangled));
+        }
+
+        Err(err_code(
+            span,
+            format!("unknown generic type '{}'", name),
+            "E3019",
+        ))
+    }
+
+    fn instantiate_generic_function(
+        &mut self,
+        name: &str,
+        args: &[CallArg],
+        explicit: &[Type],
+        span: Span,
+    ) -> Result<String, SemaError> {
+        let decl = self.generic_functions[name].clone();
+        let names: Vec<String> = decl.generic_params.iter().map(|p| p.name.clone()).collect();
+        let type_args = if explicit.is_empty() {
+            let mut map = HashMap::new();
+            for (param, arg) in decl.params.iter().zip(args.iter()) {
+                let arg_ty = self.check_expr(&arg.value)?.ty;
+                self.unify_generic(&param.ty, &arg_ty, &names, &mut map)?;
+            }
+            let mut ordered = Vec::new();
+            for name in &names {
+                ordered.push(map.get(name).cloned().ok_or_else(|| {
+                    err_code(
+                        span,
+                        format!("cannot infer generic parameter '{}'", name),
+                        "E3037",
+                    )
+                })?);
+            }
+            ordered
+        } else {
+            explicit
+                .iter()
+                .map(|t| self.resolve_type(t, span))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if type_args.len() != names.len() {
+            return Err(err_code(
+                span,
+                format!(
+                    "generic function '{}' expects {} type argument(s), got {}",
+                    name,
+                    names.len(),
+                    type_args.len()
+                ),
+                "E3037",
+            ));
+        }
+        for (param, ty) in decl.generic_params.iter().zip(type_args.iter()) {
+            for constraint in &param.constraints {
+                if !self.type_conforms(ty, constraint) {
+                    return Err(err_code(
+                        span,
+                        format!("type '{}' does not conform to '{}'", ty, constraint),
+                        "E3037",
+                    ));
+                }
+            }
+        }
+        let mangled = self.mangle_instantiation(name, &type_args);
+        if self.functions.contains_key(&mangled) {
+            return Ok(mangled);
+        }
+        let subst: HashMap<String, Type> = names
+            .iter()
+            .cloned()
+            .zip(type_args.iter().cloned())
+            .collect();
+        self.type_subst.push(subst.clone());
+        let params = decl
+            .params
+            .iter()
+            .map(|p| self.param_sig(p))
+            .collect::<Result<Vec<_>, SemaError>>();
+        let ret = self.resolve_type(&decl.return_type, decl.span);
+        self.type_subst.pop();
+        let params = params?;
+        let ret = ret?;
+        self.functions
+            .insert(mangled.clone(), FuncSig { params, ret });
+        self.pending_functions.push((mangled.clone(), decl, subst));
+        Ok(mangled)
+    }
+
+    fn param_sig(&mut self, p: &Param) -> Result<ParamSig, SemaError> {
         Ok(ParamSig {
             label: p.label.clone(),
             label_required: p.label_required,
@@ -956,16 +2559,22 @@ impl Analyzer {
         args: &[CallArg],
         span: Span,
     ) -> Result<TypedExpr, SemaError> {
-        let e = self.enums.get(enum_name).cloned().ok_or_else(|| {
-            err_code(span, format!("unknown enum '{}'", enum_name), "E3032")
-        })?;
-        let case = e.cases.iter().find(|c| c.name == case_name).ok_or_else(|| {
-            err_code(
-                span,
-                format!("enum '{}' has no case '{}'", enum_name, case_name),
-                "E3032",
-            )
-        })?;
+        let e = self
+            .enums
+            .get(enum_name)
+            .cloned()
+            .ok_or_else(|| err_code(span, format!("unknown enum '{}'", enum_name), "E3032"))?;
+        let case = e
+            .cases
+            .iter()
+            .find(|c| c.name == case_name)
+            .ok_or_else(|| {
+                err_code(
+                    span,
+                    format!("enum '{}' has no case '{}'", enum_name, case_name),
+                    "E3032",
+                )
+            })?;
         if args.len() != case.associated.len() {
             return Err(err_code(
                 span,
@@ -1014,11 +2623,7 @@ impl Analyzer {
         false
     }
 
-    fn lookup_class_method(
-        &self,
-        class_name: &str,
-        method: &str,
-    ) -> Option<(String, MethodSig)> {
+    fn lookup_class_method(&self, class_name: &str, method: &str) -> Option<(String, MethodSig)> {
         let mut cursor = Some(class_name.to_string());
         while let Some(name) = cursor {
             let sig = self.classes.get(&name)?;
@@ -1028,6 +2633,101 @@ impl Analyzer {
             cursor = sig.superclass.clone();
         }
         None
+    }
+
+    fn check_extension_method(
+        &mut self,
+        target: &str,
+        m: &MethodDecl,
+    ) -> Result<TypedMethod, SemaError> {
+        if self.structs.contains_key(target) {
+            self.check_method(target, m)
+        } else if self.enums.contains_key(target) {
+            self.check_enum_method(target, m)
+        } else if self.classes.contains_key(target) {
+            self.check_class_method(target, m)
+        } else {
+            Err(err_code(
+                m.span,
+                format!("cannot extend unknown type '{}'", target),
+                "E3019",
+            ))
+        }
+    }
+
+    fn check_generic_function_instantiation(
+        &mut self,
+        mangled: &str,
+        decl: &Function,
+        subst: &HashMap<String, Type>,
+    ) -> Result<TypedFunction, SemaError> {
+        let sig = self.functions[mangled].clone();
+        let mut params = Vec::new();
+        for (p, ps) in decl.params.iter().zip(sig.params.iter()) {
+            params.push(TypedParam {
+                label: p.label.clone(),
+                label_required: p.label_required,
+                name: p.name.clone(),
+                ty: ps.ty.clone(),
+                default: ps.default.clone(),
+                variadic: p.variadic,
+                inout: p.inout,
+                span: p.span,
+            });
+        }
+
+        let saved_ret = self.current_ret.clone();
+        let saved_infer = self.infer_ret;
+        let saved_inferred = self.inferred_ret.clone();
+        let saved_struct = self.current_struct.clone();
+        let saved_class = self.current_class.clone();
+        let saved_enum = self.current_enum.clone();
+
+        self.type_subst.push(subst.clone());
+        self.push_scope();
+        self.current_ret = sig.ret.clone();
+        self.infer_ret = false;
+        self.inferred_ret = None;
+        self.current_struct = None;
+        self.current_class = None;
+        self.current_enum = None;
+        for p in &params {
+            self.declare(
+                &p.name,
+                Symbol {
+                    ty: p.ty.clone(),
+                    mutable: p.inout,
+                },
+                p.span,
+            )?;
+        }
+        let body = self.check_block(&decl.body)?;
+        if sig.ret != Type::Void && !block_always_returns(&decl.body) {
+            return Err(err_code(
+                decl.span,
+                format!(
+                    "function '{}' must return a value of type '{}' on every path",
+                    decl.name, sig.ret
+                ),
+                "E3009",
+            ));
+        }
+        self.pop_scope();
+        self.type_subst.pop();
+        self.current_ret = saved_ret;
+        self.infer_ret = saved_infer;
+        self.inferred_ret = saved_inferred;
+        self.current_struct = saved_struct;
+        self.current_class = saved_class;
+        self.current_enum = saved_enum;
+
+        Ok(TypedFunction {
+            name: mangled.to_string(),
+            params,
+            return_type: sig.ret,
+            body,
+            span: decl.span,
+        })
     }
 
     fn check_method(
@@ -1335,11 +3035,7 @@ impl Analyzer {
         })
     }
 
-    fn check_class_init(
-        &mut self,
-        class_name: &str,
-        i: &InitDecl,
-    ) -> Result<TypedInit, SemaError> {
+    fn check_class_init(&mut self, class_name: &str, i: &InitDecl) -> Result<TypedInit, SemaError> {
         let sig = self.classes[class_name]
             .init
             .as_ref()
@@ -1437,10 +3133,7 @@ impl Analyzer {
         self.current_class = saved_class;
         self.in_init = saved_in_init;
 
-        Ok(TypedDeinit {
-            body,
-            span: d.span,
-        })
+        Ok(TypedDeinit { body, span: d.span })
     }
 
     fn check_subscript(
@@ -1780,7 +3473,7 @@ impl Analyzer {
                             *span,
                             format!("tuple declaration requires a tuple, found '{}'", other),
                             "E3020",
-                        ))
+                        ));
                     }
                 };
                 if elem_types.len() != names.len() {
@@ -1841,16 +3534,15 @@ impl Analyzer {
                     });
                     if let Some((index, field_ty, field_mutable)) = found {
                         let self_sym = self.lookup("self").cloned().ok_or_else(|| {
-                            err_code(
-                                *span,
-                                "'self' is not available in this context",
-                                "E3002",
-                            )
+                            err_code(*span, "'self' is not available in this context", "E3002")
                         })?;
                         if !self_sym.mutable {
                             return Err(err_code(
                                 *span,
-                                format!("cannot mutate field '{}' from a non-mutating method", name),
+                                format!(
+                                    "cannot mutate field '{}' from a non-mutating method",
+                                    name
+                                ),
                                 "E3029",
                             ));
                         }
@@ -1925,6 +3617,49 @@ impl Analyzer {
                     ));
                 }
                 match sym.ty.clone() {
+                    Type::Protocol(protocol_name) => {
+                        let protocol = self.protocols[&protocol_name].clone();
+                        let slot = protocol
+                            .slots
+                            .iter()
+                            .position(|s| {
+                                matches!(s, ProtocolSlot::PropertySet { name, .. } if name == field)
+                            })
+                            .ok_or_else(|| {
+                                err_code(
+                                    *span,
+                                    format!(
+                                        "property '{}' of protocol '{}' is read-only or unknown",
+                                        field, protocol_name
+                                    ),
+                                    "E3036",
+                                )
+                            })?;
+                        let prop = protocol
+                            .properties
+                            .iter()
+                            .find(|p| &p.name == field)
+                            .cloned()
+                            .ok_or_else(|| {
+                                err_code(
+                                    *span,
+                                    format!(
+                                        "protocol '{}' has no property '{}'",
+                                        protocol_name, field
+                                    ),
+                                    "E3036",
+                                )
+                            })?;
+                        let value = self.check_expr_expected(value, Some(&prop.ty))?;
+                        let value = self.coerce_expr(value, &prop.ty)?;
+                        Ok(TypedStmt::ProtocolPropertySet {
+                            base: base.clone(),
+                            protocol: protocol_name,
+                            slot,
+                            value,
+                            span: *span,
+                        })
+                    }
                     Type::Named(struct_name, type_args) if type_args.is_empty() => {
                         let found = self.structs.get(&struct_name).and_then(|s| {
                             s.fields
@@ -2016,10 +3751,7 @@ impl Analyzer {
                 let raw_index = self.check_expr(index)?;
                 if let Type::Named(name, type_args) = &base_ty {
                     if type_args.is_empty() {
-                        if let Some(sub) = self
-                            .structs
-                            .get(name)
-                            .and_then(|s| s.subscript.clone())
+                        if let Some(sub) = self.structs.get(name).and_then(|s| s.subscript.clone())
                         {
                             if !sub.has_setter {
                                 return Err(err_code(
@@ -2043,11 +3775,7 @@ impl Analyzer {
                     }
                 }
                 if let Type::ClassRef(name) = &base_ty {
-                    if let Some(sub) = self
-                        .classes
-                        .get(name)
-                        .and_then(|c| c.subscript.clone())
-                    {
+                    if let Some(sub) = self.classes.get(name).and_then(|c| c.subscript.clone()) {
                         if !sub.has_setter {
                             return Err(err_code(
                                 *span,
@@ -2084,7 +3812,7 @@ impl Analyzer {
                             *span,
                             format!("type '{}' does not support subscript assignment", other),
                             "E3021",
-                        ))
+                        ));
                     }
                 };
                 Ok(TypedStmt::IndexAssign {
@@ -2102,7 +3830,12 @@ impl Analyzer {
                 span,
             } => {
                 let cond = self.check_expr(cond)?;
-                expect_type(Type::Bool, cond.ty.clone(), *span, "if condition must be Bool")?;
+                expect_type(
+                    Type::Bool,
+                    cond.ty.clone(),
+                    *span,
+                    "if condition must be Bool",
+                )?;
                 let then_block = self.check_block(then_block)?;
                 let else_block = match else_block {
                     Some(eb) => Some(self.check_block(eb)?),
@@ -2134,7 +3867,7 @@ impl Analyzer {
                                 value.ty
                             ),
                             "E3012",
-                        ))
+                        ));
                     }
                 };
                 let then_block = self.check_block_with_binding(
@@ -2167,7 +3900,12 @@ impl Analyzer {
                 span,
             } => {
                 let cond = self.check_expr(cond)?;
-                expect_type(Type::Bool, cond.ty.clone(), *span, "while condition must be Bool")?;
+                expect_type(
+                    Type::Bool,
+                    cond.ty.clone(),
+                    *span,
+                    "while condition must be Bool",
+                )?;
                 self.loop_depth += 1;
                 self.push_label(label, true);
                 let body = self.check_block(body);
@@ -2256,7 +3994,7 @@ impl Analyzer {
                                 *span,
                                 "a Map loop binds either one tuple or two variables, e.g. for (key, value) in map",
                                 "E3015",
-                            ))
+                            ));
                         }
                     },
                     other => {
@@ -2267,7 +4005,7 @@ impl Analyzer {
                                 other
                             ),
                             "E3015",
-                        ))
+                        ));
                     }
                 };
                 let symbols: Vec<(String, Symbol)> = bindings
@@ -2317,7 +4055,10 @@ impl Analyzer {
                     }
                     let mut bindings: Vec<(String, Symbol)> = Vec::new();
                     for pattern in &patterns {
-                        if let TypedPattern::Enum { bindings: names, .. } = pattern {
+                        if let TypedPattern::Enum {
+                            bindings: names, ..
+                        } = pattern
+                        {
                             for binding in names.iter().flatten() {
                                 bindings.push((
                                     binding.0.clone(),
@@ -2329,11 +4070,8 @@ impl Analyzer {
                             }
                         }
                     }
-                    let body = match self.check_block_with_bindings(
-                        &arm.body,
-                        &bindings,
-                        arm.span,
-                    ) {
+                    let body = match self.check_block_with_bindings(&arm.body, &bindings, arm.span)
+                    {
                         Ok(body) => body,
                         Err(e) => {
                             self.pop_label(label);
@@ -2401,11 +4139,7 @@ impl Analyzer {
             }
             Stmt::Continue { label, span } => {
                 if let Some(name) = label {
-                    let frame = self
-                        .labels
-                        .iter()
-                        .rev()
-                        .find(|frame| &frame.name == name);
+                    let frame = self.labels.iter().rev().find(|frame| &frame.name == name);
                     match frame {
                         Some(frame) if frame.is_loop => {}
                         Some(_) => {
@@ -2413,14 +4147,14 @@ impl Analyzer {
                                 *span,
                                 format!("'continue' target '{}' is not a loop", name),
                                 "E3016",
-                            ))
+                            ));
                         }
                         None => {
                             return Err(err_code(
                                 *span,
                                 format!("no enclosing loop labeled '{}'", name),
                                 "E3016",
-                            ))
+                            ));
                         }
                     }
                 } else if self.loop_depth == 0 {
@@ -2433,21 +4167,14 @@ impl Analyzer {
             }
             Stmt::Fallthrough(span) => {
                 if self.match_depth == 0 {
-                    return Err(err_code(
-                        *span,
-                        "'fallthrough' outside of a match",
-                        "E3025",
-                    ));
+                    return Err(err_code(*span, "'fallthrough' outside of a match", "E3025"));
                 }
                 Ok(TypedStmt::Fallthrough(*span))
             }
             Stmt::Show { value, span } => {
                 let value = self.check_expr(value)?;
                 ensure_printable(&value.ty, *span)?;
-                Ok(TypedStmt::Show {
-                    value,
-                    span: *span,
-                })
+                Ok(TypedStmt::Show { value, span: *span })
             }
             Stmt::Return { value, span } => {
                 if self.infer_ret {
@@ -2455,16 +4182,14 @@ impl Analyzer {
                         Some(v) => {
                             let value = self.check_expr(v)?;
                             match &self.inferred_ret {
-                                Some(previous) if previous != &value.ty => {
-                                    Err(err_code(
-                                        *span,
-                                        format!(
-                                            "closure returns both '{}' and '{}'",
-                                            previous, value.ty
-                                        ),
-                                        "E3009",
-                                    ))
-                                }
+                                Some(previous) if previous != &value.ty => Err(err_code(
+                                    *span,
+                                    format!(
+                                        "closure returns both '{}' and '{}'",
+                                        previous, value.ty
+                                    ),
+                                    "E3009",
+                                )),
                                 _ => {
                                     self.inferred_ret = Some(value.ty.clone());
                                     Ok(TypedStmt::Return {
@@ -2495,10 +4220,9 @@ impl Analyzer {
                         value: None,
                         span: *span,
                     }),
-                    (Type::Void, Some(_)) => Err(err(
-                        *span,
-                        "void function should not return a value".into(),
-                    )),
+                    (Type::Void, Some(_)) => {
+                        Err(err(*span, "void function should not return a value".into()))
+                    }
                     (ret, Some(v)) => {
                         let value = self.check_expr_expected(v, Some(&ret))?;
                         let value = self.coerce_expr(value, &ret)?;
@@ -2563,15 +4287,13 @@ impl Analyzer {
                     other => {
                         return Err(err_code(
                             *span,
-                            format!(
-                                "enum pattern requires an enum subject, found '{}'",
-                                other
-                            ),
+                            format!("enum pattern requires an enum subject, found '{}'", other),
                             "E3032",
-                        ))
+                        ));
                     }
                 };
-                if enum_name != &subject_enum {
+                let generic_prefix = format!("{}__", enum_name);
+                if enum_name != &subject_enum && !subject_enum.starts_with(&generic_prefix) {
                     return Err(err_code(
                         *span,
                         format!(
@@ -2618,7 +4340,7 @@ impl Analyzer {
                                 other.span(),
                                 "enum payload patterns must be a name or '_'",
                                 "E3032",
-                            ))
+                            ));
                         }
                     }
                 }
@@ -2636,12 +4358,9 @@ impl Analyzer {
                     other => {
                         return Err(err_code(
                             *span,
-                            format!(
-                                "tuple patterns require a tuple subject, found '{}'",
-                                other
-                            ),
+                            format!("tuple patterns require a tuple subject, found '{}'", other),
                             "E3026",
-                        ))
+                        ));
                     }
                 };
                 if elements.len() != patterns.len() {
@@ -2747,11 +4466,9 @@ impl Analyzer {
             Expr::Float(v, span) => Ok(typed(TypedExprKind::Float(*v), Type::Double, *span)),
             Expr::Char(v, span) => Ok(typed(TypedExprKind::Char(*v), Type::Character, *span)),
             Expr::Bool(v, span) => Ok(typed(TypedExprKind::Bool(*v), Type::Bool, *span)),
-            Expr::String(v, span) => Ok(typed(
-                TypedExprKind::String(v.clone()),
-                Type::String,
-                *span,
-            )),
+            Expr::String(v, span) => {
+                Ok(typed(TypedExprKind::String(v.clone()), Type::String, *span))
+            }
             Expr::Interpolation(parts, span) => {
                 let mut typed_parts = Vec::new();
                 for part in parts {
@@ -2764,10 +4481,7 @@ impl Analyzer {
                             if !is_interpolatable(&value.ty) {
                                 return Err(err_code(
                                     *span,
-                                    format!(
-                                        "cannot interpolate a value of type '{}'",
-                                        value.ty
-                                    ),
+                                    format!("cannot interpolate a value of type '{}'", value.ty),
                                     "E3022",
                                 ));
                             }
@@ -2844,7 +4558,7 @@ impl Analyzer {
                             *span,
                             "cannot infer the element type of an empty list; add a type annotation",
                             "E3017",
-                        ))
+                        ));
                     }
                 };
                 let mut final_items = Vec::new();
@@ -2893,7 +4607,7 @@ impl Analyzer {
                             *span,
                             "cannot infer the type of an empty map; add a type annotation",
                             "E3017",
-                        ))
+                        ));
                     }
                 };
                 let mut final_entries = Vec::new();
@@ -2972,11 +4686,7 @@ impl Analyzer {
                         if let Some((depth, _)) = self.lookup_var("self") {
                             self.note_capture("self", depth, &self_ty);
                         }
-                        let base = typed(
-                            TypedExprKind::Ident("self".into()),
-                            self_ty,
-                            *span,
-                        );
+                        let base = typed(TypedExprKind::Ident("self".into()), self_ty, *span);
                         return Ok(typed(
                             TypedExprKind::Field {
                                 base: Box::new(base),
@@ -3003,11 +4713,7 @@ impl Analyzer {
                         if let Some((depth, _)) = self.lookup_var("self") {
                             self.note_capture("self", depth, &self_ty);
                         }
-                        let base = typed(
-                            TypedExprKind::Ident("self".into()),
-                            self_ty,
-                            *span,
-                        );
+                        let base = typed(TypedExprKind::Ident("self".into()), self_ty, *span);
                         return Ok(typed(
                             TypedExprKind::Field {
                                 base: Box::new(base),
@@ -3042,13 +4748,17 @@ impl Analyzer {
                             *span,
                             format!("cannot access '.{}' on non-tuple type '{}'", index, other),
                             "E3020",
-                        ))
+                        ));
                     }
                 };
                 let ty = items.get(*index).cloned().ok_or_else(|| {
                     err_code(
                         *span,
-                        format!("tuple index {} is out of range for tuple with {} elements", index, items.len()),
+                        format!(
+                            "tuple index {} is out of range for tuple with {} elements",
+                            index,
+                            items.len()
+                        ),
                         "E3020",
                     )
                 })?;
@@ -3202,7 +4912,7 @@ impl Analyzer {
                             *span,
                             format!("cannot force-unwrap non-optional type '{}'", inner.ty),
                             "E3011",
-                        ))
+                        ));
                     }
                 };
                 Ok(TypedExpr {
@@ -3211,9 +4921,7 @@ impl Analyzer {
                     span: *span,
                 })
             }
-            Expr::NilCoalesce { left, right, span } => {
-                self.check_nil_coalesce(left, right, *span)
-            }
+            Expr::NilCoalesce { left, right, span } => self.check_nil_coalesce(left, right, *span),
             Expr::Range {
                 start,
                 end,
@@ -3236,9 +4944,25 @@ impl Analyzer {
             }
             Expr::Call {
                 callee,
+                type_args,
                 args,
                 span,
             } => {
+                let callee_name = if self.generic_functions.contains_key(callee) {
+                    self.instantiate_generic_function(callee, args, type_args, *span)?
+                } else {
+                    callee.clone()
+                };
+                let callee = &callee_name;
+                let construct_name = if !type_args.is_empty() {
+                    match self.instantiate_generic_type(callee, type_args, *span)? {
+                        Type::Named(name, _) | Type::Enum(name) | Type::ClassRef(name) => name,
+                        Type::Protocol(name) => name,
+                        _ => callee.clone(),
+                    }
+                } else {
+                    callee.clone()
+                };
                 if let Some((depth, callee_ty)) = self.lookup_var(callee) {
                     self.note_capture(callee, depth, &callee_ty);
                     let (params, ret) = match callee_ty.clone() {
@@ -3248,7 +4972,7 @@ impl Analyzer {
                                 *span,
                                 format!("value '{}' of type '{}' is not callable", callee, other),
                                 "E3007",
-                            ))
+                            ));
                         }
                     };
                     if args.len() != params.len() {
@@ -3299,27 +5023,27 @@ impl Analyzer {
                         span: *span,
                     });
                 }
-                if let Some(sig) = self.constructor_sig(callee) {
-                    let typed_args = self.check_call_args(callee, &sig, args, *span)?;
+                if let Some(sig) = self.constructor_sig(&construct_name) {
+                    let typed_args = self.check_call_args(&construct_name, &sig, args, *span)?;
                     return Ok(typed(
                         TypedExprKind::Construct {
-                            struct_name: callee.clone(),
+                            struct_name: construct_name.clone(),
                             args: typed_args,
                         },
-                        Type::Named(callee.clone(), Vec::new()),
+                        Type::Named(construct_name, Vec::new()),
                         *span,
                     ));
                 }
-                if let Some(sig) = self.class_constructor_sig(callee) {
-                    let typed_args = self.check_call_args(callee, &sig, args, *span)?;
-                    let class_id = self.classes[callee].class_id;
+                if let Some(sig) = self.class_constructor_sig(&construct_name) {
+                    let typed_args = self.check_call_args(&construct_name, &sig, args, *span)?;
+                    let class_id = self.classes[&construct_name].class_id;
                     return Ok(typed(
                         TypedExprKind::ConstructClass {
-                            class_name: callee.clone(),
+                            class_name: construct_name.clone(),
                             args: typed_args,
                             class_id,
                         },
-                        Type::ClassRef(callee.clone()),
+                        Type::ClassRef(construct_name),
                         *span,
                     ));
                 }
@@ -3386,7 +5110,7 @@ impl Analyzer {
                                 *span,
                                 format!("'append' requires a List, found '{}'", other),
                                 "E3023",
-                            ))
+                            ));
                         }
                     };
                     let value = self.check_expr_expected(&args[1].value, Some(&elem))?;
@@ -3496,11 +5220,7 @@ impl Analyzer {
                     span: *span,
                 })
             }
-            Expr::OptionalFieldAccess {
-                base,
-                field,
-                span,
-            } => {
+            Expr::OptionalFieldAccess { base, field, span } => {
                 let base = self.check_expr(base)?;
                 let inner = match &base.ty {
                     Type::Optional(inner) => inner.as_ref().clone(),
@@ -3512,7 +5232,7 @@ impl Analyzer {
                                 other
                             ),
                             "E3034",
-                        ))
+                        ));
                     }
                 };
                 match inner {
@@ -3594,7 +5314,7 @@ impl Analyzer {
                                 other
                             ),
                             "E3034",
-                        ))
+                        ));
                     }
                 };
                 match inner {
@@ -3684,7 +5404,7 @@ impl Analyzer {
                             *span,
                             format!("'is' target must be a class, found '{}'", other),
                             "E3035",
-                        ))
+                        ));
                     }
                 };
                 let target_id = self.classes[&target_name].class_id;
@@ -3714,7 +5434,7 @@ impl Analyzer {
                                 *span,
                                 format!("'as' requires a class value, found '{}'", other),
                                 "E3035",
-                            ))
+                            ));
                         }
                     },
                     other => {
@@ -3722,7 +5442,7 @@ impl Analyzer {
                             *span,
                             format!("'as' requires a class value, found '{}'", other),
                             "E3035",
-                        ))
+                        ));
                     }
                 };
                 let target = self.resolve_type(ty, *span)?;
@@ -3733,7 +5453,7 @@ impl Analyzer {
                             *span,
                             format!("'as' target must be a class, found '{}'", other),
                             "E3035",
-                        ))
+                        ));
                     }
                 };
                 if *mode == CastMode::Static {
@@ -3759,7 +5479,9 @@ impl Analyzer {
                 }
                 let target_id = self.classes[&target_name].class_id;
                 let result_ty = match mode {
-                    CastMode::Optional => Type::Optional(Box::new(Type::ClassRef(target_name.clone()))),
+                    CastMode::Optional => {
+                        Type::Optional(Box::new(Type::ClassRef(target_name.clone())))
+                    }
                     _ => Type::ClassRef(target_name.clone()),
                 };
                 Ok(typed(
@@ -3773,12 +5495,15 @@ impl Analyzer {
                     *span,
                 ))
             }
-            Expr::FieldAccess {
-                base,
-                field,
-                span,
-            } => {
+            Expr::FieldAccess { base, field, span } => {
                 if let Expr::Ident(type_name, _) = base.as_ref() {
+                    if self.generic_enums.contains_key(type_name) {
+                        if let Some(Type::Enum(expected_name)) = expected {
+                            if expected_name.starts_with(&format!("{}__", type_name)) {
+                                return self.make_enum_value(expected_name, field, &[], *span);
+                            }
+                        }
+                    }
                     if let Some(e) = self.enums.get(type_name).cloned() {
                         let case = e.cases.iter().find(|c| &c.name == field).ok_or_else(|| {
                             err_code(
@@ -3856,6 +5581,50 @@ impl Analyzer {
 
                 let base = self.check_expr(base)?;
                 match base.ty.clone() {
+                    Type::Protocol(protocol_name) => {
+                        let protocol = self.protocols[&protocol_name].clone();
+                        let slot = protocol
+                            .slots
+                            .iter()
+                            .position(|s| {
+                                matches!(s, ProtocolSlot::PropertyGet { name, .. } if name == field)
+                            })
+                            .ok_or_else(|| {
+                                err_code(
+                                    *span,
+                                    format!(
+                                        "protocol '{}' has no property '{}'",
+                                        protocol_name, field
+                                    ),
+                                    "E3036",
+                                )
+                            })?;
+                        let prop = protocol
+                            .properties
+                            .iter()
+                            .find(|p| &p.name == field)
+                            .cloned()
+                            .ok_or_else(|| {
+                                err_code(
+                                    *span,
+                                    format!(
+                                        "protocol '{}' has no property '{}'",
+                                        protocol_name, field
+                                    ),
+                                    "E3036",
+                                )
+                            })?;
+                        Ok(typed(
+                            TypedExprKind::ProtocolPropertyGet {
+                                base: Box::new(base),
+                                protocol: protocol_name,
+                                slot,
+                                ty: prop.ty.clone(),
+                            },
+                            prop.ty,
+                            *span,
+                        ))
+                    }
                     Type::Named(struct_name, type_args) if type_args.is_empty() => {
                         let found = self.structs.get(&struct_name).and_then(|s| {
                             s.fields
@@ -3927,10 +5696,28 @@ impl Analyzer {
                     if self.enums.contains_key(type_name) {
                         return self.make_enum_value(type_name, method, args, *span);
                     }
+                    if let Some(template) = self.generic_enums.get(type_name).cloned() {
+                        if let Some(case) =
+                            template.cases.iter().find(|c| &c.name == method).cloned()
+                        {
+                            let pairs = case
+                                .associated
+                                .iter()
+                                .zip(args.iter())
+                                .map(|(ty, arg)| Ok((ty.clone(), self.check_expr(&arg.value)?.ty)))
+                                .collect::<Result<Vec<_>, SemaError>>()?;
+                            let type_args =
+                                self.infer_type_args(&template.generic_params, &pairs, *span)?;
+                            let instantiated =
+                                self.instantiate_generic_type(type_name, &type_args, *span)?;
+                            if let Type::Enum(mangled) = instantiated {
+                                return self.make_enum_value(&mangled, method, args, *span);
+                            }
+                        }
+                    }
                     let qualified = format!("{}.{}", type_name, method);
                     if let Some(sig) = self.constructor_sig(&qualified) {
-                        let typed_args =
-                            self.check_call_args(method, &sig, args, *span)?;
+                        let typed_args = self.check_call_args(method, &sig, args, *span)?;
                         return Ok(typed(
                             TypedExprKind::Construct {
                                 struct_name: qualified.clone(),
@@ -3941,8 +5728,7 @@ impl Analyzer {
                         ));
                     }
                     if let Some(sig) = self.class_constructor_sig(&qualified) {
-                        let typed_args =
-                            self.check_call_args(method, &sig, args, *span)?;
+                        let typed_args = self.check_call_args(method, &sig, args, *span)?;
                         let class_id = self.classes[&qualified].class_id;
                         return Ok(typed(
                             TypedExprKind::ConstructClass {
@@ -3991,15 +5777,11 @@ impl Analyzer {
                                 "E3033",
                             ));
                         }
-                        let sig = self.classes[&parent]
-                            .init
-                            .clone()
-                            .unwrap_or(FuncSig {
-                                params: Vec::new(),
-                                ret: Type::Void,
-                            });
-                        let typed_args =
-                            self.check_call_args(method, &sig, args, *span)?;
+                        let sig = self.classes[&parent].init.clone().unwrap_or(FuncSig {
+                            params: Vec::new(),
+                            ret: Type::Void,
+                        });
+                        let typed_args = self.check_call_args(method, &sig, args, *span)?;
                         return Ok(typed(
                             TypedExprKind::SuperInit {
                                 parent,
@@ -4019,8 +5801,7 @@ impl Analyzer {
                                 "E3028",
                             )
                         })?;
-                    let typed_args =
-                        self.check_call_args(method, &method_sig.func, args, *span)?;
+                    let typed_args = self.check_call_args(method, &method_sig.func, args, *span)?;
                     return Ok(typed(
                         TypedExprKind::SuperMethodCall {
                             parent,
@@ -4043,10 +5824,7 @@ impl Analyzer {
                             .ok_or_else(|| {
                                 err_code(
                                     *span,
-                                    format!(
-                                        "struct '{}' has no method '{}'",
-                                        struct_name, method
-                                    ),
+                                    format!("struct '{}' has no method '{}'", struct_name, method),
                                     "E3028",
                                 )
                             })?;
@@ -4079,7 +5857,7 @@ impl Analyzer {
                                             method
                                         ),
                                         "E3029",
-                                    ))
+                                    ));
                                 }
                             }
                         }
@@ -4097,6 +5875,55 @@ impl Analyzer {
                             *span,
                         ))
                     }
+                    Type::Protocol(protocol_name) => {
+                        let protocol = self.protocols[&protocol_name].clone();
+                        let slot = protocol
+                            .slots
+                            .iter()
+                            .position(|s| {
+                                matches!(s, ProtocolSlot::Method { name, .. } if name == method)
+                            })
+                            .ok_or_else(|| {
+                                err_code(
+                                    *span,
+                                    format!(
+                                        "protocol '{}' has no method '{}'",
+                                        protocol_name, method
+                                    ),
+                                    "E3036",
+                                )
+                            })?;
+                        let req = protocol
+                            .methods
+                            .iter()
+                            .find(|m| &m.name == method)
+                            .cloned()
+                            .ok_or_else(|| {
+                                err_code(
+                                    *span,
+                                    format!(
+                                        "protocol '{}' has no method '{}'",
+                                        protocol_name, method
+                                    ),
+                                    "E3036",
+                                )
+                            })?;
+                        let sig = FuncSig {
+                            params: req.params.clone(),
+                            ret: req.ret.clone(),
+                        };
+                        let typed_args = self.check_call_args(method, &sig, args, *span)?;
+                        Ok(typed(
+                            TypedExprKind::ProtocolMethodCall {
+                                base: Box::new(base),
+                                protocol: protocol_name,
+                                slot,
+                                args: typed_args,
+                            },
+                            req.ret,
+                            *span,
+                        ))
+                    }
                     Type::Enum(enum_name) => {
                         let method_sig = self
                             .enums
@@ -4106,10 +5933,7 @@ impl Analyzer {
                             .ok_or_else(|| {
                                 err_code(
                                     *span,
-                                    format!(
-                                        "enum '{}' has no method '{}'",
-                                        enum_name, method
-                                    ),
+                                    format!("enum '{}' has no method '{}'", enum_name, method),
                                     "E3028",
                                 )
                             })?;
@@ -4134,10 +5958,7 @@ impl Analyzer {
                             .ok_or_else(|| {
                                 err_code(
                                     *span,
-                                    format!(
-                                        "class '{}' has no method '{}'",
-                                        class_name, method
-                                    ),
+                                    format!("class '{}' has no method '{}'", class_name, method),
                                     "E3028",
                                 )
                             })?;
@@ -4188,12 +6009,9 @@ impl Analyzer {
                     None => {
                         return Err(err_code(
                             span,
-                            format!(
-                                "function '{}' has no parameter labeled '{}'",
-                                callee, label
-                            ),
+                            format!("function '{}' has no parameter labeled '{}'", callee, label),
                             "E3007",
-                        ))
+                        ));
                     }
                 };
                 if sig.params[index].variadic {
@@ -4214,9 +6032,7 @@ impl Analyzer {
                 continue;
             }
 
-            while next_positional < sig.params.len()
-                && assigned[next_positional].is_some()
-            {
+            while next_positional < sig.params.len() && assigned[next_positional].is_some() {
                 next_positional += 1;
             }
             if next_positional >= sig.params.len() {
@@ -4291,10 +6107,7 @@ impl Analyzer {
                         if !arg.inout {
                             return Err(err_code(
                                 span,
-                                format!(
-                                    "argument for '{}' must be passed with '&'",
-                                    param.name
-                                ),
+                                format!("argument for '{}' must be passed with '&'", param.name),
                                 "E3007",
                             ));
                         }
@@ -4308,15 +6121,11 @@ impl Analyzer {
                                         param.name
                                     ),
                                     "E3007",
-                                ))
+                                ));
                             }
                         };
                         let symbol = self.lookup(name).ok_or_else(|| {
-                            err_code(
-                                span,
-                                format!("undefined variable '{}'", name),
-                                "E3002",
-                            )
+                            err_code(span, format!("undefined variable '{}'", name), "E3002")
                         })?;
                         if !symbol.mutable {
                             return Err(err_code(
@@ -4327,18 +6136,12 @@ impl Analyzer {
                         }
                         let value = self.check_expr_expected(&arg.value, Some(&param.ty))?;
                         let value = self.coerce_expr(value, &param.ty)?;
-                        TypedCallArg {
-                            value,
-                            inout: true,
-                        }
+                        TypedCallArg { value, inout: true }
                     } else {
                         if arg.inout {
                             return Err(err_code(
                                 span,
-                                format!(
-                                    "argument for '{}' is not 'inout'; remove '&'",
-                                    param.name
-                                ),
+                                format!("argument for '{}' is not 'inout'; remove '&'", param.name),
                                 "E3007",
                             ));
                         }
@@ -4363,7 +6166,7 @@ impl Analyzer {
                                 param.name, callee
                             ),
                             "E3007",
-                        ))
+                        ));
                     }
                 },
             };
@@ -4399,6 +6202,15 @@ impl Analyzer {
         false
     }
 
+    fn lookup_subst(&self, name: &str) -> Option<Type> {
+        for frame in self.type_subst.iter().rev() {
+            if let Some(ty) = frame.get(name) {
+                return Some(ty.clone());
+            }
+        }
+        None
+    }
+
     fn lookup_var(&self, name: &str) -> Option<(usize, Type)> {
         for (depth, scope) in self.scopes.iter().enumerate().rev() {
             if let Some(sym) = scope.get(name) {
@@ -4411,9 +6223,7 @@ impl Analyzer {
     fn note_capture(&mut self, name: &str, depth: usize, ty: &Type) {
         if let Some(frame) = self.capture_frames.last_mut() {
             if depth < frame.base {
-                frame
-                    .names
-                    .insert(name.to_string(), (depth, ty.clone()));
+                frame.names.insert(name.to_string(), (depth, ty.clone()));
             }
         }
     }
@@ -4511,17 +6321,14 @@ impl Analyzer {
             for name in list {
                 match self.lookup_var(name) {
                     Some((depth, ty)) => {
-                        frame
-                            .names
-                            .entry(name.clone())
-                            .or_insert((depth, ty));
+                        frame.names.entry(name.clone()).or_insert((depth, ty));
                     }
                     None => {
                         return Err(err_code(
                             span,
                             format!("cannot capture unknown variable '{}'", name),
                             "E3002",
-                        ))
+                        ));
                     }
                 }
             }
@@ -4576,13 +6383,7 @@ impl Analyzer {
 
         let capture_exprs = captures_sorted
             .iter()
-            .map(|(name, ty)| {
-                typed(
-                    TypedExprKind::Ident(name.clone()),
-                    ty.clone(),
-                    span,
-                )
-            })
+            .map(|(name, ty)| typed(TypedExprKind::Ident(name.clone()), ty.clone(), span))
             .collect();
 
         Ok(typed(
@@ -4604,17 +6405,17 @@ impl Analyzer {
         if args.len() != 1 {
             return Err(err_code(
                 span,
-                format!("'{}' conversion expects 1 argument, got {}", target, args.len()),
+                format!(
+                    "'{}' conversion expects 1 argument, got {}",
+                    target,
+                    args.len()
+                ),
                 "E3007",
             ));
         }
         let value = self.check_expr(&args[0].value)?;
         let value = self.convert_expr(value, &target, span)?;
-        Ok(typed(
-            TypedExprKind::Convert(Box::new(value)),
-            target,
-            span,
-        ))
+        Ok(typed(TypedExprKind::Convert(Box::new(value)), target, span))
     }
 
     fn convert_expr(
@@ -4765,8 +6566,7 @@ impl Analyzer {
                 };
                 // Comparing against `nil` only checks whether the optional has
                 // a value, so the payload does not need to be comparable.
-                let nil_check =
-                    matches!(left, Expr::Nil(_)) || matches!(right, Expr::Nil(_));
+                let nil_check = matches!(left, Expr::Nil(_)) || matches!(right, Expr::Nil(_));
                 if !nil_check && !is_comparable(&common) {
                     return Err(err_code(
                         span,
@@ -4854,12 +6654,9 @@ impl Analyzer {
             None => {
                 return Err(err_code(
                     span,
-                    format!(
-                        "left operand of '??' must be optional, found '{}'",
-                        l.ty
-                    ),
+                    format!("left operand of '??' must be optional, found '{}'", l.ty),
                     "E3013",
-                ))
+                ));
             }
         };
         let r = self.check_expr_expected(right, Some(&inner))?;
@@ -4883,9 +6680,43 @@ impl Analyzer {
         if &expr.ty == expected {
             return Ok(expr);
         }
-        if let (Type::ClassRef(expected_name), Type::ClassRef(got_name)) =
-            (expected, &expr.ty)
-        {
+        if let Type::Protocol(protocol_name) = expected {
+            if let Some(type_name) = self.user_type_name(&expr.ty).map(|s| s.to_string()) {
+                if !self.type_conforms(&expr.ty, protocol_name) {
+                    return Err(err_code(
+                        expr.span,
+                        format!(
+                            "type '{}' does not conform to protocol '{}'",
+                            type_name, protocol_name
+                        ),
+                        "E3036",
+                    ));
+                }
+                if !self.protocols[protocol_name].associated.is_empty() {
+                    return Err(err_code(
+                        expr.span,
+                        format!(
+                            "protocol '{}' has associated types and cannot be used as a value type",
+                            protocol_name
+                        ),
+                        "E3038",
+                    ));
+                }
+                let is_class = matches!(expr.ty, Type::ClassRef(_));
+                let span = expr.span;
+                return Ok(typed(
+                    TypedExprKind::ProtocolBox {
+                        value: Box::new(expr),
+                        protocol: protocol_name.clone(),
+                        type_name,
+                        is_class,
+                    },
+                    expected.clone(),
+                    span,
+                ));
+            }
+        }
+        if let (Type::ClassRef(expected_name), Type::ClassRef(got_name)) = (expected, &expr.ty) {
             if self.is_subclass(got_name, expected_name) {
                 let target_id = self.classes[expected_name].class_id;
                 let span = expr.span;
@@ -4922,11 +6753,7 @@ impl Analyzer {
                             "E3003",
                         ));
                     }
-                    return Ok(typed(
-                        TypedExprKind::Int(neg),
-                        expected.clone(),
-                        span,
-                    ));
+                    return Ok(typed(TypedExprKind::Int(neg), expected.clone(), span));
                 }
                 if expected.is_float() {
                     return Ok(typed(
@@ -4951,18 +6778,10 @@ impl Analyzer {
                 return Ok(typed(TypedExprKind::Int(*v), target.clone(), span));
             }
             (target, TypedExprKind::Int(v)) if target.is_float() => {
-                return Ok(typed(
-                    TypedExprKind::Float(*v as f64),
-                    target.clone(),
-                    span,
-                ))
+                return Ok(typed(TypedExprKind::Float(*v as f64), target.clone(), span));
             }
             (target, TypedExprKind::Float(v)) if target.is_float() => {
-                return Ok(typed(
-                    TypedExprKind::Float(*v),
-                    target.clone(),
-                    span,
-                ))
+                return Ok(typed(TypedExprKind::Float(*v), target.clone(), span));
             }
             _ => {}
         }
@@ -4988,26 +6807,52 @@ impl Analyzer {
         }
         Err(err_code(
             expr.span,
-            format!("type mismatch: expected '{}', found '{}'", expected, expr.ty),
+            format!(
+                "type mismatch: expected '{}', found '{}'",
+                expected, expr.ty
+            ),
             "E3003",
         ))
     }
 
-    fn resolve_type(&self, ty: &Type, span: Span) -> Result<Type, SemaError> {
+    fn resolve_type(&mut self, ty: &Type, span: Span) -> Result<Type, SemaError> {
         self.resolve_type_depth(ty, span, 0)
     }
 
-    fn resolve_type_depth(&self, ty: &Type, span: Span, depth: usize) -> Result<Type, SemaError> {
+    fn resolve_type_depth(
+        &mut self,
+        ty: &Type,
+        span: Span,
+        depth: usize,
+    ) -> Result<Type, SemaError> {
         if depth > 32 {
-            return Err(err_code(
-                span,
-                "type alias cycle detected",
-                "E3019",
-            ));
+            return Err(err_code(span, "type alias cycle detected", "E3019"));
         }
         match ty {
             Type::Named(name, args) => {
-                if let Some(alias) = self.aliases.get(name) {
+                if args.is_empty() {
+                    if let Some(sub) = self.lookup_subst(name) {
+                        return Ok(sub);
+                    }
+                }
+                if !args.is_empty() {
+                    let resolved = args
+                        .iter()
+                        .map(|t| self.resolve_type_depth(t, span, depth + 1))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if self.generic_structs.contains_key(name)
+                        || self.generic_enums.contains_key(name)
+                        || self.generic_classes.contains_key(name)
+                    {
+                        return self.instantiate_generic_type(name, &resolved, span);
+                    }
+                    return Err(err_code(
+                        span,
+                        format!("type '{}' does not take type arguments", name),
+                        "E3019",
+                    ));
+                }
+                if let Some(alias) = self.aliases.get(name).cloned() {
                     if !args.is_empty() {
                         return Err(err_code(
                             span,
@@ -5015,7 +6860,7 @@ impl Analyzer {
                             "E3019",
                         ));
                     }
-                    return self.resolve_type_depth(alias, span, depth + 1);
+                    return self.resolve_type_depth(&alias, span, depth + 1);
                 }
                 if args.is_empty() && self.structs.contains_key(name) {
                     return Ok(Type::Named(name.clone(), Vec::new()));
@@ -5025,6 +6870,9 @@ impl Analyzer {
                 }
                 if args.is_empty() && self.classes.contains_key(name) {
                     return Ok(Type::ClassRef(name.clone()));
+                }
+                if args.is_empty() && self.protocols.contains_key(name) {
+                    return Ok(Type::Protocol(name.clone()));
                 }
                 if args.is_empty() {
                     if let Some(scope) = self.type_scopes.last() {
@@ -5040,11 +6888,7 @@ impl Analyzer {
                         }
                     }
                 }
-                Err(err_code(
-                    span,
-                    format!("unknown type '{}'", name),
-                    "E3019",
-                ))
+                Err(err_code(span, format!("unknown type '{}'", name), "E3019"))
             }
             Type::Optional(inner) => Ok(Type::Optional(Box::new(
                 self.resolve_type_depth(inner, span, depth)?,
@@ -5072,6 +6916,13 @@ impl Analyzer {
                     .collect::<Result<_, _>>()?,
                 Box::new(self.resolve_type_depth(ret, span, depth)?),
             )),
+            Type::TypeParam(name) => self.lookup_subst(name).ok_or_else(|| {
+                err_code(
+                    span,
+                    format!("unresolved generic or associated type '{}'", name),
+                    "E3019",
+                )
+            }),
             other => Ok(other.clone()),
         }
     }
@@ -5092,7 +6943,10 @@ impl Analyzer {
                 "E3008",
             ));
         }
-        self.scopes.last_mut().unwrap().insert(name.to_string(), sym);
+        self.scopes
+            .last_mut()
+            .unwrap()
+            .insert(name.to_string(), sym);
         Ok(())
     }
 

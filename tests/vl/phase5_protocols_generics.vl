@@ -1,0 +1,150 @@
+protocol Named {
+    var name: String { get };
+    fn describe() => String;
+}
+
+protocol Shape: Named {
+    fn area() => Double;
+}
+
+struct Circle: Shape {
+    var name: String;
+    var r: Double;
+
+    init(name: String, r: Double) {
+        self.name = name;
+        self.r = r;
+    }
+
+    fn describe() => String {
+        return name;
+    }
+
+    fn area() => Double {
+        return 3.0 * r * r;
+    }
+}
+
+struct Square: Shape {
+    var name: String;
+    var side: Double;
+
+    init(name: String, side: Double) {
+        self.name = name;
+        self.side = side;
+    }
+
+    fn describe() => String {
+        return name;
+    }
+
+    fn area() => Double {
+        return side * side;
+    }
+}
+
+extension Square {
+    fn perimeter() => Double {
+        return side * 4.0;
+    }
+}
+
+class Animal {
+    var name: String;
+
+    init(name: String) {
+        self.name = name;
+    }
+
+    fn speak() => String {
+        return "...";
+    }
+}
+
+class Dog: Animal {
+    override fn speak() => String {
+        return "guau";
+    }
+}
+
+extension Dog: Named {
+    fn describe() => String {
+        return name + " dice " + speak();
+    }
+}
+
+struct Box<T> {
+    var value: T;
+
+    fn get() => T {
+        return value;
+    }
+}
+
+enum Maybe<T> {
+    case none;
+    case some(T);
+
+    fn is_some() => Bool {
+        match self {
+            when Maybe.some(_): return true;
+            when Maybe.none: return false;
+        }
+    }
+}
+
+protocol Container {
+    associatedtype Item;
+    fn first() => Item;
+}
+
+struct IntContainer: Container {
+    var value: Int;
+
+    init(value: Int) {
+        self.value = value;
+    }
+
+    fn first() => Int {
+        return value;
+    }
+}
+
+fn identity<T>(x: T) => T {
+    return x;
+}
+
+fn show_first<C: Container>(c: C) {
+    show(c.first());
+}
+
+fn main() {
+    var shapes: List[Shape] = [
+        Circle(name: "circulo", r: 2.0),
+        Square(name: "cuadrado", side: 3.0),
+    ];
+    for shape in shapes {
+        show(shape.name);
+        show(shape.area());
+    }
+
+    var sq = Square(name: "s", side: 2.0);
+    show(sq.perimeter());
+
+    var pet: Named = Dog(name: "Rex");
+    show(pet.name);
+    show(pet.describe());
+
+    var box = Box<Int>(value: 7);
+    show(box.get());
+
+    var maybe: Maybe<String> = Maybe.some("hola");
+    show(maybe.is_some());
+    match maybe {
+        when Maybe.some(text): show(text);
+        when Maybe.none: show("nada");
+    }
+
+    show_first(IntContainer(value: 9));
+    show(identity(42));
+}
