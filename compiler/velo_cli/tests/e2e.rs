@@ -3078,6 +3078,38 @@ fn main() {
 }
 
 #[test]
+fn list_iterator_helpers() {
+    let dir = tmp_dir("iterators");
+    let file = write_vl(
+        &dir,
+        "iterators.vl",
+        r#"
+fn main() {
+    const xs: List[Int] = [1, 2, 3, 4];
+    show(list_map(xs, { (x: Int) => x * 2 }));
+    show(list_filter(xs, { (x: Int) => x % 2 == 0 }));
+    show(list_fold(xs, 0, { (a: Int, b: Int) => a + b }));
+    show(list_find(xs, { (x: Int) => x == 3 }) ?? -1);
+    show(list_take(xs, 2));
+    show(list_skip(xs, 2));
+    show(list_reversed(xs));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "[2, 4, 6, 8]\n[2, 4]\n10\n3\n[1, 2]\n[3, 4]\n[4, 3, 2, 1]\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn lexes_and_parses_fuzz_seeds_without_panicking() {
     for file in corpus_files("fuzz", "vl") {
         let check = Command::new(velo())

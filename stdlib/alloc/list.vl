@@ -19,3 +19,89 @@ fn velo_max_int_list(items: List[Int]) => Int {
     }
     return best;
 }
+
+// Generic collection helpers. Closures stay in Velo, so these need no runtime
+// callback support.
+
+fn list_map<T, U>(items: List[T], transform: (T) => U) => List[U] {
+    var out: List[U] = [];
+    for item in items {
+        append(out, transform(item));
+    }
+    return out;
+}
+
+fn list_filter<T>(items: List[T], keep: (T) => Bool) => List[T] {
+    var out: List[T] = [];
+    for item in items {
+        if keep(item) {
+            append(out, item);
+        }
+    }
+    return out;
+}
+
+fn list_find<T>(items: List[T], matches: (T) => Bool) => T? {
+    for item in items {
+        if matches(item) {
+            return item;
+        }
+    }
+    return nil;
+}
+
+fn list_any<T>(items: List[T], matches: (T) => Bool) => Bool {
+    for item in items {
+        if matches(item) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn list_all<T>(items: List[T], matches: (T) => Bool) => Bool {
+    for item in items {
+        if !matches(item) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn list_fold<T, U>(items: List[T], initial: U, combine: (U, T) => U) => U {
+    var acc = initial;
+    for item in items {
+        acc = combine(acc, item);
+    }
+    return acc;
+}
+
+fn list_take<T>(items: List[T], amount: Int) => List[T] {
+    var out: List[T] = [];
+    var i: Int = 0;
+    while i < amount && i < count(items) {
+        append(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn list_skip<T>(items: List[T], amount: Int) => List[T] {
+    var out: List[T] = [];
+    var i: Int = amount;
+    while i < count(items) {
+        append(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn list_reversed<T>(items: List[T]) => List[T] {
+    var out: List[T] = [];
+    var i: Int = count(items) - 1;
+    while i >= 0 {
+        append(out, items[i]);
+        i = i - 1;
+    }
+    return out;
+}
