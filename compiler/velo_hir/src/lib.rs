@@ -153,6 +153,7 @@ pub struct TypedFunction {
     pub params: Vec<TypedParam>,
     pub return_type: Type,
     pub body: TypedBlock,
+    pub c_export: bool,
     pub span: Span,
 }
 

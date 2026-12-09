@@ -80,7 +80,8 @@ int32_t velo_string_next_char(velo_string s, int64_t* cursor) {
     return cp;
 }
 
-velo_string velo_string_concat(velo_string a, velo_string b) {    int64_t len = a.len + b.len;
+velo_string velo_string_concat(velo_string a, velo_string b) {
+    int64_t len = a.len + b.len;
     char* buffer = malloc((size_t)(len == 0 ? 1 : len));
     if (buffer == NULL) {
         velo_out_of_memory();
@@ -88,6 +89,22 @@ velo_string velo_string_concat(velo_string a, velo_string b) {    int64_t len = 
     if (a.len > 0) memcpy(buffer, a.data, (size_t)a.len);
     if (b.len > 0) memcpy(buffer + a.len, b.data, (size_t)b.len);
     return velo_string_new(buffer, len);
+}
+
+velo_string velo_string_new_copy(const char* data, int64_t len) {
+    return velo_string_copy(data, len);
+}
+
+char* velo_string_to_cstr(velo_string s) {
+    char* buffer = malloc((size_t)(s.len + 1));
+    if (buffer == NULL) {
+        velo_out_of_memory();
+    }
+    if (s.len > 0) {
+        memcpy(buffer, s.data, (size_t)s.len);
+    }
+    buffer[s.len] = '\0';
+    return buffer;
 }
 
 bool velo_string_has_prefix(velo_string s, velo_string prefix) {
@@ -221,4 +238,155 @@ velo_string velo_to_string_char(int32_t value) {
         buffer[n++] = (char)(0x80 | (c & 0x3F));
     }
     return velo_string_copy(buffer, n);
+}
+
+int64_t velo_string_byte_len(velo_string s) {
+    return s.len;
+}
+
+int64_t velo_string_char_count(velo_string s) {
+    int64_t cursor = 0;
+    int64_t count = 0;
+    while (cursor < s.len) {
+        int32_t cp = velo_string_next_char(s, &cursor);
+        if (cp != 0) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+static int velo_cp_is_combining(uint32_t cp) {
+    return (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF)
+        || (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0x20D0 && cp <= 0x20FF)
+        || (cp >= 0xFE20 && cp <= 0xFE2F);
+}
+
+static int velo_cp_width(uint32_t cp) {
+    if (cp == 0) return 0;
+    if (cp < 32 || (cp >= 0x7F && cp < 0xA0)) return 0;
+    if (velo_cp_is_combining(cp)) return 0;
+    if ((cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF)
+        || (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF)
+        || (cp >= 0xFE30 && cp <= 0xFE4F) || (cp >= 0xFF00 && cp <= 0xFF60)
+        || (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F300 && cp <= 0x1FAFF)
+        || (cp >= 0x20000 && cp <= 0x3FFFD)) {
+        return 2;
+    }
+    return 1;
+}
+
+int64_t velo_string_display_width(velo_string s) {
+    int64_t cursor = 0;
+    int64_t width = 0;
+    while (cursor < s.len) {
+        int32_t cp = velo_string_next_char(s, &cursor);
+        width += velo_cp_width((uint32_t)cp);
+    }
+    return width;
+}
+
+int64_t velo_string_grapheme_count(velo_string s) {
+    int64_t cursor = 0;
+    int64_t count = 0;
+    while (cursor < s.len) {
+        int32_t cp = velo_string_next_char(s, &cursor);
+        if (cp != 0 && !velo_cp_is_combining((uint32_t)cp)) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+int64_t velo_string_is_valid_utf8(velo_string s) {
+    int64_t i = 0;
+    while (i < s.len) {
+        unsigned char c = (unsigned char)s.data[i];
+        int need;
+        uint32_t cp;
+        if (c < 0x80) { i += 1; continue; }
+        if ((c & 0xE0) == 0xC0) { need = 1; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { need = 2; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { need = 3; cp = c & 0x07; }
+        else { return 0; }
+        if (i + need >= s.len) {
+            return 0;
+        }
+        for (int k = 1; k <= need; k++) {
+            unsigned char cc = (unsigned char)s.data[i + k];
+            if ((cc & 0xC0) != 0x80) return 0;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if ((need == 1 && cp < 0x80) || (need == 2 && cp < 0x800)
+            || (need == 3 && cp < 0x10000) || cp > 0x10FFFF
+            || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            return 0;
+        }
+        i += need + 1;
+    }
+    return 1;
+}
+
+velo_string velo_string_substring(velo_string s, int64_t start, int64_t len) {
+    if (start < 0) start = 0;
+    if (start > s.len) start = s.len;
+    if (len < 0) len = 0;
+    if (start + len > s.len) len = s.len - start;
+    return velo_string_new_copy(s.data + start, len);
+}
+
+velo_string velo_string_replace(velo_string s, velo_string from, velo_string to) {
+    if (from.len == 0) {
+        return velo_string_new_copy(s.data, s.len);
+    }
+    int64_t count = 0;
+    for (int64_t i = 0; i + from.len <= s.len;) {
+        if (memcmp(s.data + i, from.data, (size_t)from.len) == 0) {
+            count += 1;
+            i += from.len;
+        } else {
+            i += 1;
+        }
+    }
+    int64_t out_len = s.len + count * (to.len - from.len);
+    if (out_len < 0) out_len = 0;
+    char* buffer = malloc((size_t)(out_len == 0 ? 1 : out_len));
+    if (buffer == NULL) velo_out_of_memory();
+    int64_t at = 0;
+    for (int64_t i = 0; i < s.len;) {
+        if (i + from.len <= s.len && memcmp(s.data + i, from.data, (size_t)from.len) == 0) {
+            if (to.len > 0) memcpy(buffer + at, to.data, (size_t)to.len);
+            at += to.len;
+            i += from.len;
+        } else {
+            buffer[at++] = s.data[i++];
+        }
+    }
+    velo_string out = velo_string_new_copy(buffer, at);
+    free(buffer);
+    return out;
+}
+
+velo_list velo_string_split(velo_string s, velo_string sep) {
+    velo_list list;
+    velo_list_init(&list);
+    if (sep.len == 0) {
+        velo_string whole = velo_string_new_copy(s.data, s.len);
+        velo_list_append(&list, &whole, (int64_t)sizeof(velo_string));
+        return list;
+    }
+    int64_t start = 0;
+    for (int64_t i = 0; i + sep.len <= s.len;) {
+        if (memcmp(s.data + i, sep.data, (size_t)sep.len) == 0) {
+            velo_string part = velo_string_new_copy(s.data + start, i - start);
+            velo_list_append(&list, &part, (int64_t)sizeof(velo_string));
+            i += sep.len;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    velo_string last = velo_string_new_copy(s.data + start, s.len - start);
+    velo_list_append(&list, &last, (int64_t)sizeof(velo_string));
+    return list;
 }

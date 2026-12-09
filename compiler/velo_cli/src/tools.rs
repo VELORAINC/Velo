@@ -469,3 +469,66 @@ pub fn symbols_json(input: &Path) -> Result<String, String> {
     }
     Ok(format!("{{\"symbols\":[{}]}}", symbols.join(",")))
 }
+
+fn token_class(kind: &velo_lexer::TokenKind) -> &'static str {
+    use velo_lexer::TokenKind::*;
+    match kind {
+        Comment => "comment",
+        Whitespace => "whitespace",
+        Eof => "eof",
+        Ident => "identifier",
+        Int | Float | Char | String | InterpolatedString | True | False | Nil => "literal",
+        IntType | Int8Type | Int16Type | Int32Type | Int64Type | UIntType | UInt8Type
+        | UInt16Type | UInt32Type | UInt64Type | ListType | MapType | CharType | DoubleType
+        | FloatType | BoolType | StringType | VoidType | PtrType => "type",
+        LParen | RParen | LBrace | RBrace | LBracket | RBracket | Comma | Colon | Semicolon
+        | Dot | FatArrow | Eq | EqEq | BangEq | Lt | Lte | Gt | Gte | Plus | Minus | Star
+        | Slash | Percent | Amp | AmpAmp | PipePipe | PlusPercent | MinusPercent
+        | StarPercent | Bang | Question | QuestionQuestion | QuestionDot | DotDotLt
+        | DotDotDot | At | Underscore => "punctuation",
+        _ => "keyword",
+    }
+}
+
+fn advance_position(mut line: usize, mut column: usize, text: &str) -> (usize, usize) {
+    for ch in text.chars() {
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
+}
+
+/// Token stream for editors. Includes comments and whitespace so a client can
+/// color and preserve trivia without linking the Rust lexer.
+pub fn tokens_json(input: &Path) -> Result<String, String> {
+    let src = fs::read_to_string(input).map_err(|e| format!("failed to read file: {e}"))?;
+    let tokens = velo_lexer::Lexer::new(&src)
+        .with_trivia(true)
+        .tokenize()
+        .map_err(|e| format!("{}:{}: {}", e.line, e.col, e.message))?;
+    let mut out = String::from("{\"tokens\":[");
+    for (i, token) in tokens.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let (end_line, end_col) = advance_position(token.line, token.col, &token.lexeme);
+        out.push_str(&format!(
+            "{{\"kind\":\"{}\",\"token\":\"{}\",\"text\":\"{}\",\"start\":{},\"end\":{},\"range\":{{\"start\":{{\"line\":{},\"column\":{}}},\"end\":{{\"line\":{},\"column\":{}}}}}}}",
+            token_class(&token.kind),
+            json_escape(&token.kind.to_string()),
+            json_escape(&token.lexeme),
+            token.start,
+            token.end,
+            token.line,
+            token.col,
+            end_line,
+            end_col
+        ));
+    }
+    out.push_str("]}");
+    Ok(out)
+}

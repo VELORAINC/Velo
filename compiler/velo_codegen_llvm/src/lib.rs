@@ -212,6 +212,8 @@ impl Codegen {
                 .map(|p| {
                     if p.inout {
                         format!("{}*", llvm_type(&p.ty))
+                    } else if extern_byval(&p.ty) {
+                        format!("ptr byval({}) align 8", llvm_type(&p.ty))
                     } else {
                         llvm_type(&p.ty)
                     }
@@ -522,6 +524,17 @@ impl Codegen {
                     p.name.clone(),
                     VarInfo {
                         ptr: format!("%{}", p.name),
+                        ty: p.ty.clone(),
+                    },
+                );
+            } else if f.c_export {
+                // Exported parameters do not escape into closures; keep them on
+                // the stack so `@c_export` calls do not allocate per invocation.
+                let ptr = self.emit_box_stack(&p.ty, &format!("%{}", p.name), out);
+                self.declare(
+                    p.name.clone(),
+                    VarInfo {
+                        ptr,
                         ty: p.ty.clone(),
                     },
                 );
@@ -3280,6 +3293,14 @@ impl Codegen {
         ptr
     }
 
+    fn emit_box_stack(&mut self, ty: &Type, value: &str, out: &mut String) -> String {
+        let lty = llvm_type(ty);
+        let ptr = self.fresh("%sbox");
+        writeln!(out, "  {} = alloca {}", ptr, lty).unwrap();
+        writeln!(out, "  store {} {}, {}* {}", lty, value, lty, ptr).unwrap();
+        ptr
+    }
+
     fn bitcast_to_i8(&mut self, value: &str, ty: &Type, out: &mut String) -> String {
         let dst = self.fresh("%as_i8");
         writeln!(
@@ -4379,6 +4400,7 @@ impl Codegen {
                 self.emit_binary(*op, left, right, &expr.ty, out)
             }
             TypedExprKind::Call { callee, args } => {
+                let is_extern = self.extern_fns.contains_key(callee);
                 let (params, ret) = if let Some(f) = self.functions.get(callee) {
                     (f.params.clone(), f.return_type.clone())
                 } else if let Some(e) = self.extern_fns.get(callee) {
@@ -4392,6 +4414,18 @@ impl Codegen {
                     if p.inout {
                         let ptr = self.emit_lvalue(&a.value, out)?;
                         arg_strs.push(format!("{}* {}", llvm_type(&p.ty), ptr));
+                    } else if is_extern && extern_byval(&p.ty) {
+                        let owns = self.expr_owned(&a.value);
+                        let value = self.emit_expr(&a.value, out)?;
+                        if owns && is_managed(&a.value.ty) {
+                            owned_args.push((a.value.ty.clone(), value.clone()));
+                        }
+                        let slot = self.store_temp_value(&p.ty, &value, out);
+                        arg_strs.push(format!(
+                            "ptr byval({}) align 8 {}",
+                            llvm_type(&p.ty),
+                            slot
+                        ));
                     } else {
                         let owns = self.expr_owned(&a.value);
                         let value = self.emit_expr(&a.value, out)?;
@@ -6769,6 +6803,13 @@ impl Default for Codegen {
 
 fn is_class_type(t: &Type) -> bool {
     matches!(t, Type::ClassRef(_))
+}
+
+/// Aggregates larger than two eightbytes are passed by pointer (`byval`) under
+/// the SysV ABI, so extern declarations must match C even though Velo passes
+/// them by value internally.
+fn extern_byval(t: &Type) -> bool {
+    matches!(t, Type::Array(_) | Type::Dictionary(_, _))
 }
 
 /// A type whose values are managed by ARC: a class reference or an optional

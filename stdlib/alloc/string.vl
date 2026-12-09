@@ -13,3 +13,46 @@ fn velo_repeat(text: String, times: Int) => String {
 fn velo_join_2(a: String, b: String, separator: String) => String {
     return a + separator + b;
 }
+
+// Byte/character/width helpers and slicing.
+
+extern fn velo_string_byte_len(s: String) => Int;
+extern fn velo_string_char_count(s: String) => Int;
+extern fn velo_string_display_width(s: String) => Int;
+extern fn velo_string_grapheme_count(s: String) => Int;
+extern fn velo_string_is_valid_utf8(s: String) => Int;
+extern fn velo_string_substring(s: String, start: Int, len: Int) => String;
+extern fn velo_string_replace(s: String, from: String, to: String) => String;
+extern fn velo_string_split(s: String, sep: String) => List[String];
+
+fn byte_len(text: String) => Int {
+    return velo_string_byte_len(text);
+}
+
+fn char_count(text: String) => Int {
+    return velo_string_char_count(text);
+}
+
+fn display_width(text: String) => Int {
+    return velo_string_display_width(text);
+}
+
+fn grapheme_count(text: String) => Int {
+    return velo_string_grapheme_count(text);
+}
+
+fn is_valid_utf8(text: String) => Bool {
+    return velo_string_is_valid_utf8(text) != 0;
+}
+
+fn substring(text: String, start: Int, len: Int) => String {
+    return velo_string_substring(text, start, len);
+}
+
+fn replace_string(text: String, from: String, to: String) => String {
+    return velo_string_replace(text, from, to);
+}
+
+fn split_string(text: String, separator: String) => List[String] {
+    return velo_string_split(text, separator);
+}

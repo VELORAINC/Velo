@@ -2936,6 +2936,89 @@ fn repl_persists_declarations_and_evaluates_expressions() {
 }
 
 #[test]
+fn tokens_json_includes_comments_and_whitespace() {
+    let dir = tmp_dir("tokens");
+    let file = write_vl(
+        &dir,
+        "tokens.vl",
+        "fn main() {\n    // hola\n    show(1);\n}\n",
+    );
+    let out = Command::new(velo())
+        .arg("tokens")
+        .arg(&file)
+        .output()
+        .expect("run tokens");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"kind\":\"comment\""), "stdout: {stdout}");
+    assert!(stdout.contains("\"kind\":\"whitespace\""), "stdout: {stdout}");
+    assert!(stdout.contains("\"kind\":\"keyword\""), "stdout: {stdout}");
+    assert!(stdout.contains("\"line\":2"), "stdout: {stdout}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn os_filesystem_env_process_and_json() {
+    let dir = tmp_dir("os");
+    let file = write_vl(
+        &dir,
+        "os.vl",
+        r#"
+fn main() {
+    show(env_has("HOME"));
+    show(path_exists(env_cwd()));
+
+    const root = path_join(temp_dir(), "velo-e2e-os");
+    show(create_dir_all(root));
+    const path = path_join(root, "nota.txt");
+    show(write_file(path, "hola"));
+    show(read_file(path) ?? "missing");
+    show(file_size(path) ?? -1);
+    show(list_dir(root));
+    show(path_name(path));
+    show(path_extension(path) ?? "none");
+    show(remove_file(path));
+    show(remove_dir_all(root));
+
+    const proc = run_process("/bin/sh", ["-c", "printf hi; exit 3"]);
+    show(proc.exitCode);
+    show(proc.output);
+
+    const root_json = json_parse("{{\"ok\":true,\"items\":[1,2,3]}}");
+    show(json_valid(root_json));
+    show(json_bool(json_get(root_json, "ok")));
+    const items = json_get(root_json, "items");
+    show(json_len(items));
+    show(json_int(json_at(items, 2)));
+    json_free(root_json);
+
+    show(byte_len("año"));
+    show(char_count("año"));
+    show(display_width("año"));
+    show(substring("abcdef", 1, 3));
+    show(replace_string("a-b", "-", "+"));
+    show(split_string("a,b", ","));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "true\ntrue\ntrue\ntrue\nhola\n4\n[/tmp/velo-e2e-os/nota.txt]\nnota.txt\ntxt\ntrue\ntrue\n3\nhi\ntrue\ntrue\n3\n3\n4\n3\n3\nbcd\na+b\n[a, b]\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn lexes_and_parses_fuzz_seeds_without_panicking() {
     for file in corpus_files("fuzz", "vl") {
         let check = Command::new(velo())

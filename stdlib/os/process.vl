@@ -1,0 +1,32 @@
+// Process execution with captured output.
+
+extern fn velo_process_start(program: String, args: List[String], cwd: String) => Ptr;
+extern fn velo_process_wait(handle: Ptr) => Int;
+extern fn velo_process_output(handle: Ptr) => String;
+extern fn velo_process_kill(handle: Ptr) => Int;
+extern fn velo_process_free(handle: Ptr) => Void;
+extern fn velo_ptr_is_null(pointer: Ptr) => Int;
+
+struct ProcessResult {
+    var exitCode: Int;
+    var output: String;
+}
+
+fn run_process(program: String, args: List[String]) => ProcessResult {
+    return run_process_in(program, args, "");
+}
+
+fn run_process_in(program: String, args: List[String], cwd: String) => ProcessResult {
+    const handle = velo_process_start(program, args, cwd);
+    if velo_ptr_is_null(handle) != 0 {
+        return ProcessResult(exitCode: -1, output: "");
+    }
+    const code = velo_process_wait(handle);
+    const output = velo_process_output(handle);
+    velo_process_free(handle);
+    return ProcessResult(exitCode: code, output: output);
+}
+
+fn kill_process(handle: Ptr) => Bool {
+    return velo_process_kill(handle) == 0;
+}

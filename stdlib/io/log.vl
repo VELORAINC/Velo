@@ -1,0 +1,36 @@
+// Logging and assertions. Logs go to stderr so they never pollute program output.
+
+extern fn velo_log(level: String, message: String) => Void;
+extern fn velo_panic_message(message: String) => Void;
+
+fn log_debug(message: String) {
+    velo_log("debug", message);
+}
+
+fn log_info(message: String) {
+    velo_log("info", message);
+}
+
+fn log_warn(message: String) {
+    velo_log("warn", message);
+}
+
+fn log_error(message: String) {
+    velo_log("error", message);
+}
+
+fn panic_message(message: String) {
+    velo_panic_message(message);
+}
+
+fn assert(condition: Bool, message: String) {
+    if !condition {
+        velo_panic_message(message);
+    }
+}
+
+fn precondition(condition: Bool, message: String) {
+    if !condition {
+        velo_panic_message(message);
+    }
+}

@@ -67,6 +67,13 @@ enum Commands {
     },
     /// List symbols and signatures as JSON
     Symbols { input: Option<PathBuf> },
+    /// Emit the token stream (with trivia) as JSON
+    Tokens {
+        input: PathBuf,
+        /// Accepted for compatibility; tokens are always JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the file-based test suite (expected stdout in expected/<name>.out)
     Test { path: Option<PathBuf> },
     /// Start an interactive read-eval-print loop
@@ -182,6 +189,10 @@ fn run_cli() -> Result<(), CliError> {
         Commands::Symbols { input } => {
             let package = resolve(input.as_deref())?;
             let json = tools::symbols_json(&package.entry).map_err(cli_err)?;
+            println!("{json}");
+        }
+        Commands::Tokens { input, json: _ } => {
+            let json = tools::tokens_json(&input).map_err(cli_err)?;
             println!("{json}");
         }
         Commands::Test { path } => {

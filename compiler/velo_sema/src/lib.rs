@@ -2803,6 +2803,7 @@ impl Analyzer {
             params,
             return_type: sig.ret,
             body,
+            c_export: false,
             span: decl.span,
         })
     }
@@ -3412,6 +3413,7 @@ impl Analyzer {
             params,
             return_type,
             body,
+            c_export: f.c_export,
             span: f.span,
         })
     }

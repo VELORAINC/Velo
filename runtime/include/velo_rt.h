@@ -50,6 +50,8 @@ void velo_show_optional_string(bool has, velo_string value);
 bool velo_string_eq(velo_string a, velo_string b);
 int32_t velo_string_next_char(velo_string s, int64_t* cursor);
 velo_string velo_string_concat(velo_string a, velo_string b);
+velo_string velo_string_new_copy(const char* data, int64_t len);
+char* velo_string_to_cstr(velo_string s);
 bool velo_string_has_prefix(velo_string s, velo_string prefix);
 bool velo_string_has_suffix(velo_string s, velo_string suffix);
 bool velo_string_contains(velo_string s, velo_string needle);
@@ -57,6 +59,14 @@ int64_t velo_string_index_of(velo_string s, velo_string needle);
 velo_string velo_string_uppercase(velo_string s);
 velo_string velo_string_lowercase(velo_string s);
 velo_string velo_string_trim(velo_string s);
+int64_t velo_string_byte_len(velo_string s);
+int64_t velo_string_char_count(velo_string s);
+int64_t velo_string_display_width(velo_string s);
+int64_t velo_string_grapheme_count(velo_string s);
+int64_t velo_string_is_valid_utf8(velo_string s);
+velo_string velo_string_substring(velo_string s, int64_t start, int64_t len);
+velo_string velo_string_replace(velo_string s, velo_string from, velo_string to);
+velo_list velo_string_split(velo_string s, velo_string sep);
 velo_string velo_to_string_int(int64_t value);
 velo_string velo_to_string_uint(uint64_t value);
 velo_string velo_to_string_double(double value);
@@ -86,6 +96,65 @@ void velo_map_remove(velo_map* map, const void* key, int64_t key_size, int64_t v
                      int32_t kind);
 bool velo_map_contains(velo_map* map, const void* key, int64_t key_size, int64_t val_size,
                        int32_t kind);
+
+/* Environment, paths, filesystem, and time */
+velo_string velo_env_get(velo_string name);
+int64_t velo_env_has(velo_string name);
+int64_t velo_env_set(velo_string name, velo_string value);
+velo_string velo_env_cwd(void);
+void velo_env_exit(int64_t code);
+velo_string velo_env_home(void);
+velo_string velo_env_xdg_config(void);
+velo_string velo_env_xdg_data(void);
+velo_string velo_env_xdg_cache(void);
+velo_list velo_env_args(void);
+velo_string velo_path_join(velo_string a, velo_string b);
+velo_string velo_path_parent(velo_string path);
+velo_string velo_path_name(velo_string path);
+velo_string velo_path_extension(velo_string path);
+int64_t velo_fs_exists(velo_string path);
+int64_t velo_fs_is_dir(velo_string path);
+int64_t velo_fs_is_file(velo_string path);
+int64_t velo_fs_file_size(velo_string path);
+int64_t velo_fs_status(void);
+velo_string velo_fs_result(void);
+int64_t velo_fs_read_string(velo_string path);
+int64_t velo_fs_write_string(velo_string path, velo_string text);
+int64_t velo_fs_append_string(velo_string path, velo_string text);
+int64_t velo_fs_create_dir(velo_string path);
+int64_t velo_fs_create_dir_all(velo_string path);
+int64_t velo_fs_remove_file(velo_string path);
+int64_t velo_fs_remove_dir_all(velo_string path);
+int64_t velo_fs_rename(velo_string from, velo_string to);
+velo_list velo_fs_list_dir(velo_string path);
+velo_string velo_fs_temp_dir(void);
+int64_t velo_time_monotonic_ms(void);
+int64_t velo_time_unix_ms(void);
+void velo_time_sleep_ms(int64_t ms);
+void velo_log(velo_string level, velo_string message);
+void velo_panic_message(velo_string message);
+
+/* Processes */
+void* velo_process_start(velo_string program, velo_list args, velo_string cwd);
+int64_t velo_process_wait(void* handle);
+velo_string velo_process_output(void* handle);
+int64_t velo_process_kill(void* handle);
+void velo_process_free(void* handle);
+int64_t velo_ptr_is_null(void* pointer);
+
+/* JSON */
+void* velo_json_parse(velo_string text);
+velo_string velo_json_error(void);
+int64_t velo_json_type(void* node);
+int64_t velo_json_int(void* node);
+double velo_json_number(void* node);
+int64_t velo_json_bool(void* node);
+velo_string velo_json_string(void* node);
+int64_t velo_json_len(void* node);
+void* velo_json_at(void* node, int64_t index);
+void* velo_json_get(void* node, velo_string key);
+velo_string velo_json_key(void* node, int64_t index);
+void velo_json_free(void* node);
 
 /* Reference counting (ARC) */
 void velo_retain(void* obj);

@@ -1,0 +1,17 @@
+// Clock and timers. Millisecond resolution is enough for editor debounce.
+
+extern fn velo_time_monotonic_ms() => Int;
+extern fn velo_time_unix_ms() => Int;
+extern fn velo_time_sleep_ms(ms: Int) => Void;
+
+fn monotonic_ms() => Int {
+    return velo_time_monotonic_ms();
+}
+
+fn unix_ms() => Int {
+    return velo_time_unix_ms();
+}
+
+fn sleep_ms(ms: Int) {
+    velo_time_sleep_ms(ms);
+}

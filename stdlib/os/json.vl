@@ -1,0 +1,83 @@
+// JSON decoding. `json_parse` returns an opaque DOM node; use the accessors
+// below and `json_free` when finished.
+
+extern fn velo_json_parse(text: String) => Ptr;
+extern fn velo_json_error() => String;
+extern fn velo_json_type(node: Ptr) => Int;
+extern fn velo_json_int(node: Ptr) => Int;
+extern fn velo_json_number(node: Ptr) => Double;
+extern fn velo_json_bool(node: Ptr) => Int;
+extern fn velo_json_string(node: Ptr) => String;
+extern fn velo_json_len(node: Ptr) => Int;
+extern fn velo_json_at(node: Ptr, index: Int) => Ptr;
+extern fn velo_json_get(node: Ptr, key: String) => Ptr;
+extern fn velo_json_key(node: Ptr, index: Int) => String;
+extern fn velo_json_free(node: Ptr) => Void;
+
+fn json_parse(text: String) => Ptr {
+    return velo_json_parse(text);
+}
+
+fn json_error() => String {
+    return velo_json_error();
+}
+
+fn json_valid(node: Ptr) => Bool {
+    return velo_ptr_is_null(node) == 0;
+}
+
+fn json_kind(node: Ptr) => Int {
+    return velo_json_type(node);
+}
+
+fn json_is_null(node: Ptr) => Bool {
+    return velo_json_type(node) == 0;
+}
+
+fn json_is_object(node: Ptr) => Bool {
+    return velo_json_type(node) == 6;
+}
+
+fn json_is_array(node: Ptr) => Bool {
+    return velo_json_type(node) == 5;
+}
+
+fn json_is_string(node: Ptr) => Bool {
+    return velo_json_type(node) == 4;
+}
+
+fn json_int(node: Ptr) => Int {
+    return velo_json_int(node);
+}
+
+fn json_double(node: Ptr) => Double {
+    return velo_json_number(node);
+}
+
+fn json_bool(node: Ptr) => Bool {
+    return velo_json_bool(node) != 0;
+}
+
+fn json_string(node: Ptr) => String {
+    return velo_json_string(node);
+}
+
+fn json_len(node: Ptr) => Int {
+    return velo_json_len(node);
+}
+
+fn json_at(node: Ptr, index: Int) => Ptr {
+    return velo_json_at(node, index);
+}
+
+fn json_get(node: Ptr, key: String) => Ptr {
+    return velo_json_get(node, key);
+}
+
+fn json_key(node: Ptr, index: Int) => String {
+    return velo_json_key(node, index);
+}
+
+fn json_free(node: Ptr) {
+    velo_json_free(node);
+}

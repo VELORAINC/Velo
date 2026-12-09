@@ -439,6 +439,8 @@ pub fn build_library(ir: &str, out: &Path) -> Result<(), String> {
 
     let mut cmd = Command::new("ar");
     cmd.arg("rcs").arg(out);
+    // Replace the archive instead of accumulating stale members.
+    let _ = fs::remove_file(out);
     for object in &objects {
         cmd.arg(object);
     }
@@ -463,10 +465,12 @@ pub fn temp_dir() -> PathBuf {
 pub fn find_runtime() -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     if let Some(value) = std::env::var_os("VELO_RUNTIME") {
         let path = PathBuf::from(value);
-        return runtime_from_path(&path);
+        let found = runtime_from_path(&path)?;
+        validate_runtime(&found.0)?;
+        return Ok(found);
     }
 
-    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("runtime")];
+    let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("runtime"));
@@ -475,6 +479,7 @@ pub fn find_runtime() -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
             candidates.push(dir.join("../share/velo/runtime"));
         }
     }
+    candidates.push(PathBuf::from("runtime"));
     if let Some(home) = std::env::var_os("HOME") {
         candidates.push(PathBuf::from(home).join(".local/share/velo/runtime"));
     }
@@ -484,11 +489,47 @@ pub fn find_runtime() -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     for candidate in candidates {
         if candidate.is_dir() || candidate.is_file() {
             if let Ok(found) = runtime_from_path(&candidate) {
+                validate_runtime(&found.0)?;
                 return Ok(found);
             }
         }
     }
     Err("could not find the Velo runtime; set VELO_RUNTIME or install the runtime".into())
+}
+
+/// Checks that the discovered runtime defines the symbols the current backend
+/// relies on, so a stale installed runtime fails with a clear message instead
+/// of an undefined-symbol linker error.
+fn validate_runtime(sources: &[PathBuf]) -> Result<(), String> {
+    const REQUIRED: [&str; 6] = [
+        "velo_string_next_char",
+        "velo_retain",
+        "velo_release",
+        "velo_weak_load",
+        "velo_panic_overflow",
+        "velo_list_len",
+    ];
+    let mut text = String::new();
+    for source in sources {
+        text.push_str(&fs::read_to_string(source).unwrap_or_default());
+    }
+    let missing: Vec<&str> = REQUIRED
+        .iter()
+        .copied()
+        .filter(|symbol| !text.contains(symbol))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let location = sources
+        .first()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<unknown>".to_string());
+    Err(format!(
+        "the Velo runtime at '{}' is missing required symbols: {}. Set VELO_RUNTIME to a runtime that matches this compiler",
+        location,
+        missing.join(", ")
+    ))
 }
 
 fn runtime_from_path(path: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
