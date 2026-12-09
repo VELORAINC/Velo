@@ -2637,6 +2637,111 @@ fn fail_corpus_reports_expected_codes() {
 }
 
 #[test]
+fn arc_runs_deinit_and_handles_weak_unowned() {
+    let dir = tmp_dir("arc");
+    let file = write_vl(
+        &dir,
+        "arc.vl",
+        r#"
+class Node {
+    var name: String;
+    weak var next: Node?;
+
+    init(name: String) {
+        self.name = name;
+        self.next = nil;
+    }
+
+    deinit {
+        show("deinit " + name);
+    }
+}
+
+class Child {
+    var name: String;
+    unowned var parent: Node;
+
+    init(name: String, parent: Node) {
+        self.name = name;
+        self.parent = parent;
+    }
+
+    deinit {
+        show("deinit " + name);
+    }
+}
+
+fn main() {
+    var a = Node(name: "a");
+    var b = a;
+    show(b.name);
+    a.next = b;
+
+    var holder = Node(name: "h");
+    if true {
+        var child = Child(name: "c", parent: holder);
+        show(child.parent.name);
+    }
+
+    show(holder.next?.name ?? "none");
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "a\nh\ndeinit c\nnone\ndeinit a\ndeinit h\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn arc_releases_owned_arguments_and_returns() {
+    let dir = tmp_dir("arc-call");
+    let file = write_vl(
+        &dir,
+        "arc_call.vl",
+        r#"
+class Value {
+    var id: String;
+    init(id: String) { self.id = id; }
+    deinit { show("deinit " + id); }
+}
+
+fn borrow(v: Value) {
+    show("borrow " + v.id);
+}
+
+fn identity(v: Value) => Value {
+    return v;
+}
+
+fn main() {
+    borrow(Value(id: "temp"));
+    var kept = identity(Value(id: "kept"));
+    show(kept.id);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "borrow temp\ndeinit temp\nkept\ndeinit kept\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn lexes_and_parses_fuzz_seeds_without_panicking() {
     for file in corpus_files("fuzz", "vl") {
         let check = Command::new(velo())

@@ -48,6 +48,7 @@ struct FieldSig {
     name: String,
     ty: Type,
     mutable: bool,
+    storage: Storage,
     span: Span,
 }
 
@@ -499,6 +500,7 @@ impl Analyzer {
                     name: f.name.clone(),
                     ty,
                     mutable: f.mutable,
+                    storage: f.storage,
                     span: f.span,
                 });
             }
@@ -655,6 +657,7 @@ impl Analyzer {
                     name: f.name.clone(),
                     ty: self.resolve_type(&f.ty, f.span)?,
                     mutable: f.mutable,
+                    storage: f.storage,
                     span: f.span,
                 });
             }
@@ -1012,6 +1015,7 @@ impl Analyzer {
                         name: f.name.clone(),
                         ty: f.ty.clone(),
                         mutable: f.mutable,
+                        storage: f.storage,
                         span: f.span,
                     })
                     .collect(),
@@ -1081,6 +1085,7 @@ impl Analyzer {
                         name: f.name.clone(),
                         ty: f.ty.clone(),
                         mutable: f.mutable,
+                        storage: f.storage,
                         span: f.span,
                     })
                     .collect(),
@@ -1096,6 +1101,7 @@ impl Analyzer {
                         name: f.name.clone(),
                         ty: f.ty.clone(),
                         mutable: f.mutable,
+                        storage: f.storage,
                         span: f.span,
                     })
                     .collect(),
@@ -1143,6 +1149,7 @@ impl Analyzer {
                             name: f.name.clone(),
                             ty: f.ty.clone(),
                             mutable: f.mutable,
+                            storage: f.storage,
                             span: f.span,
                         })
                         .collect(),
@@ -1208,6 +1215,7 @@ impl Analyzer {
                             name: f.name.clone(),
                             ty: f.ty.clone(),
                             mutable: f.mutable,
+                            storage: f.storage,
                             span: f.span,
                         })
                         .collect(),
@@ -1223,6 +1231,7 @@ impl Analyzer {
                             name: f.name.clone(),
                             ty: f.ty.clone(),
                             mutable: f.mutable,
+                            storage: f.storage,
                             span: f.span,
                         })
                         .collect(),
@@ -2134,6 +2143,7 @@ impl Analyzer {
                     name: f.name.clone(),
                     ty: self.resolve_type(&f.ty, f.span)?,
                     mutable: f.mutable,
+                    storage: f.storage,
                     span: f.span,
                 });
             }
@@ -2374,6 +2384,7 @@ impl Analyzer {
                     name: f.name.clone(),
                     ty: self.resolve_type(&f.ty, f.span)?,
                     mutable: f.mutable,
+                    storage: f.storage,
                     span: f.span,
                 });
             }
@@ -3464,6 +3475,7 @@ impl Analyzer {
                 name,
                 ty,
                 init,
+                storage,
                 span,
             } => {
                 let annotation = match ty {
@@ -3484,6 +3496,7 @@ impl Analyzer {
                     ty,
                     init,
                     mutable: true,
+                    storage: *storage,
                     span: *span,
                 })
             }
@@ -3511,6 +3524,7 @@ impl Analyzer {
                     ty,
                     init,
                     mutable: false,
+                    storage: Storage::Strong,
                     span: *span,
                 })
             }

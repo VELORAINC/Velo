@@ -30,6 +30,20 @@ pub struct Codegen {
     control_stack: Vec<ControlFrame>,
     /// For each enclosing match arm, the body label reached by `fallthrough`.
     fallthrough_stack: Vec<Option<String>>,
+    /// Class-typed locals/params owned by the current function; released before
+    /// every `return`. `(cell pointer, type)`.
+    owned: Vec<(String, Type)>,
+    /// Cell pointers that escaped into a closure; ownership transfers to the
+    /// closure environment, so block/function teardown must not release them.
+    escaped: Vec<String>,
+    /// Stack of `owned` lengths at each enclosing loop body, used by
+    /// `break`/`continue` to release locals allocated during the iteration.
+    loop_bases: Vec<usize>,
+    /// Heap cells of `weak` locals in the current function (loaded through
+    /// `velo_weak_load`).
+    weak_cells: Vec<String>,
+    /// Heap cells of `unowned` locals (borrowed raw references).
+    unowned_cells: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -65,6 +79,11 @@ impl Codegen {
             class_slots: HashMap::new(),
             control_stack: Vec::new(),
             fallthrough_stack: Vec::new(),
+            owned: Vec::new(),
+            escaped: Vec::new(),
+            loop_bases: Vec::new(),
+            weak_cells: Vec::new(),
+            unowned_cells: Vec::new(),
         }
     }
 
@@ -124,6 +143,7 @@ impl Codegen {
             if let Some(deinit) = &c.deinit {
                 self.emit_class_deinit(c, deinit, &mut body)?;
             }
+            self.emit_class_destroy(c, &mut body)?;
             if let Some(sub) = &c.subscript {
                 self.emit_subscript(&c.name, true, sub, &mut body)?;
             }
@@ -175,7 +195,8 @@ impl Codegen {
             writeln!(pre, "%enum.{} = type {{ i32, [{} x i8] }}", e.name, payload).unwrap();
         }
         for c in &program.classes {
-            let mut fields = vec!["i8*".to_string()];
+            // Header: meta pointer, strong count, weak count, then fields.
+            let mut fields = vec!["i8*".to_string(), "i64".to_string(), "i64".to_string()];
             fields.extend(c.all_fields.iter().map(|f| llvm_type(&f.ty)));
             writeln!(pre, "%class.{} = type {{ {} }}", c.name, fields.join(", ")).unwrap();
         }
@@ -206,6 +227,12 @@ impl Codegen {
             .unwrap();
         }
         writeln!(pre, "declare i8* @malloc(i64)").unwrap();
+        writeln!(pre, "declare void @free(i8*)").unwrap();
+        writeln!(pre, "declare void @velo_retain(i8*)").unwrap();
+        writeln!(pre, "declare void @velo_release(i8*)").unwrap();
+        writeln!(pre, "declare i8* @velo_weak_load(i8*)").unwrap();
+        writeln!(pre, "declare i8* @velo_weak_init(i8*)").unwrap();
+        writeln!(pre, "declare void @velo_weak_release(i8*)").unwrap();
         writeln!(pre, "declare i1 @velo_class_is(i8*, i64)").unwrap();
         writeln!(pre, "declare void @velo_panic_bad_cast()").unwrap();
         writeln!(pre, "declare void @velo_show_int(i64)").unwrap();
@@ -356,19 +383,24 @@ impl Codegen {
             Some(parent) => {
                 let slots = self.class_slots.get(parent).map(|s| s.len()).unwrap_or(0);
                 format!(
-                    "i8* bitcast ({{ i64, i8*, [{} x i8*] }}* @__velo_meta_{} to i8*)",
+                    "i8* bitcast ({{ i64, i8*, i8*, [{} x i8*] }}* @__velo_meta_{} to i8*)",
                     slots, parent
                 )
             }
             None => "i8* null".to_string(),
         };
+        let destroy = format!(
+            "i8* bitcast (void (i8*)* @__velo_destroy_{} to i8*)",
+            c.name
+        );
         writeln!(
             out,
-            "@__velo_meta_{} = global {{ i64, i8*, [{} x i8*] }} {{ i64 {}, {}, [{} x i8*] [{}] }}",
+            "@__velo_meta_{} = global {{ i64, i8*, i8*, [{} x i8*] }} {{ i64 {}, {}, {}, [{} x i8*] [{}] }}",
             c.name,
             slots.len(),
             c.class_id,
             parent,
+            destroy,
             slots.len(),
             entries.join(", ")
         )
@@ -437,6 +469,7 @@ impl Codegen {
 
         let terminated = self.emit_block(&f.body, out, &f.return_type, is_main)?;
         if !terminated {
+            self.emit_release_all_owned(out);
             if is_main {
                 writeln!(out, "  ret i32 0").unwrap();
             } else if f.return_type == Type::Void {
@@ -573,6 +606,7 @@ impl Codegen {
 
         let terminated = self.emit_block(&closure.body, out, &closure.return_type, false)?;
         if !terminated {
+            self.emit_release_all_owned(out);
             if closure.return_type == Type::Void {
                 writeln!(out, "  ret void").unwrap();
             } else {
@@ -595,7 +629,210 @@ impl Codegen {
         self.scopes.push(HashMap::new());
         self.control_stack.clear();
         self.fallthrough_stack.clear();
+        self.owned.clear();
+        self.escaped.clear();
+        self.loop_bases.clear();
+        self.weak_cells.clear();
+        self.unowned_cells.clear();
         self.tmp = 0;
+    }
+
+    /// True when evaluating `e` yields a class reference the caller owns (+1),
+    /// as opposed to borrowing one from a variable, field, or parameter.
+    fn expr_owned(&self, e: &TypedExpr) -> bool {
+        match &e.kind {
+            TypedExprKind::ConstructClass { .. } => true,
+            TypedExprKind::Call { callee, .. } => self
+                .functions
+                .get(callee)
+                .map(|f| is_managed(&f.return_type))
+                .unwrap_or(false),
+            TypedExprKind::MethodCall { .. }
+            | TypedExprKind::SuperMethodCall { .. }
+            | TypedExprKind::OptionalMethodCall { .. }
+            | TypedExprKind::CallValue { .. } => is_managed(&e.ty),
+            TypedExprKind::Group(inner) => self.expr_owned(inner),
+            TypedExprKind::InjectOptional(inner) => self.expr_owned(inner),
+            _ => false,
+        }
+    }
+
+    fn emit_retain_class(&mut self, ty: &Type, value: &str, out: &mut String) {
+        match ty {
+            Type::ClassRef(_) => {
+                let raw = self.bitcast_to_i8(value, ty, out);
+                writeln!(out, "  call void @velo_retain(i8* {})", raw).unwrap();
+            }
+            Type::Optional(inner) if is_class_type(inner) => {
+                let agg = llvm_type(ty);
+                let has = self.fresh("%rhas");
+                writeln!(out, "  {} = extractvalue {} {}, 0", has, agg, value).unwrap();
+                let ptr = self.fresh("%rptr");
+                writeln!(out, "  {} = extractvalue {} {}, 1", ptr, agg, value).unwrap();
+                let raw = self.bitcast_to_i8(&ptr, inner, out);
+                let sel = self.fresh("%rsel");
+                writeln!(
+                    out,
+                    "  {} = select i1 {}, i8* {}, i8* null",
+                    sel, has, raw
+                )
+                .unwrap();
+                writeln!(out, "  call void @velo_retain(i8* {})", sel).unwrap();
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_release_class(&mut self, ty: &Type, value: &str, out: &mut String) {
+        match ty {
+            Type::ClassRef(_) => {
+                let raw = self.bitcast_to_i8(value, ty, out);
+                writeln!(out, "  call void @velo_release(i8* {})", raw).unwrap();
+            }
+            Type::Optional(inner) if is_class_type(inner) => {
+                let agg = llvm_type(ty);
+                let has = self.fresh("%rhas");
+                writeln!(out, "  {} = extractvalue {} {}, 0", has, agg, value).unwrap();
+                let ptr = self.fresh("%rptr");
+                writeln!(out, "  {} = extractvalue {} {}, 1", ptr, agg, value).unwrap();
+                let raw = self.bitcast_to_i8(&ptr, inner, out);
+                let sel = self.fresh("%rsel");
+                writeln!(
+                    out,
+                    "  {} = select i1 {}, i8* {}, i8* null",
+                    sel, has, raw
+                )
+                .unwrap();
+                writeln!(out, "  call void @velo_release(i8* {})", sel).unwrap();
+            }
+            _ => {}
+        }
+    }
+
+    /// Release owned class locals from `base` onward, skipping escaped ones.
+    fn emit_release_since(&mut self, base: usize, out: &mut String) {
+        let items: Vec<(String, Type)> = self.owned[base..].to_vec();
+        for (ptr, ty) in items {
+            if self.escaped.iter().any(|e| e == &ptr) {
+                continue;
+            }
+            let lty = llvm_type(&ty);
+            let value = self.fresh("%ownval");
+            writeln!(out, "  {} = load {}, {}* {}", value, lty, lty, ptr).unwrap();
+            self.emit_release_class(&ty, &value, out);
+        }
+    }
+
+    /// Release every owned class local still live in the current function.
+    fn emit_release_all_owned(&mut self, out: &mut String) {
+        self.emit_release_since(0, out);
+    }
+
+    /// Storage qualifier of a class field, if it can be found.
+    fn class_field_storage(&self, struct_name: &str, field_name: &str) -> Storage {
+        self.classes
+            .get(struct_name)
+            .and_then(|c| {
+                c.all_fields
+                    .iter()
+                    .find(|f| f.name == field_name)
+                    .map(|f| f.storage)
+            })
+            .unwrap_or(Storage::Strong)
+    }
+
+    /// Given a stored `Optional(ClassRef)` value, reload it through
+    /// `velo_weak_load` so a deallocated object becomes `nil`.
+    fn emit_weak_load_optional(
+        &mut self,
+        field_ty: &Type,
+        value: &str,
+        out: &mut String,
+    ) -> String {
+        let inner = match field_ty {
+            Type::Optional(inner) if is_class_type(inner) => inner.as_ref().clone(),
+            _ => return value.to_string(),
+        };
+        let inner_ty = llvm_type(&inner);
+        let agg = llvm_type(field_ty);
+        let ptr = self.fresh("%weakptr");
+        writeln!(out, "  {} = extractvalue {} {}, 1", ptr, agg, value).unwrap();
+        let as_i8 = self.bitcast_to_i8(&ptr, &inner, out);
+        let loaded = self.fresh("%weakload");
+        writeln!(out, "  {} = call i8* @velo_weak_load(i8* {})", loaded, as_i8).unwrap();
+        let casted = self.fresh("%weakcast");
+        writeln!(out, "  {} = bitcast i8* {} to {}", casted, loaded, inner_ty).unwrap();
+        let has = self.fresh("%weakhas");
+        writeln!(out, "  {} = icmp ne i8* {}, null", has, loaded).unwrap();
+        let p1 = self.fresh("%weakopt");
+        writeln!(out, "  {} = insertvalue {} undef, {} {}, 1", p1, agg, inner_ty, casted)
+            .unwrap();
+        let p2 = self.fresh("%weakopt");
+        writeln!(out, "  {} = insertvalue {} {}, i1 {}, 0", p2, agg, p1, has).unwrap();
+        p2
+    }
+
+    /// Apply the weak-load transform to a loaded field value when its storage
+    /// is `weak`; otherwise return it unchanged.
+    fn apply_field_load(
+        &mut self,
+        storage: Storage,
+        field_ty: &Type,
+        value: &str,
+        out: &mut String,
+    ) -> String {
+        if storage == Storage::Weak {
+            self.emit_weak_load_optional(field_ty, value, out)
+        } else {
+            value.to_string()
+        }
+    }
+
+    /// Store `value` into a field according to its storage qualifier. Handles
+    /// strong retain/release, weak count bookkeeping, and unowned raw stores.
+    fn store_field_value(
+        &mut self,
+        storage: Storage,
+        field_ty: &Type,
+        field_ptr: &str,
+        value: &str,
+        owned: bool,
+        out: &mut String,
+    ) {
+        let fty = llvm_type(field_ty);
+        match storage {
+            Storage::Strong => {
+                if is_managed(field_ty) {
+                    if !owned {
+                        self.emit_retain_class(field_ty, value, out);
+                    }
+                    let old = self.fresh("%oldfield");
+                    writeln!(out, "  {} = load {}, {}* {}", old, fty, fty, field_ptr).unwrap();
+                    self.emit_release_class(field_ty, &old, out);
+                }
+            }
+            Storage::Weak => {
+                let inner = match field_ty {
+                    Type::Optional(inner) if is_class_type(inner) => inner.as_ref().clone(),
+                    _ => {
+                        writeln!(out, "  store {} {}, {}* {}", fty, value, fty, field_ptr).unwrap();
+                        return;
+                    }
+                };
+                let old = self.fresh("%oldweak");
+                writeln!(out, "  {} = load {}, {}* {}", old, fty, fty, field_ptr).unwrap();
+                let old_ptr = self.fresh("%oldweakptr");
+                writeln!(out, "  {} = extractvalue {} {}, 1", old_ptr, fty, old).unwrap();
+                let old_i8 = self.bitcast_to_i8(&old_ptr, &inner, out);
+                writeln!(out, "  call void @velo_weak_release(i8* {})", old_i8).unwrap();
+                let new_ptr = self.fresh("%newweakptr");
+                writeln!(out, "  {} = extractvalue {} {}, 1", new_ptr, fty, value).unwrap();
+                let new_i8 = self.bitcast_to_i8(&new_ptr, &inner, out);
+                writeln!(out, "  call i8* @velo_weak_init(i8* {})", new_i8).unwrap();
+            }
+            Storage::Unowned => {}
+        }
+        writeln!(out, "  store {} {}, {}* {}", fty, value, fty, field_ptr).unwrap();
     }
 
     fn emit_method(
@@ -652,6 +889,7 @@ impl Codegen {
         }
         let terminated = self.emit_block(&m.body, out, &m.return_type, false)?;
         if !terminated {
+            self.emit_release_all_owned(out);
             if m.return_type == Type::Void {
                 writeln!(out, "  ret void").unwrap();
             } else {
@@ -721,6 +959,7 @@ impl Codegen {
         }
         let terminated = self.emit_block(&init.body, out, &Type::Void, false)?;
         if !terminated {
+            self.emit_release_all_owned(out);
             writeln!(out, "  ret void").unwrap();
         }
         writeln!(out, "}}").unwrap();
@@ -782,6 +1021,7 @@ impl Codegen {
         }
         let terminated = self.emit_block(&m.body, out, &m.return_type, false)?;
         if !terminated {
+            self.emit_release_all_owned(out);
             if m.return_type == Type::Void {
                 writeln!(out, "  ret void").unwrap();
             } else {
@@ -859,6 +1099,7 @@ impl Codegen {
         }
         let terminated = self.emit_block(&m.body, out, &m.return_type, false)?;
         if !terminated {
+            self.emit_release_all_owned(out);
             if m.return_type == Type::Void {
                 writeln!(out, "  ret void").unwrap();
             } else {
@@ -932,6 +1173,7 @@ impl Codegen {
         }
         let terminated = self.emit_block(&init.body, out, &Type::Void, false)?;
         if !terminated {
+            self.emit_release_all_owned(out);
             writeln!(out, "  ret void").unwrap();
         }
         writeln!(out, "}}").unwrap();
@@ -966,10 +1208,152 @@ impl Codegen {
         );
         let terminated = self.emit_block(&deinit.body, out, &Type::Void, false)?;
         if !terminated {
+            self.emit_release_all_owned(out);
             writeln!(out, "  ret void").unwrap();
         }
         writeln!(out, "}}").unwrap();
         writeln!(out).unwrap();
+        Ok(())
+    }
+
+    /// Emit the destructor for a class: run `deinit`, release owned fields, and
+    /// (for the root class) free the object or leave a dead header for weak
+    /// references. Subclasses chain to their parent destructor.
+    fn emit_class_destroy(
+        &mut self,
+        c: &TypedClass,
+        out: &mut String,
+    ) -> Result<(), CodegenError> {
+        let lty = format!("%class.{}", c.name);
+        writeln!(out, "define void @__velo_destroy_{}(i8* %obj) {{", c.name).unwrap();
+        writeln!(out, "entry:").unwrap();
+        let selfp = self.fresh("%self");
+        writeln!(out, "  {} = bitcast i8* %obj to {}*", selfp, lty).unwrap();
+
+        if c.deinit.is_some() {
+            writeln!(
+                out,
+                "  call void @__velo_deinit_{}({}* {})",
+                c.name, lty, selfp
+            )
+            .unwrap();
+        }
+
+        for f in &c.fields {
+            if f.storage != Storage::Strong {
+                continue;
+            }
+            let idx = c
+                .all_fields
+                .iter()
+                .position(|af| af.name == f.name)
+                .unwrap_or(0);
+            self.emit_release_owned_field(&lty, &selfp, idx, &f.ty, out)?;
+        }
+
+        if let Some(parent) = &c.superclass {
+            writeln!(out, "  call void @__velo_destroy_{}(i8* %obj)", parent).unwrap();
+            writeln!(out, "  ret void").unwrap();
+        } else {
+            let weakp = self.fresh("%weakptr");
+            writeln!(
+                out,
+                "  {} = getelementptr {}, {}* {}, i32 0, i32 2",
+                weakp, lty, lty, selfp
+            )
+            .unwrap();
+            let weakv = self.fresh("%weakval");
+            writeln!(out, "  {} = load i64, i64* {}", weakv, weakp).unwrap();
+            let zero = self.fresh("%weakzero");
+            writeln!(out, "  {} = icmp eq i64 {}, 0", zero, weakv).unwrap();
+            let freel = self.fresh("freel");
+            let deadl = self.fresh("deadl");
+            writeln!(
+                out,
+                "  br i1 {}, label %{}, label %{}",
+                zero, freel, deadl
+            )
+            .unwrap();
+            writeln!(out, "{}:", freel).unwrap();
+            writeln!(out, "  call void @free(i8* %obj)").unwrap();
+            writeln!(out, "  ret void").unwrap();
+            writeln!(out, "{}:", deadl).unwrap();
+            let metap = self.fresh("%metap");
+            writeln!(out, "  {} = bitcast i8* %obj to i8**", metap).unwrap();
+            writeln!(out, "  store i8* null, i8** {}", metap).unwrap();
+            writeln!(out, "  ret void").unwrap();
+        }
+        writeln!(out, "}}").unwrap();
+        writeln!(out).unwrap();
+        Ok(())
+    }
+
+    /// Release a strong class-typed field stored at `index` in `lty`.
+    fn emit_release_owned_field(
+        &mut self,
+        lty: &str,
+        selfp: &str,
+        index: usize,
+        ty: &Type,
+        out: &mut String,
+    ) -> Result<(), CodegenError> {
+        match ty {
+            Type::ClassRef(_) => {
+                let fp = self.fresh("%fldp");
+                writeln!(
+                    out,
+                    "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
+                    fp,
+                    lty,
+                    lty,
+                    selfp,
+                    index + 3
+                )
+                .unwrap();
+                let fv = self.fresh("%fldv");
+                writeln!(
+                    out,
+                    "  {} = load {}, {}* {}",
+                    fv,
+                    llvm_type(ty),
+                    llvm_type(ty),
+                    fp
+                )
+                .unwrap();
+                let as_i8 = self.bitcast_to_i8(&fv, ty, out);
+                writeln!(out, "  call void @velo_release(i8* {})", as_i8).unwrap();
+            }
+            Type::Optional(inner) if matches!(**inner, Type::ClassRef(_)) => {
+                let fp = self.fresh("%fldp");
+                writeln!(
+                    out,
+                    "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
+                    fp,
+                    lty,
+                    lty,
+                    selfp,
+                    index + 3
+                )
+                .unwrap();
+                let oty = llvm_type(ty);
+                let opt = self.fresh("%fldo");
+                writeln!(out, "  {} = load {}, {}* {}", opt, oty, oty, fp).unwrap();
+                let has = self.fresh("%fldh");
+                writeln!(out, "  {} = extractvalue {} {}, 0", has, oty, opt).unwrap();
+                let val = self.fresh("%fldval");
+                writeln!(out, "  {} = extractvalue {} {}, 1", val, oty, opt).unwrap();
+                let vi8 = self.bitcast_to_i8(&val, inner, out);
+                let sel = self.fresh("%fldsel");
+                writeln!(
+                    out,
+                    "  {} = select i1 {}, i8* {}, i8* null",
+                    sel, has, vi8
+                )
+                .unwrap();
+                writeln!(out, "  call void @velo_release(i8* {})", sel).unwrap();
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -1088,7 +1472,7 @@ impl Codegen {
                                     conf.type_name, name
                                 ))
                             })?;
-                        (format!("%class.{}", conf.type_name), idx, 1)
+                        (format!("%class.{}", conf.type_name), idx, 3)
                     } else {
                         let s = self.structs.get(&conf.type_name).ok_or_else(|| {
                             CodegenError::Message(format!("unknown struct '{}'", conf.type_name))
@@ -1162,7 +1546,7 @@ impl Codegen {
                                     conf.type_name, name
                                 ))
                             })?;
-                        (format!("%class.{}", conf.type_name), idx, 1)
+                        (format!("%class.{}", conf.type_name), idx, 3)
                     } else {
                         let s = self.structs.get(&conf.type_name).ok_or_else(|| {
                             CodegenError::Message(format!("unknown struct '{}'", conf.type_name))
@@ -1266,6 +1650,7 @@ impl Codegen {
         );
         let terminated = self.emit_block(&sub.get_body, out, &sub.return_type, false)?;
         if !terminated {
+            self.emit_release_all_owned(out);
             if sub.return_type == Type::Void {
                 writeln!(out, "  ret void").unwrap();
             } else {
@@ -1312,6 +1697,7 @@ impl Codegen {
             );
             let terminated = self.emit_block(set_body, out, &Type::Void, false)?;
             if !terminated {
+                self.emit_release_all_owned(out);
                 writeln!(out, "  ret void").unwrap();
             }
             writeln!(out, "}}").unwrap();
@@ -1356,8 +1742,13 @@ impl Codegen {
         ret_ty: &Type,
         is_main: bool,
     ) -> Result<bool, CodegenError> {
+        let base = self.owned.len();
         self.scopes.push(HashMap::new());
         let result = self.emit_block_stmts(block, out, ret_ty, is_main);
+        if matches!(&result, Ok(false)) {
+            self.emit_release_since(base, out);
+        }
+        self.owned.truncate(base);
         self.scopes.pop();
         result
     }
@@ -1387,9 +1778,49 @@ impl Codegen {
         is_main: bool,
     ) -> Result<bool, CodegenError> {
         match stmt {
-            TypedStmt::VarDecl { name, ty, init, .. } => {
+            TypedStmt::VarDecl {
+                name,
+                ty,
+                init,
+                storage,
+                ..
+            } => {
+                let owned = self.expr_owned(init);
                 let val = self.emit_expr(init, out)?;
-                let ptr = self.emit_box(ty, &val, out);
+                let ptr = match storage {
+                    Storage::Strong => {
+                        if is_managed(ty) && !owned {
+                            self.emit_retain_class(ty, &val, out);
+                        }
+                        let ptr = self.emit_box(ty, &val, out);
+                        if is_managed(ty) {
+                            self.owned.push((ptr.clone(), ty.clone()));
+                        }
+                        ptr
+                    }
+                    Storage::Weak => {
+                        if let Type::Optional(inner) = ty {
+                            if is_class_type(inner) {
+                                let inner_ty = llvm_type(inner);
+                                let agg = llvm_type(ty);
+                                let p = self.fresh("%weakinitptr");
+                                writeln!(out, "  {} = extractvalue {} {}, 1", p, agg, val)
+                                    .unwrap();
+                                let as_i8 = self.bitcast_to_i8(&p, inner, out);
+                                writeln!(out, "  call i8* @velo_weak_init(i8* {})", as_i8)
+                                    .unwrap();
+                            }
+                        }
+                        let ptr = self.emit_box(ty, &val, out);
+                        self.weak_cells.push(ptr.clone());
+                        ptr
+                    }
+                    Storage::Unowned => {
+                        let ptr = self.emit_box(ty, &val, out);
+                        self.unowned_cells.push(ptr.clone());
+                        ptr
+                    }
+                };
                 self.declare(
                     name.clone(),
                     VarInfo {
@@ -1419,12 +1850,44 @@ impl Codegen {
                 Ok(false)
             }
             TypedStmt::Assign { name, value, .. } => {
+                let owned = self.expr_owned(value);
                 let val = self.emit_expr(value, out)?;
-                let var = self
+                let (var_ptr, var_ty) = self
                     .lookup(name)
+                    .map(|var| (var.ptr.clone(), var.ty.clone()))
                     .ok_or_else(|| CodegenError::Message(format!("unknown var {name}")))?;
-                let lty = llvm_type(&var.ty);
-                writeln!(out, "  store {} {}, {}* {}", lty, val, lty, var.ptr).unwrap();
+                let lty = llvm_type(&var_ty);
+                if self.weak_cells.iter().any(|c| c == &var_ptr) {
+                    if let Type::Optional(inner) = &var_ty {
+                        if is_class_type(inner) {
+                            let old = self.fresh("%oldweak");
+                            writeln!(out, "  {} = load {}, {}* {}", old, lty, lty, var_ptr)
+                                .unwrap();
+                            let old_ptr = self.fresh("%oldweakptr");
+                            writeln!(out, "  {} = extractvalue {} {}, 1", old_ptr, lty, old)
+                                .unwrap();
+                            let old_i8 = self.bitcast_to_i8(&old_ptr, inner, out);
+                            writeln!(out, "  call void @velo_weak_release(i8* {})", old_i8)
+                                .unwrap();
+                            let new_ptr = self.fresh("%newweakptr");
+                            writeln!(out, "  {} = extractvalue {} {}, 1", new_ptr, lty, val)
+                                .unwrap();
+                            let new_i8 = self.bitcast_to_i8(&new_ptr, inner, out);
+                            writeln!(out, "  call i8* @velo_weak_init(i8* {})", new_i8)
+                                .unwrap();
+                        }
+                    }
+                } else if self.unowned_cells.iter().any(|c| c == &var_ptr) {
+                    // Unowned locals borrow their referent; no retain/release.
+                } else if is_managed(&var_ty) {
+                    if !owned {
+                        self.emit_retain_class(&var_ty, &val, out);
+                    }
+                    let old = self.fresh("%oldval");
+                    writeln!(out, "  {} = load {}, {}* {}", old, lty, lty, var_ptr).unwrap();
+                    self.emit_release_class(&var_ty, &old, out);
+                }
+                writeln!(out, "  store {} {}, {}* {}", lty, val, lty, var_ptr).unwrap();
                 Ok(false)
             }
             TypedStmt::FieldAssign {
@@ -1435,6 +1898,7 @@ impl Codegen {
                 value,
                 ..
             } => {
+                let owned = self.expr_owned(value);
                 let val = self.emit_expr(value, out)?;
                 let var_ptr = self
                     .lookup(base)
@@ -1466,18 +1930,15 @@ impl Codegen {
                         lty,
                         lty,
                         obj,
-                        index + 1
+                        index + 3
                     )
                     .unwrap();
-                    writeln!(
-                        out,
-                        "  store {} {}, {}* {}",
-                        llvm_type(&field_ty),
-                        val,
-                        llvm_type(&field_ty),
-                        field_ptr
-                    )
-                    .unwrap();
+                    let storage = c
+                        .all_fields
+                        .get(*index)
+                        .map(|f| f.storage)
+                        .unwrap_or(Storage::Strong);
+                    self.store_field_value(storage, &field_ty, &field_ptr, &val, owned, out);
                     Ok(false)
                 } else {
                     let field_ty = self
@@ -1525,6 +1986,9 @@ impl Codegen {
                 let val = self.emit_expr(value, out)?;
                 match base_ty {
                     Type::Array(elem) => {
+                        if is_managed(elem) {
+                            self.emit_retain_class(elem, &val, out);
+                        }
                         let elem_ptr = self.fresh("%lsptr");
                         writeln!(
                             out,
@@ -1539,6 +2003,9 @@ impl Codegen {
                         writeln!(out, "  store {} {}, {}* {}", elty, val, elty, typed).unwrap();
                     }
                     Type::Dictionary(key, val_ty) => {
+                        if is_managed(val_ty) {
+                            self.emit_retain_class(val_ty, &val, out);
+                        }
                         let key_ptr = self.store_temp_value(key, &idx, out);
                         let val_ptr = self.store_temp_value(val_ty, &val, out);
                         let key_size = self.emit_sizeof(key, out);
@@ -1787,7 +2254,9 @@ impl Codegen {
                     break_target: end_l.clone(),
                     continue_target: Some(cond_l.clone()),
                 });
+                self.loop_bases.push(self.owned.len());
                 let body_term = self.emit_block(body, out, ret_ty, is_main);
+                self.loop_bases.pop();
                 self.control_stack.pop();
                 let body_term = body_term?;
                 if !body_term {
@@ -1811,7 +2280,9 @@ impl Codegen {
                     break_target: end_l.clone(),
                     continue_target: Some(cond_l.clone()),
                 });
+                self.loop_bases.push(self.owned.len());
                 let body_term = self.emit_block(body, out, ret_ty, is_main);
+                self.loop_bases.pop();
                 self.control_stack.pop();
                 let body_term = body_term?;
                 if !body_term {
@@ -1970,7 +2441,9 @@ impl Codegen {
                     break_target: end_l.clone(),
                     continue_target: Some(inc_l.clone()),
                 });
+                self.loop_bases.push(self.owned.len());
                 let body_term = self.emit_block(body, out, ret_ty, is_main);
+                self.loop_bases.pop();
                 self.control_stack.pop();
                 let body_term = body_term?;
                 if !body_term {
@@ -2079,11 +2552,17 @@ impl Codegen {
             }
             TypedStmt::Break { label, .. } => {
                 let target = self.resolve_break(label)?;
+                if let Some(base) = self.loop_bases.last().copied() {
+                    self.emit_release_since(base, out);
+                }
                 writeln!(out, "  br label %{}", target).unwrap();
                 Ok(true)
             }
             TypedStmt::Continue { label, .. } => {
                 let target = self.resolve_continue(label)?;
+                if let Some(base) = self.loop_bases.last().copied() {
+                    self.emit_release_since(base, out);
+                }
                 writeln!(out, "  br label %{}", target).unwrap();
                 Ok(true)
             }
@@ -2103,29 +2582,45 @@ impl Codegen {
                 Ok(true)
             }
             TypedStmt::Show { value, .. } => {
+                let owned = self.expr_owned(value);
                 let val = self.emit_expr(value, out)?;
                 self.emit_show(&value.ty, &val, out)?;
+                if owned && is_managed(&value.ty) {
+                    self.emit_release_class(&value.ty, &val, out);
+                }
                 Ok(false)
             }
             TypedStmt::Return { value, .. } => {
                 if let Some(v) = value {
+                    let owned = self.expr_owned(v);
                     let val = self.emit_expr(v, out)?;
                     if is_main && ret_ty == &Type::Int {
+                        self.emit_release_all_owned(out);
                         let trunc = self.fresh("%r");
                         writeln!(out, "  {} = trunc i64 {} to i32", trunc, val).unwrap();
                         writeln!(out, "  ret i32 {}", trunc).unwrap();
                     } else {
+                        if is_managed(ret_ty) && !owned {
+                            self.emit_retain_class(ret_ty, &val, out);
+                        }
+                        self.emit_release_all_owned(out);
                         writeln!(out, "  ret {} {}", llvm_type(ret_ty), val).unwrap();
                     }
                 } else if is_main {
+                    self.emit_release_all_owned(out);
                     writeln!(out, "  ret i32 0").unwrap();
                 } else {
+                    self.emit_release_all_owned(out);
                     writeln!(out, "  ret void").unwrap();
                 }
                 Ok(true)
             }
             TypedStmt::Expr(e) => {
-                self.emit_expr(e, out)?;
+                let owned = self.expr_owned(e);
+                let val = self.emit_expr(e, out)?;
+                if owned && is_managed(&e.ty) {
+                    self.emit_release_class(&e.ty, &val, out);
+                }
                 Ok(false)
             }
         }
@@ -2783,6 +3278,9 @@ impl Codegen {
                 writeln!(out, "  call void @velo_list_init(%velo_list* {})", listp).unwrap();
                 for item in items {
                     let value = self.emit_expr(item, out)?;
+                    if is_managed(&item.ty) {
+                        self.emit_retain_class(&item.ty, &value, out);
+                    }
                     let slot = self.store_temp_value(&item.ty, &value, out);
                     let bytes = self.fresh("%listbytes");
                     writeln!(
@@ -2812,6 +3310,9 @@ impl Codegen {
                 for (key, value) in entries {
                     let key_val = self.emit_expr(key, out)?;
                     let val_val = self.emit_expr(value, out)?;
+                    if is_managed(&value.ty) {
+                        self.emit_retain_class(&value.ty, &val_val, out);
+                    }
                     let key_slot = self.store_temp_value(&key.ty, &key_val, out);
                     let val_slot = self.store_temp_value(&value.ty, &val_val, out);
                     let key_bytes = self.fresh("%keybytes");
@@ -3046,6 +3547,12 @@ impl Codegen {
                     }
                 };
                 let value_val = self.emit_expr(value, out)?;
+                // The list owns a reference to managed elements. Element release
+                // is not implemented yet, so this keeps appended objects alive
+                // (a bounded leak) instead of leaving a dangling pointer.
+                if is_managed(&elem_ty) {
+                    self.emit_retain_class(&elem_ty, &value_val, out);
+                }
                 let slot = self.store_temp_value(&elem_ty, &value_val, out);
                 let bytes = self.fresh("%appendbytes");
                 writeln!(
@@ -3073,6 +3580,10 @@ impl Codegen {
                 let lty = llvm_type(&var.ty);
                 let dst = self.fresh("%v");
                 writeln!(out, "  {} = load {}, {}* {}", dst, lty, lty, var.ptr).unwrap();
+                if self.weak_cells.iter().any(|c| c == &var.ptr) {
+                    let loaded = self.emit_weak_load_optional(&var.ty, &dst, out);
+                    return Ok(loaded);
+                }
                 Ok(dst)
             }
             TypedExprKind::FunctionRef(name) => {
@@ -3142,6 +3653,11 @@ impl Codegen {
                         )
                         .unwrap();
                         writeln!(out, "  store {}* {}, {}** {}", lty, cell, lty, field).unwrap();
+                        if is_managed(&capture.ty) {
+                            let val = self.fresh("%capown");
+                            writeln!(out, "  {} = load {}, {}* {}", val, lty, lty, cell).unwrap();
+                            self.emit_retain_class(&capture.ty, &val, out);
+                        }
                     }
                     raw
                 };
@@ -3370,17 +3886,25 @@ impl Codegen {
                     return Err(CodegenError::Message(format!("unknown function {callee}")));
                 };
                 let mut arg_strs = Vec::new();
+                let mut owned_args: Vec<(Type, String)> = Vec::new();
                 for (a, p) in args.iter().zip(params.iter()) {
                     if p.inout {
                         let ptr = self.emit_lvalue(&a.value, out)?;
                         arg_strs.push(format!("{}* {}", llvm_type(&p.ty), ptr));
                     } else {
+                        let owns = self.expr_owned(&a.value);
                         let value = self.emit_expr(&a.value, out)?;
+                        if owns && is_managed(&a.value.ty) {
+                            owned_args.push((a.value.ty.clone(), value.clone()));
+                        }
                         arg_strs.push(format!("{} {}", llvm_type(&p.ty), value));
                     }
                 }
                 if ret == Type::Void {
                     writeln!(out, "  call void @{}({})", callee, arg_strs.join(", ")).unwrap();
+                    for (ty, value) in &owned_args {
+                        self.emit_release_class(ty, value, out);
+                    }
                     Ok("0".into())
                 } else {
                     let dst = self.fresh("%c");
@@ -3393,6 +3917,9 @@ impl Codegen {
                         arg_strs.join(", ")
                     )
                     .unwrap();
+                    for (ty, value) in &owned_args {
+                        self.emit_release_class(ty, value, out);
+                    }
                     Ok(dst)
                 }
             }
@@ -3420,12 +3947,20 @@ impl Codegen {
                 let target = self.fresh("%fptr");
                 writeln!(out, "  {} = bitcast i8* {} to {}*", target, fnptr, sig).unwrap();
                 let mut arg_strs = vec![format!("i8* {}", env)];
+                let mut owned_args: Vec<(Type, String)> = Vec::new();
                 for (a, p) in args.iter().zip(params.iter()) {
+                    let owns = self.expr_owned(&a.value);
                     let value = self.emit_expr(&a.value, out)?;
+                    if owns && is_managed(&a.value.ty) {
+                        owned_args.push((a.value.ty.clone(), value.clone()));
+                    }
                     arg_strs.push(format!("{} {}", llvm_type(p), value));
                 }
                 if ret == Type::Void {
                     writeln!(out, "  call void {}({})", target, arg_strs.join(", ")).unwrap();
+                    for (ty, value) in &owned_args {
+                        self.emit_release_class(ty, value, out);
+                    }
                     Ok("0".into())
                 } else {
                     let dst = self.fresh("%c");
@@ -3438,6 +3973,9 @@ impl Codegen {
                         arg_strs.join(", ")
                     )
                     .unwrap();
+                    for (ty, value) in &owned_args {
+                        self.emit_release_class(ty, value, out);
+                    }
                     Ok(dst)
                 }
             }
@@ -3610,10 +4148,18 @@ impl Codegen {
                 let slot_count = self.class_slots[&c.name].len();
                 writeln!(
                     out,
-                    "  store i8* bitcast ({{ i64, i8*, [{} x i8*] }}* @__velo_meta_{} to i8*), i8** {}",
+                    "  store i8* bitcast ({{ i64, i8*, i8*, [{} x i8*] }}* @__velo_meta_{} to i8*), i8** {}",
                     slot_count, c.name, meta_slot
                 )
                 .unwrap();
+                let strong_ptr = self.fresh("%strongptr");
+                writeln!(
+                    out,
+                    "  {} = getelementptr {}, {}* {}, i32 0, i32 1",
+                    strong_ptr, lty, lty, obj
+                )
+                .unwrap();
+                writeln!(out, "  store i64 1, i64* {}", strong_ptr).unwrap();
                 if let Some((owner, init)) = self.find_class_init(&c.name) {
                     let owner_lty = format!("%class.{}", owner);
                     let self_ptr = if owner == c.name {
@@ -3629,12 +4175,17 @@ impl Codegen {
                         casted
                     };
                     let mut arg_strs = vec![format!("{}* {}", owner_lty, self_ptr)];
+                    let mut owned_args: Vec<(Type, String)> = Vec::new();
                     for (a, p) in args.iter().zip(init.params.iter()) {
                         if p.inout {
                             let target = self.emit_lvalue(&a.value, out)?;
                             arg_strs.push(format!("{}* {}", llvm_type(&p.ty), target));
                         } else {
+                            let owns = self.expr_owned(&a.value);
                             let value = self.emit_expr(&a.value, out)?;
+                            if owns && is_managed(&a.value.ty) {
+                                owned_args.push((a.value.ty.clone(), value.clone()));
+                            }
                             arg_strs.push(format!("{} {}", llvm_type(&p.ty), value));
                         }
                     }
@@ -3645,15 +4196,18 @@ impl Codegen {
                         arg_strs.join(", ")
                     )
                     .unwrap();
+                    for (ty, value) in &owned_args {
+                        self.emit_release_class(ty, value, out);
+                    }
                 }
                 Ok(obj)
             }
             TypedExprKind::Field {
                 base,
                 struct_name,
+                field,
                 index,
                 is_class,
-                ..
             } => {
                 let value = self.emit_expr(base, out)?;
                 if *is_class {
@@ -3679,7 +4233,7 @@ impl Codegen {
                         lty,
                         lty,
                         value,
-                        index + 1
+                        index + 3
                     )
                     .unwrap();
                     let dst = self.fresh("%field");
@@ -3692,6 +4246,8 @@ impl Codegen {
                         field_ptr
                     )
                     .unwrap();
+                    let storage = self.class_field_storage(struct_name, field);
+                    let dst = self.apply_field_load(storage, &field_ty, &dst, out);
                     Ok(dst)
                 } else {
                     let s = self.structs.get(struct_name).cloned().ok_or_else(|| {
@@ -3766,7 +4322,7 @@ impl Codegen {
                         "  {} = getelementptr i8*, i8** {}, i64 {}",
                         slot_ptr,
                         meta,
-                        slot + 2
+                        slot + 3
                     )
                     .unwrap();
                     let fnptr = self.fresh("%fnptr");
@@ -3779,17 +4335,25 @@ impl Codegen {
                     writeln!(out, "  {} = bitcast i8* {} to {}*", target, fnptr, sig).unwrap();
                     let mut arg_strs =
                         vec![format!("i8* {}", self.bitcast_to_i8(&obj, &base.ty, out))];
+                    let mut owned_args: Vec<(Type, String)> = Vec::new();
                     for (a, p) in args.iter().zip(m.params.iter()) {
                         if p.inout {
                             let target = self.emit_lvalue(&a.value, out)?;
                             arg_strs.push(format!("{}* {}", llvm_type(&p.ty), target));
                         } else {
+                            let owns = self.expr_owned(&a.value);
                             let value = self.emit_expr(&a.value, out)?;
+                            if owns && is_managed(&a.value.ty) {
+                                owned_args.push((a.value.ty.clone(), value.clone()));
+                            }
                             arg_strs.push(format!("{} {}", llvm_type(&p.ty), value));
                         }
                     }
                     if m.return_type == Type::Void {
                         writeln!(out, "  call void {}({})", target, arg_strs.join(", ")).unwrap();
+                        for (ty, value) in &owned_args {
+                            self.emit_release_class(ty, value, out);
+                        }
                         Ok("0".into())
                     } else {
                         let dst = self.fresh("%call");
@@ -3802,6 +4366,9 @@ impl Codegen {
                             arg_strs.join(", ")
                         )
                         .unwrap();
+                        for (ty, value) in &owned_args {
+                            self.emit_release_class(ty, value, out);
+                        }
                         Ok(dst)
                     }
                 } else {
@@ -3827,18 +4394,26 @@ impl Codegen {
                         self.store_temp_value(&base.ty, &value, out)
                     };
                     let mut arg_strs = vec![format!("{}* {}", llvm_type(&base.ty), self_ptr)];
+                    let mut owned_args: Vec<(Type, String)> = Vec::new();
                     for (a, p) in args.iter().zip(m.params.iter()) {
                         if p.inout {
                             let target = self.emit_lvalue(&a.value, out)?;
                             arg_strs.push(format!("{}* {}", llvm_type(&p.ty), target));
                         } else {
+                            let owns = self.expr_owned(&a.value);
                             let value = self.emit_expr(&a.value, out)?;
+                            if owns && is_managed(&a.value.ty) {
+                                owned_args.push((a.value.ty.clone(), value.clone()));
+                            }
                             arg_strs.push(format!("{} {}", llvm_type(&p.ty), value));
                         }
                     }
                     let callee = format!("{}_{}", struct_name, m.name);
                     if m.return_type == Type::Void {
                         writeln!(out, "  call void @{}({})", callee, arg_strs.join(", ")).unwrap();
+                        for (ty, value) in &owned_args {
+                            self.emit_release_class(ty, value, out);
+                        }
                         Ok("0".into())
                     } else {
                         let dst = self.fresh("%call");
@@ -3851,6 +4426,9 @@ impl Codegen {
                             arg_strs.join(", ")
                         )
                         .unwrap();
+                        for (ty, value) in &owned_args {
+                            self.emit_release_class(ty, value, out);
+                        }
                         Ok(dst)
                     }
                 }
@@ -3858,9 +4436,9 @@ impl Codegen {
             TypedExprKind::OptionalField {
                 base,
                 struct_name,
+                field,
                 index,
                 is_class,
-                ..
             } => {
                 let base_val = self.emit_expr(base, out)?;
                 let inner_ty = match &base.ty {
@@ -3915,7 +4493,7 @@ impl Codegen {
                         lty,
                         lty,
                         payload,
-                        index + 1
+                        index + 3
                     )
                     .unwrap();
                     (field_ty, field_ptr)
@@ -3950,6 +4528,12 @@ impl Codegen {
                     field_ptr
                 )
                 .unwrap();
+                let value = if *is_class {
+                    let storage = self.class_field_storage(struct_name, field);
+                    self.apply_field_load(storage, &field_ty, &value, out)
+                } else {
+                    value
+                };
                 let p1 = self.fresh("%optval");
                 writeln!(
                     out,
@@ -4072,7 +4656,7 @@ impl Codegen {
                         "  {} = getelementptr i8*, i8** {}, i64 {}",
                         slot_ptr,
                         meta,
-                        slot_index + 2
+                        slot_index + 3
                     )
                     .unwrap();
                     let fnptr = self.fresh("%fnptr");
@@ -5205,7 +5789,9 @@ impl Codegen {
             break_target: end_l.clone(),
             continue_target: Some(inc_l.clone()),
         });
+        self.loop_bases.push(self.owned.len());
         let body_term = self.emit_block(body, out, ret_ty, is_main);
+        self.loop_bases.pop();
         self.control_stack.pop();
         let body_term = body_term?;
         if !body_term {
@@ -5309,7 +5895,9 @@ impl Codegen {
             break_target: end_l.clone(),
             continue_target: Some(inc_l.clone()),
         });
+        self.loop_bases.push(self.owned.len());
         let body_term = self.emit_block(body, out, ret_ty, is_main);
+        self.loop_bases.pop();
         self.control_stack.pop();
         let body_term = body_term?;
         if !body_term {
@@ -5634,6 +6222,20 @@ impl Codegen {
 impl Default for Codegen {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn is_class_type(t: &Type) -> bool {
+    matches!(t, Type::ClassRef(_))
+}
+
+/// A type whose values are managed by ARC: a class reference or an optional
+/// class reference.
+fn is_managed(t: &Type) -> bool {
+    match t {
+        Type::ClassRef(_) => true,
+        Type::Optional(inner) => is_class_type(inner),
+        _ => false,
     }
 }
 

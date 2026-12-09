@@ -1,0 +1,86 @@
+class Probe {
+    var name: String;
+
+    init(name: String) {
+        self.name = name;
+    }
+
+    deinit {
+        show("deinit " + name);
+    }
+}
+
+class Box {
+    weak var ref: Probe?;
+
+    init() {
+        self.ref = nil;
+    }
+
+    deinit {
+        show("deinit box");
+    }
+}
+
+class Parent {
+    var name: String;
+    var child: Child?;
+
+    init(name: String) {
+        self.name = name;
+        self.child = nil;
+    }
+
+    deinit {
+        show("deinit " + name);
+    }
+}
+
+class Child {
+    var name: String;
+    unowned var parent: Parent;
+
+    init(name: String, parent: Parent) {
+        self.name = name;
+        self.parent = parent;
+    }
+
+    deinit {
+        show("deinit " + name);
+    }
+}
+
+struct Pair {
+    var x: Int;
+    var y: Int;
+}
+
+fn main() {
+    var holder = Box();
+    if true {
+        var temp = Probe(name: "temp");
+        holder.ref = temp;
+        show(holder.ref?.name ?? "nil");
+    }
+    show(holder.ref?.name ?? "nil");
+
+    var a = Probe(name: "alpha");
+    var b = a;
+    show(b.name);
+    a = Probe(name: "gamma");
+    show(a.name);
+
+    var p = Parent(name: "pop");
+    if true {
+        var c = Child(name: "kid", parent: p);
+        p.child = c;
+        show(c.parent.name);
+        show(p.child?.name ?? "nil");
+    }
+
+    var left = Pair(x: 1, y: 2);
+    var right = left;
+    right.x = 9;
+    show(left.x);
+    show(right.x);
+}

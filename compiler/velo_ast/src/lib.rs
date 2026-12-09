@@ -140,11 +140,20 @@ pub struct SubscriptDecl {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Storage {
+    #[default]
+    Strong,
+    Weak,
+    Unowned,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldDecl {
     pub name: String,
     pub ty: Type,
     pub mutable: bool,
+    pub storage: Storage,
     pub span: Span,
 }
 
@@ -385,6 +394,7 @@ pub enum Stmt {
         name: String,
         ty: Option<Type>,
         init: Expr,
+        storage: Storage,
         span: Span,
     },
     ConstDecl {

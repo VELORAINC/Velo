@@ -5,6 +5,7 @@
 #include "velo_rt.h"
 
 #include <assert.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void test_strings(void) {
@@ -42,9 +43,44 @@ static void test_map(void) {
     assert(velo_map_len(&map) == 1);
 }
 
+static int arc_destroyed = 0;
+
+static void test_destroy(void* obj) {
+    arc_destroyed += 1;
+    velo_object_header* header = (velo_object_header*)obj;
+    if (header->weak == 0) {
+        free(obj);
+    } else {
+        ((void**)obj)[0] = NULL;
+    }
+}
+
+static void test_arc(void) {
+    void* meta[3] = {(void*)1, NULL, (void*)test_destroy};
+    velo_object_header* obj = calloc(1, sizeof(velo_object_header));
+    assert(obj != NULL);
+    obj->meta = meta;
+    obj->strong = 1;
+    obj->weak = 0;
+
+    velo_retain(obj);
+    assert(obj->strong == 2);
+    velo_release(obj);
+    assert(arc_destroyed == 0 && obj->strong == 1);
+
+    assert(velo_weak_init(obj) == obj);
+    assert(obj->weak == 1);
+    velo_release(obj);
+    assert(arc_destroyed == 1);
+    assert(velo_weak_load(obj) == NULL);
+
+    velo_weak_release(obj);
+}
+
 int main(void) {
     test_strings();
     test_list();
     test_map();
+    test_arc();
     return 0;
 }

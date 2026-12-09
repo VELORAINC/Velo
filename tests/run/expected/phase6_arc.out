@@ -1,0 +1,14 @@
+temp
+deinit temp
+nil
+alpha
+gamma
+pop
+kid
+1
+9
+deinit box
+deinit gamma
+deinit alpha
+deinit pop
+deinit kid

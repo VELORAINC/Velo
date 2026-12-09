@@ -491,7 +491,12 @@ impl Parser {
                     return Err(self.err_here("a type can have only one subscript"));
                 }
                 subscript = Some(self.parse_subscript()?);
-            } else if self.check(&TokenKind::Var) || self.check(&TokenKind::Const) {
+            } else if self.check(&TokenKind::Var)
+                || self.check(&TokenKind::Const)
+                || self.check(&TokenKind::Weak)
+                || self.check(&TokenKind::Unowned)
+            {
+                let storage = self.parse_storage();
                 let mutable = self.check(&TokenKind::Var);
                 let field_kw = self.advance().clone();
                 let field_name = self.consume_ident("expected field name")?;
@@ -505,6 +510,7 @@ impl Parser {
                     name: field_name.lexeme.clone(),
                     ty,
                     mutable,
+                    storage,
                     span: span_of(&field_kw),
                 });
             } else if self.check(&TokenKind::Mutating) || self.check(&TokenKind::Fn) {
@@ -722,7 +728,12 @@ impl Parser {
                     return Err(self.err_here("a type can have only one subscript"));
                 }
                 subscript = Some(self.parse_subscript()?);
-            } else if self.check(&TokenKind::Var) || self.check(&TokenKind::Const) {
+            } else if self.check(&TokenKind::Var)
+                || self.check(&TokenKind::Const)
+                || self.check(&TokenKind::Weak)
+                || self.check(&TokenKind::Unowned)
+            {
+                let storage = self.parse_storage();
                 let mutable = self.check(&TokenKind::Var);
                 let field_kw = self.advance().clone();
                 let field_name = self.consume_ident("expected field name")?;
@@ -736,6 +747,7 @@ impl Parser {
                     name: field_name.lexeme.clone(),
                     ty,
                     mutable,
+                    storage,
                     span: span_of(&field_kw),
                 });
             } else if self.check(&TokenKind::Override) {
@@ -1188,6 +1200,8 @@ impl Parser {
                 self.peek().kind,
                 TokenKind::Var
                     | TokenKind::Const
+                    | TokenKind::Weak
+                    | TokenKind::Unowned
                     | TokenKind::If
                     | TokenKind::While
                     | TokenKind::Repeat
@@ -1279,6 +1293,16 @@ impl Parser {
             },
             span: span_of(brace),
         })
+    }
+
+    fn parse_storage(&mut self) -> Storage {
+        if self.match_kind(&TokenKind::Weak) {
+            Storage::Weak
+        } else if self.match_kind(&TokenKind::Unowned) {
+            Storage::Unowned
+        } else {
+            Storage::Strong
+        }
     }
 
     fn parse_type(&mut self) -> Result<Type, ParseError> {
@@ -1408,11 +1432,15 @@ impl Parser {
             }
         }
 
+        if self.check(&TokenKind::Weak) || self.check(&TokenKind::Unowned) {
+            let storage = self.parse_storage();
+            return self.parse_decl(true, storage);
+        }
         if self.check(&TokenKind::Var) {
-            return self.parse_decl(true);
+            return self.parse_decl(true, Storage::Strong);
         }
         if self.check(&TokenKind::Const) {
-            return self.parse_decl(false);
+            return self.parse_decl(false, Storage::Strong);
         }
         if self.check(&TokenKind::If) {
             return self.parse_if();
@@ -1530,7 +1558,7 @@ impl Parser {
         }
     }
 
-    fn parse_decl(&mut self, mutable: bool) -> Result<Stmt, ParseError> {
+    fn parse_decl(&mut self, mutable: bool, storage: Storage) -> Result<Stmt, ParseError> {
         let keyword = if mutable {
             TokenKind::Var
         } else {
@@ -1602,6 +1630,7 @@ impl Parser {
                 name: name.lexeme.clone(),
                 ty,
                 init,
+                storage,
                 span: span_of(&kw),
             })
         } else {

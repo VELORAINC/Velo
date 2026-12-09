@@ -4,7 +4,7 @@
 //! produces these nodes. Keeping the typed tree in its own crate makes the
 //! boundary between analysis and code generation explicit.
 
-use velo_ast::{BinaryOp, CastMode, Type, UnaryOp};
+use velo_ast::{BinaryOp, CastMode, Storage, Type, UnaryOp};
 use velo_span::Span;
 
 // ---------------------------------------------------------------------------
@@ -125,6 +125,7 @@ pub struct TypedField {
     pub name: String,
     pub ty: Type,
     pub mutable: bool,
+    pub storage: Storage,
     pub span: Span,
 }
 
@@ -198,6 +199,7 @@ pub enum TypedStmt {
         ty: Type,
         init: TypedExpr,
         mutable: bool,
+        storage: Storage,
         span: Span,
     },
     TupleDecl {
