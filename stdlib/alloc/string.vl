@@ -96,3 +96,71 @@ class StringBuilder {
         return velo_builder_build(self.handle);
     }
 }
+
+// Unicode offsets, line helpers, normalization, and interning.
+
+extern fn velo_string_char_to_byte(s: String, char_index: Int) => Int;
+extern fn velo_string_byte_to_char(s: String, byte_index: Int) => Int;
+extern fn velo_string_line_count(s: String) => Int;
+extern fn velo_string_line_at(s: String, line: Int) => String;
+extern fn velo_string_is_ascii(s: String) => Int;
+extern fn velo_string_is_rtl(s: String) => Int;
+extern fn velo_string_has_bom(s: String) => Int;
+extern fn velo_string_strip_bom(s: String) => String;
+extern fn velo_string_normalize_newlines(s: String) => String;
+extern fn velo_string_intern(s: String) => Int;
+extern fn velo_string_intern_lookup(id: Int) => String;
+extern fn velo_string_intern_count() => Int;
+
+fn char_to_byte(text: String, char_index: Int) => Int {
+    return velo_string_char_to_byte(text, char_index);
+}
+
+fn byte_to_char(text: String, byte_index: Int) => Int {
+    return velo_string_byte_to_char(text, byte_index);
+}
+
+fn line_count(text: String) => Int {
+    return velo_string_line_count(text);
+}
+
+fn line_at(text: String, line: Int) => String {
+    return velo_string_line_at(text, line);
+}
+
+fn is_ascii(text: String) => Bool {
+    return velo_string_is_ascii(text) != 0;
+}
+
+fn is_rtl(text: String) => Bool {
+    return velo_string_is_rtl(text) != 0;
+}
+
+fn has_bom(text: String) => Bool {
+    return velo_string_has_bom(text) != 0;
+}
+
+fn strip_bom(text: String) => String {
+    return velo_string_strip_bom(text);
+}
+
+fn normalize_newlines(text: String) => String {
+    return velo_string_normalize_newlines(text);
+}
+
+// Copying slice (kept for API symmetry; zero-copy slices are pending).
+fn slice(text: String, start: Int, len: Int) => String {
+    return velo_string_substring(text, start, len);
+}
+
+fn intern(text: String) => Int {
+    return velo_string_intern(text);
+}
+
+fn intern_string(id: Int) => String {
+    return velo_string_intern_lookup(id);
+}
+
+fn intern_count() => Int {
+    return velo_string_intern_count();
+}

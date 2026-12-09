@@ -3163,6 +3163,43 @@ fn main() {
 }
 
 #[test]
+fn unicode_offsets_lines_and_interning() {
+    let dir = tmp_dir("unicode");
+    let file = write_vl(
+        &dir,
+        "unicode.vl",
+        r#"
+fn main() {
+    const text = "año\nmundo";
+    show(char_to_byte(text, 1));
+    show(byte_to_char(text, 2));
+    show(line_count(text));
+    show(line_at(text, 1));
+    show(is_ascii("abc"));
+    show(is_ascii("año"));
+    show(is_rtl("שלום"));
+    show(normalize_newlines("a\r\nb"));
+    const id = intern("archivo.vl");
+    show(intern_string(id));
+    show(intern("archivo.vl") == id);
+    show(slice("abcdef", 2, 3));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "1\n2\n2\nmundo\ntrue\nfalse\ntrue\na\nb\narchivo.vl\ntrue\ncde\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn lexes_and_parses_fuzz_seeds_without_panicking() {
     for file in corpus_files("fuzz", "vl") {
         let check = Command::new(velo())

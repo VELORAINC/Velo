@@ -1,0 +1,20 @@
+fn main() {
+    const text = "año\nmundo";
+    show(char_to_byte(text, 1));
+    show(byte_to_char(text, 2));
+    show(line_count(text));
+    show(line_at(text, 0));
+    show(line_at(text, 1));
+    show(is_ascii("abc"));
+    show(is_ascii("año"));
+    show(is_rtl("hola"));
+    show(is_rtl("שלום"));
+    show(normalize_newlines("a\r\nb\rc"));
+    show(has_bom("\u{FEFF}hola"));
+    show(strip_bom("\u{FEFF}hola"));
+    const id = intern("archivo.vl");
+    show(id);
+    show(intern_string(id));
+    show(intern("archivo.vl") == id);
+    show(slice("abcdef", 2, 3));
+}
