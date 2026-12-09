@@ -4534,6 +4534,38 @@ impl Analyzer {
         Ok((expr, ty))
     }
 
+    fn check_mutation_target(
+        &mut self,
+        target: &Expr,
+        what: &str,
+        span: Span,
+    ) -> Result<(), SemaError> {
+        match target {
+            Expr::Ident(name, _) => {
+                let sym = self.lookup(name).ok_or_else(|| {
+                    err_code(span, format!("undefined variable '{}'", name), "E3002")
+                })?;
+                if !sym.mutable {
+                    return Err(err_code(
+                        span,
+                        format!("cannot mutate const '{}'", name),
+                        "E3004",
+                    ));
+                }
+                Ok(())
+            }
+            Expr::FieldAccess { base, .. } => {
+                let _ = self.check_expr(base)?;
+                Ok(())
+            }
+            _ => Err(err_code(
+                span,
+                format!("'{}' target must be a mutable variable", what),
+                "E3024",
+            )),
+        }
+    }
+
     fn check_expr(&mut self, expr: &Expr) -> Result<TypedExpr, SemaError> {
         self.check_expr_expected(expr, None)
     }
@@ -5022,9 +5054,10 @@ impl Analyzer {
                         ));
                     }
                 };
-                let sig = self.enums.get(&name).cloned().ok_or_else(|| {
-                    err_code(*span, format!("unknown enum '{}'", name), "E3040")
-                })?;
+                let sig =
+                    self.enums.get(&name).cloned().ok_or_else(|| {
+                        err_code(*span, format!("unknown enum '{}'", name), "E3040")
+                    })?;
                 let ok = sig.cases.iter().find(|c| c.name == "ok").ok_or_else(|| {
                     err_code(
                         *span,
@@ -5209,24 +5242,7 @@ impl Analyzer {
                             "E3007",
                         ));
                     }
-                    if let Expr::Ident(name, _) = &args[0].value {
-                        let sym = self.lookup(name).ok_or_else(|| {
-                            err_code(*span, format!("undefined variable '{}'", name), "E3002")
-                        })?;
-                        if !sym.mutable {
-                            return Err(err_code(
-                                *span,
-                                format!("cannot append to const '{}'", name),
-                                "E3004",
-                            ));
-                        }
-                    } else {
-                        return Err(err_code(
-                            *span,
-                            "'append' target must be a mutable variable",
-                            "E3024",
-                        ));
-                    }
+                    self.check_mutation_target(&args[0].value, "append", *span)?;
                     let list = self.check_expr(&args[0].value)?;
                     let elem = match &list.ty {
                         Type::Array(elem) => elem.as_ref().clone(),
@@ -5257,24 +5273,7 @@ impl Analyzer {
                             "E3007",
                         ));
                     }
-                    if let Expr::Ident(name, _) = &args[0].value {
-                        let sym = self.lookup(name).ok_or_else(|| {
-                            err_code(*span, format!("undefined variable '{}'", name), "E3002")
-                        })?;
-                        if !sym.mutable {
-                            return Err(err_code(
-                                *span,
-                                format!("cannot mutate const '{}'", name),
-                                "E3004",
-                            ));
-                        }
-                    } else {
-                        return Err(err_code(
-                            *span,
-                            format!("'{}' target must be a mutable variable", callee),
-                            "E3024",
-                        ));
-                    }
+                    self.check_mutation_target(&args[0].value, callee, *span)?;
                     let list = self.check_expr(&args[0].value)?;
                     if callee == "sort" {
                         let elem = match &list.ty {
@@ -5325,28 +5324,16 @@ impl Analyzer {
                     if args.len() != want {
                         return Err(err_code(
                             *span,
-                            format!("'{}' expects {} arguments, got {}", callee, want, args.len()),
+                            format!(
+                                "'{}' expects {} arguments, got {}",
+                                callee,
+                                want,
+                                args.len()
+                            ),
                             "E3007",
                         ));
                     }
-                    if let Expr::Ident(name, _) = &args[0].value {
-                        let sym = self.lookup(name).ok_or_else(|| {
-                            err_code(*span, format!("undefined variable '{}'", name), "E3002")
-                        })?;
-                        if !sym.mutable {
-                            return Err(err_code(
-                                *span,
-                                format!("cannot mutate const '{}'", name),
-                                "E3004",
-                            ));
-                        }
-                    } else {
-                        return Err(err_code(
-                            *span,
-                            format!("'{}' target must be a mutable variable", callee),
-                            "E3024",
-                        ));
-                    }
+                    self.check_mutation_target(&args[0].value, callee, *span)?;
                     let list = self.check_expr(&args[0].value)?;
                     let elem = match &list.ty {
                         Type::Array(elem) => elem.as_ref().clone(),
@@ -5426,8 +5413,7 @@ impl Analyzer {
                                     "E3023",
                                 ));
                             }
-                            let value =
-                                self.check_expr_expected(&args[1].value, Some(&elem))?;
+                            let value = self.check_expr_expected(&args[1].value, Some(&elem))?;
                             let value = self.coerce_expr(value, &elem)?;
                             if callee == "contains" {
                                 return Ok(typed(
@@ -5480,8 +5466,7 @@ impl Analyzer {
                     }
                     let mut params = Vec::new();
                     for arg in args {
-                        let value =
-                            self.check_expr_expected(&arg.value, Some(&Type::String))?;
+                        let value = self.check_expr_expected(&arg.value, Some(&Type::String))?;
                         params.push(self.coerce_expr(value, &Type::String)?);
                     }
                     let method = if callee == "has_prefix" {
@@ -6139,12 +6124,7 @@ impl Analyzer {
                     if self.generic_enums.contains_key(type_name) {
                         if let Some(Type::Enum(expected_name)) = expected {
                             if expected_name.starts_with(&format!("{}__", type_name)) {
-                                return self.make_enum_value(
-                                    expected_name,
-                                    method,
-                                    args,
-                                    *span,
-                                );
+                                return self.make_enum_value(expected_name, method, args, *span);
                             }
                         }
                     }

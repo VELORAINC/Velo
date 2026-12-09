@@ -298,11 +298,7 @@ impl Codegen {
         writeln!(pre, "declare void @velo_list_append(%velo_list*, i8*, i64)").unwrap();
         writeln!(pre, "declare i8* @velo_list_at(%velo_list*, i64)").unwrap();
         writeln!(pre, "declare i64 @velo_list_len(%velo_list*)").unwrap();
-        writeln!(
-            pre,
-            "declare void @velo_list_sort(%velo_list*, i32, i64)"
-        )
-        .unwrap();
+        writeln!(pre, "declare void @velo_list_sort(%velo_list*, i32, i64)").unwrap();
         writeln!(pre, "declare void @velo_list_reverse(%velo_list*)").unwrap();
         writeln!(pre, "declare void @velo_list_remove_at(%velo_list*, i64)").unwrap();
         writeln!(
@@ -765,12 +761,7 @@ impl Codegen {
                 writeln!(out, "  {} = extractvalue {} {}, 1", ptr, agg, value).unwrap();
                 let raw = self.bitcast_to_i8(&ptr, inner, out);
                 let sel = self.fresh("%rsel");
-                writeln!(
-                    out,
-                    "  {} = select i1 {}, i8* {}, i8* null",
-                    sel, has, raw
-                )
-                .unwrap();
+                writeln!(out, "  {} = select i1 {}, i8* {}, i8* null", sel, has, raw).unwrap();
                 writeln!(out, "  call void @velo_retain(i8* {})", sel).unwrap();
             }
             _ => {}
@@ -791,12 +782,7 @@ impl Codegen {
                 writeln!(out, "  {} = extractvalue {} {}, 1", ptr, agg, value).unwrap();
                 let raw = self.bitcast_to_i8(&ptr, inner, out);
                 let sel = self.fresh("%rsel");
-                writeln!(
-                    out,
-                    "  {} = select i1 {}, i8* {}, i8* null",
-                    sel, has, raw
-                )
-                .unwrap();
+                writeln!(out, "  {} = select i1 {}, i8* {}, i8* null", sel, has, raw).unwrap();
                 writeln!(out, "  call void @velo_release(i8* {})", sel).unwrap();
             }
             _ => {}
@@ -853,14 +839,23 @@ impl Codegen {
         writeln!(out, "  {} = extractvalue {} {}, 1", ptr, agg, value).unwrap();
         let as_i8 = self.bitcast_to_i8(&ptr, &inner, out);
         let loaded = self.fresh("%weakload");
-        writeln!(out, "  {} = call i8* @velo_weak_load(i8* {})", loaded, as_i8).unwrap();
+        writeln!(
+            out,
+            "  {} = call i8* @velo_weak_load(i8* {})",
+            loaded, as_i8
+        )
+        .unwrap();
         let casted = self.fresh("%weakcast");
         writeln!(out, "  {} = bitcast i8* {} to {}", casted, loaded, inner_ty).unwrap();
         let has = self.fresh("%weakhas");
         writeln!(out, "  {} = icmp ne i8* {}, null", has, loaded).unwrap();
         let p1 = self.fresh("%weakopt");
-        writeln!(out, "  {} = insertvalue {} undef, {} {}, 1", p1, agg, inner_ty, casted)
-            .unwrap();
+        writeln!(
+            out,
+            "  {} = insertvalue {} undef, {} {}, 1",
+            p1, agg, inner_ty, casted
+        )
+        .unwrap();
         let p2 = self.fresh("%weakopt");
         writeln!(out, "  {} = insertvalue {} {}, i1 {}, 0", p2, agg, p1, has).unwrap();
         p2
@@ -1313,11 +1308,7 @@ impl Codegen {
     /// Emit the destructor for a class: run `deinit`, release owned fields, and
     /// (for the root class) free the object or leave a dead header for weak
     /// references. Subclasses chain to their parent destructor.
-    fn emit_class_destroy(
-        &mut self,
-        c: &TypedClass,
-        out: &mut String,
-    ) -> Result<(), CodegenError> {
+    fn emit_class_destroy(&mut self, c: &TypedClass, out: &mut String) -> Result<(), CodegenError> {
         let lty = format!("%class.{}", c.name);
         writeln!(out, "define void @__velo_destroy_{}(i8* %obj) {{", c.name).unwrap();
         writeln!(out, "entry:").unwrap();
@@ -1362,12 +1353,7 @@ impl Codegen {
             writeln!(out, "  {} = icmp eq i64 {}, 0", zero, weakv).unwrap();
             let freel = self.fresh("freel");
             let deadl = self.fresh("deadl");
-            writeln!(
-                out,
-                "  br i1 {}, label %{}, label %{}",
-                zero, freel, deadl
-            )
-            .unwrap();
+            writeln!(out, "  br i1 {}, label %{}, label %{}", zero, freel, deadl).unwrap();
             writeln!(out, "{}:", freel).unwrap();
             writeln!(out, "  call void @free(i8* %obj)").unwrap();
             writeln!(out, "  ret void").unwrap();
@@ -1438,12 +1424,7 @@ impl Codegen {
                 writeln!(out, "  {} = extractvalue {} {}, 1", val, oty, opt).unwrap();
                 let vi8 = self.bitcast_to_i8(&val, inner, out);
                 let sel = self.fresh("%fldsel");
-                writeln!(
-                    out,
-                    "  {} = select i1 {}, i8* {}, i8* null",
-                    sel, has, vi8
-                )
-                .unwrap();
+                writeln!(out, "  {} = select i1 {}, i8* {}, i8* null", sel, has, vi8).unwrap();
                 writeln!(out, "  call void @velo_release(i8* {})", sel).unwrap();
             }
             _ => {}
@@ -1898,11 +1879,9 @@ impl Codegen {
                                 let inner_ty = llvm_type(inner);
                                 let agg = llvm_type(ty);
                                 let p = self.fresh("%weakinitptr");
-                                writeln!(out, "  {} = extractvalue {} {}, 1", p, agg, val)
-                                    .unwrap();
+                                writeln!(out, "  {} = extractvalue {} {}, 1", p, agg, val).unwrap();
                                 let as_i8 = self.bitcast_to_i8(&p, inner, out);
-                                writeln!(out, "  call i8* @velo_weak_init(i8* {})", as_i8)
-                                    .unwrap();
+                                writeln!(out, "  call i8* @velo_weak_init(i8* {})", as_i8).unwrap();
                             }
                         }
                         let ptr = self.emit_box(ty, &val, out);
@@ -1967,8 +1946,7 @@ impl Codegen {
                             writeln!(out, "  {} = extractvalue {} {}, 1", new_ptr, lty, val)
                                 .unwrap();
                             let new_i8 = self.bitcast_to_i8(&new_ptr, inner, out);
-                            writeln!(out, "  call i8* @velo_weak_init(i8* {})", new_i8)
-                                .unwrap();
+                            writeln!(out, "  call i8* @velo_weak_init(i8* {})", new_i8).unwrap();
                         }
                     }
                 } else if self.unowned_cells.iter().any(|c| c == &var_ptr) {
@@ -3312,6 +3290,72 @@ impl Codegen {
         ptr
     }
 
+    /// Address of a mutable list storage for `append`, `remove_at`, `sort`, and
+    /// friends. Supports locals (`list`) and fields (`self.items`).
+    fn emit_mutable_list_ptr(
+        &mut self,
+        list: &TypedExpr,
+        out: &mut String,
+    ) -> Result<String, CodegenError> {
+        match &list.kind {
+            TypedExprKind::Ident(name) => self
+                .lookup(name)
+                .map(|var| var.ptr.clone())
+                .ok_or_else(|| CodegenError::Message(format!("unknown var {name}"))),
+            TypedExprKind::Field {
+                base,
+                struct_name,
+                index,
+                is_class,
+                ..
+            } => {
+                if *is_class {
+                    let obj = self.emit_expr(base, out)?;
+                    let c = self.classes.get(struct_name).cloned().ok_or_else(|| {
+                        CodegenError::Message(format!("unknown class {struct_name}"))
+                    })?;
+                    let lty = format!("%class.{}", c.name);
+                    let ptr = self.fresh("%listfield");
+                    writeln!(
+                        out,
+                        "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
+                        ptr,
+                        lty,
+                        lty,
+                        obj,
+                        index + 3
+                    )
+                    .unwrap();
+                    Ok(ptr)
+                } else {
+                    let name = match &base.kind {
+                        TypedExprKind::Ident(name) => name.clone(),
+                        _ => {
+                            return Err(CodegenError::Message(
+                                "struct list targets must be local fields".into(),
+                            ));
+                        }
+                    };
+                    let var = self.lookup(&name).ok_or_else(|| {
+                        CodegenError::Message(format!("unknown var {name}"))
+                    })?;
+                    let lty = llvm_type(&base.ty);
+                    let ptr = self.fresh("%listfield");
+                    writeln!(
+                        out,
+                        "  {} = getelementptr {}, {}* {}, i32 0, i32 {}",
+                        ptr, lty, lty, var.ptr, index
+                    )
+                    .unwrap();
+                    Ok(ptr)
+                }
+            }
+            _ => Err(CodegenError::Message(
+                "list target must be a variable or field".into(),
+            )),
+        }
+    }
+
     fn bitcast_to_i8(&mut self, value: &str, ty: &Type, out: &mut String) -> String {
         let dst = self.fresh("%as_i8");
         writeln!(
@@ -3687,17 +3731,7 @@ impl Codegen {
                 }
             }
             TypedExprKind::Append { list, value } => {
-                let list_name = match &list.kind {
-                    TypedExprKind::Ident(name) => name.clone(),
-                    _ => {
-                        return Err(CodegenError::Message(
-                            "'append' target must be a variable".into(),
-                        ));
-                    }
-                };
-                let var = self
-                    .lookup(&list_name)
-                    .ok_or_else(|| CodegenError::Message(format!("unknown var {list_name}")))?;
+                let list_ptr = self.emit_mutable_list_ptr(list, out)?;
                 let elem_ty = match &list.ty {
                     Type::Array(elem) => elem.as_ref().clone(),
                     other => {
@@ -3728,7 +3762,7 @@ impl Codegen {
                 writeln!(
                     out,
                     "  call void @velo_list_append(%velo_list* {}, i8* {}, i64 {})",
-                    var.ptr, bytes, size
+                    list_ptr, bytes, size
                 )
                 .unwrap();
                 Ok("0".into())
@@ -3809,17 +3843,7 @@ impl Codegen {
                 }
             }
             TypedExprKind::ListRemoveAt { list, index } => {
-                let name = match &list.kind {
-                    TypedExprKind::Ident(name) => name.clone(),
-                    _ => {
-                        return Err(CodegenError::Message(
-                            "'remove_at' target must be a variable".into(),
-                        ));
-                    }
-                };
-                let var = self
-                    .lookup(&name)
-                    .ok_or_else(|| CodegenError::Message(format!("unknown var {name}")))?;
+                let list_ptr = self.emit_mutable_list_ptr(list, out)?;
                 let elem = match &list.ty {
                     Type::Array(elem) => elem.as_ref().clone(),
                     other => {
@@ -3834,7 +3858,7 @@ impl Codegen {
                 writeln!(
                     out,
                     "  {} = call i8* @velo_list_at(%velo_list* {}, i64 {})",
-                    elem_ptr, var.ptr, idx
+                    elem_ptr, list_ptr, idx
                 )
                 .unwrap();
                 let typed = self.fresh("%lrmelem");
@@ -3845,27 +3869,13 @@ impl Codegen {
                 writeln!(
                     out,
                     "  call void @velo_list_remove_at(%velo_list* {}, i64 {})",
-                    var.ptr, idx
+                    list_ptr, idx
                 )
                 .unwrap();
                 Ok(value)
             }
-            TypedExprKind::ListInsertAt {
-                list,
-                index,
-                value,
-            } => {
-                let name = match &list.kind {
-                    TypedExprKind::Ident(name) => name.clone(),
-                    _ => {
-                        return Err(CodegenError::Message(
-                            "'insert_at' target must be a variable".into(),
-                        ));
-                    }
-                };
-                let var = self
-                    .lookup(&name)
-                    .ok_or_else(|| CodegenError::Message(format!("unknown var {name}")))?;
+            TypedExprKind::ListInsertAt { list, index, value } => {
+                let list_ptr = self.emit_mutable_list_ptr(list, out)?;
                 let elem = match &list.ty {
                     Type::Array(elem) => elem.as_ref().clone(),
                     other => {
@@ -3894,7 +3904,7 @@ impl Codegen {
                 writeln!(
                     out,
                     "  call void @velo_list_insert_at(%velo_list* {}, i64 {}, i8* {}, i64 {})",
-                    var.ptr, idx, bytes, size
+                    list_ptr, idx, bytes, size
                 )
                 .unwrap();
                 Ok("0".into())
@@ -3978,19 +3988,16 @@ impl Codegen {
                 Ok(dst)
             }
             TypedExprKind::ListSort { list } => {
-                let (name, elem) = match (&list.kind, &list.ty) {
-                    (TypedExprKind::Ident(name), Type::Array(elem)) => {
-                        (name.clone(), elem.as_ref().clone())
-                    }
-                    _ => {
-                        return Err(CodegenError::Message(
-                            "'sort' target must be a mutable list variable".into(),
-                        ));
+                let elem = match &list.ty {
+                    Type::Array(elem) => elem.as_ref().clone(),
+                    other => {
+                        return Err(CodegenError::Message(format!(
+                            "'sort' requires a List, found '{}'",
+                            other
+                        )));
                     }
                 };
-                let var = self
-                    .lookup(&name)
-                    .ok_or_else(|| CodegenError::Message(format!("unknown var {name}")))?;
+                let list_ptr = self.emit_mutable_list_ptr(list, out)?;
                 let kind = key_kind(&elem).ok_or_else(|| {
                     CodegenError::Message(format!(
                         "'sort' does not support element type '{}'",
@@ -4001,25 +4008,19 @@ impl Codegen {
                 writeln!(
                     out,
                     "  call void @velo_list_sort(%velo_list* {}, i32 {}, i64 {})",
-                    var.ptr, kind, size
+                    list_ptr, kind, size
                 )
                 .unwrap();
                 Ok("0".into())
             }
             TypedExprKind::ListReverse { list } => {
-                let name = match &list.kind {
-                    TypedExprKind::Ident(name) => name.clone(),
-                    _ => {
-                        return Err(CodegenError::Message(
-                            "'reverse' target must be a mutable list variable".into(),
-                        ));
-                    }
-                };
-                let var = self
-                    .lookup(&name)
-                    .ok_or_else(|| CodegenError::Message(format!("unknown var {name}")))?;
-                writeln!(out, "  call void @velo_list_reverse(%velo_list* {})", var.ptr)
-                    .unwrap();
+                let list_ptr = self.emit_mutable_list_ptr(list, out)?;
+                writeln!(
+                    out,
+                    "  call void @velo_list_reverse(%velo_list* {})",
+                    list_ptr
+                )
+                .unwrap();
                 Ok("0".into())
             }
             TypedExprKind::MapRemove { map, key } => {
@@ -4477,11 +4478,7 @@ impl Codegen {
                             owned_args.push((a.value.ty.clone(), value.clone()));
                         }
                         let slot = self.store_temp_value(&p.ty, &value, out);
-                        arg_strs.push(format!(
-                            "ptr byval({}) align 8 {}",
-                            llvm_type(&p.ty),
-                            slot
-                        ));
+                        arg_strs.push(format!("ptr byval({}) align 8 {}", llvm_type(&p.ty), slot));
                     } else {
                         let owns = self.expr_owned(&a.value);
                         let value = self.emit_expr(&a.value, out)?;
@@ -5765,9 +5762,10 @@ impl Codegen {
                         )));
                     }
                 };
-                let ie = self.enums.get(&inner_name).cloned().ok_or_else(|| {
-                    CodegenError::Message(format!("unknown enum {inner_name}"))
-                })?;
+                let ie =
+                    self.enums.get(&inner_name).cloned().ok_or_else(|| {
+                        CodegenError::Message(format!("unknown enum {inner_name}"))
+                    })?;
                 let ok_case = ie
                     .cases
                     .iter()
@@ -5780,9 +5778,10 @@ impl Codegen {
                     .find(|c| c.name == "err")
                     .cloned()
                     .ok_or_else(|| CodegenError::Message("Result has no 'err' case".into()))?;
-                let ret_ty = self.current_return.clone().ok_or_else(|| {
-                    CodegenError::Message("'?' outside a function".into())
-                })?;
+                let ret_ty = self
+                    .current_return
+                    .clone()
+                    .ok_or_else(|| CodegenError::Message("'?' outside a function".into()))?;
                 let ret_name = match &ret_ty {
                     Type::Enum(name) => name.clone(),
                     other => {
@@ -5792,25 +5791,19 @@ impl Codegen {
                         )));
                     }
                 };
-                let re = self.enums.get(&ret_name).cloned().ok_or_else(|| {
-                    CodegenError::Message(format!("unknown enum {ret_name}"))
-                })?;
+                let re = self
+                    .enums
+                    .get(&ret_name)
+                    .cloned()
+                    .ok_or_else(|| CodegenError::Message(format!("unknown enum {ret_name}")))?;
                 let ret_err = re
                     .cases
                     .iter()
                     .find(|c| c.name == "err")
                     .cloned()
                     .ok_or_else(|| CodegenError::Message("Result has no 'err' case".into()))?;
-                let err_ty = err_case
-                    .associated
-                    .first()
-                    .cloned()
-                    .unwrap_or(Type::Void);
-                let ok_ty = ok_case
-                    .associated
-                    .first()
-                    .cloned()
-                    .unwrap_or(Type::Void);
+                let err_ty = err_case.associated.first().cloned().unwrap_or(Type::Void);
+                let ok_ty = ok_case.associated.first().cloned().unwrap_or(Type::Void);
                 let inner_lty = llvm_type(&inner.ty);
                 let tag = self.fresh("%trytag");
                 writeln!(out, "  {} = extractvalue {} {}, 0", tag, inner_lty, value).unwrap();
@@ -5824,21 +5817,15 @@ impl Codegen {
                     inner_payload, inner_lty, inner_lty, inner_slot
                 )
                 .unwrap();
-                let inner_len = static_size(
-                    &inner.ty,
-                    &self.structs,
-                    &self.enums,
-                    &self.classes,
-                )
-                .saturating_sub(4);
+                let inner_len = static_size(&inner.ty, &self.structs, &self.enums, &self.classes)
+                    .saturating_sub(4);
                 let err_payload_ty = format!("{{ {} }}", llvm_type(&err_ty));
                 let id = self.loop_count;
                 self.loop_count += 1;
                 let err_l = format!("tryerr{id}");
                 let ok_l = format!("tryok{id}");
                 let merge_l = format!("trymerge{id}");
-                writeln!(out, "  br i1 {}, label %{}, label %{}", is_err, err_l, ok_l)
-                    .unwrap();
+                writeln!(out, "  br i1 {}, label %{}, label %{}", is_err, err_l, ok_l).unwrap();
 
                 writeln!(out, "{}:", err_l).unwrap();
                 let err_cast = self.fresh("%tryerrc");
@@ -6097,8 +6084,12 @@ impl Codegen {
                             )
                             .unwrap();
                             let value = self.fresh("%ovval");
-                            writeln!(out, "  {} = extractvalue {{ {}, i1 }} {}, 0", value, lty, pair)
-                                .unwrap();
+                            writeln!(
+                                out,
+                                "  {} = extractvalue {{ {}, i1 }} {}, 0",
+                                value, lty, pair
+                            )
+                            .unwrap();
                             let overflowed = self.fresh("%ovf");
                             writeln!(
                                 out,

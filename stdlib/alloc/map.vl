@@ -1,0 +1,29 @@
+// Map iteration helpers.
+
+fn map_keys<K, V>(items: Map[K, V]) => List[K] {
+    var out: List[K] = [];
+    for (key, ignored) in items {
+        append(out, key);
+    }
+    return out;
+}
+
+fn map_values<K, V>(items: Map[K, V]) => List[V] {
+    var out: List[V] = [];
+    for (ignored, value) in items {
+        append(out, value);
+    }
+    return out;
+}
+
+fn map_entries<K, V>(items: Map[K, V]) => List[(K, V)] {
+    var out: List[(K, V)] = [];
+    for entry in items {
+        append(out, entry);
+    }
+    return out;
+}
+
+fn map_is_empty<K, V>(items: Map[K, V]) => Bool {
+    return count(items) == 0;
+}

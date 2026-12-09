@@ -1,0 +1,26 @@
+fn main() {
+    var set = Set<Int>();
+    show(set.add(1));
+    show(set.add(2));
+    show(set.add(1));
+    show(set.len());
+    show(set.contains(2));
+    show(set.remove(1));
+    show(set.to_list());
+
+    var queue = Deque<String>();
+    queue.push_back("b");
+    queue.push_front("a");
+    queue.push_back("c");
+    show(queue.len());
+    show(queue.pop_front() ?? "none");
+    show(queue.pop_back() ?? "none");
+    show(queue.first() ?? "none");
+    show(queue.last() ?? "none");
+
+    var map: Map[String, Int] = ["a": 1, "b": 2];
+    show(map_keys(map));
+    show(map_values(map));
+    show(count(map_entries(map)));
+    show(map_is_empty(map));
+}

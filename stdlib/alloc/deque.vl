@@ -1,0 +1,58 @@
+// Double-ended queue backed by a List. Values are moved with insert/remove.
+
+class Deque<T> {
+    var items: List[T];
+
+    init() {
+        self.items = [];
+    }
+
+    fn len() => Int {
+        return count(self.items);
+    }
+
+    fn is_empty() => Bool {
+        return count(self.items) == 0;
+    }
+
+    fn push_back(value: T) {
+        append(self.items, value);
+    }
+
+    fn push_front(value: T) {
+        insert_at(self.items, 0, value);
+    }
+
+    fn pop_back() => T? {
+        if count(self.items) == 0 {
+            return nil;
+        }
+        const last = count(self.items) - 1;
+        return remove_at(self.items, last);
+    }
+
+    fn pop_front() => T? {
+        if count(self.items) == 0 {
+            return nil;
+        }
+        return remove_at(self.items, 0);
+    }
+
+    fn first() => T? {
+        if count(self.items) == 0 {
+            return nil;
+        }
+        return self.items[0];
+    }
+
+    fn last() => T? {
+        if count(self.items) == 0 {
+            return nil;
+        }
+        return self.items[count(self.items) - 1];
+    }
+
+    fn clear() {
+        self.items = [];
+    }
+}

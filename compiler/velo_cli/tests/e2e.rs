@@ -2535,7 +2535,10 @@ fn corpus_files(name: &str, ext: &str) -> Vec<PathBuf> {
     let dir = corpus_dir(name);
     let mut files: Vec<PathBuf> = Vec::new();
     fn walk(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
-        for entry in fs::read_dir(dir).expect("read corpus").filter_map(Result::ok) {
+        for entry in fs::read_dir(dir)
+            .expect("read corpus")
+            .filter_map(Result::ok)
+        {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, ext, out);
@@ -2603,7 +2606,11 @@ fn sema_corpus_reports_expected_codes() {
             .arg(&file)
             .output()
             .expect("run check");
-        assert!(!out.status.success(), "{} unexpectedly passed", file.display());
+        assert!(
+            !out.status.success(),
+            "{} unexpectedly passed",
+            file.display()
+        );
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
             text.contains(&format!("\"code\":\"{expected_code}\"")),
@@ -2626,7 +2633,11 @@ fn fail_corpus_reports_expected_codes() {
             .arg(&file)
             .output()
             .expect("run check");
-        assert!(!out.status.success(), "{} unexpectedly passed", file.display());
+        assert!(
+            !out.status.success(),
+            "{} unexpectedly passed",
+            file.display()
+        );
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
             text.contains(&format!("\"code\":\"{expected_code}\"")),
@@ -2955,7 +2966,10 @@ fn tokens_json_includes_comments_and_whitespace() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("\"kind\":\"comment\""), "stdout: {stdout}");
-    assert!(stdout.contains("\"kind\":\"whitespace\""), "stdout: {stdout}");
+    assert!(
+        stdout.contains("\"kind\":\"whitespace\""),
+        "stdout: {stdout}"
+    );
     assert!(stdout.contains("\"kind\":\"keyword\""), "stdout: {stdout}");
     assert!(stdout.contains("\"line\":2"), "stdout: {stdout}");
     let _ = fs::remove_dir_all(dir);
@@ -3110,6 +3124,45 @@ fn main() {
 }
 
 #[test]
+fn set_deque_and_map_helpers() {
+    let dir = tmp_dir("collections2");
+    let file = write_vl(
+        &dir,
+        "collections2.vl",
+        r#"
+fn main() {
+    var set = Set<Int>();
+    show(set.add(1));
+    show(set.add(1));
+    show(set.len());
+    show(set.to_list());
+
+    var queue = Deque<String>();
+    queue.push_back("b");
+    queue.push_front("a");
+    show(queue.pop_front() ?? "none");
+    show(queue.pop_back() ?? "none");
+
+    var map: Map[String, Int] = ["a": 1, "b": 2];
+    show(map_keys(map));
+    show(map_values(map));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "true\nfalse\n1\n[1]\na\nb\n[a, b]\n[1, 2]\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn lexes_and_parses_fuzz_seeds_without_panicking() {
     for file in corpus_files("fuzz", "vl") {
         let check = Command::new(velo())
@@ -3119,7 +3172,11 @@ fn lexes_and_parses_fuzz_seeds_without_panicking() {
             .output()
             .expect("run check");
         let stderr = String::from_utf8_lossy(&check.stderr);
-        assert!(!stderr.contains("panicked"), "check crashed on {}", file.display());
+        assert!(
+            !stderr.contains("panicked"),
+            "check crashed on {}",
+            file.display()
+        );
         let stdout = String::from_utf8_lossy(&check.stdout);
         assert!(
             check.status.success() || stdout.contains("\"diagnostics\""),
