@@ -6388,6 +6388,40 @@ impl Codegen {
                 .unwrap();
                 Ok(dst)
             }
+            Type::Named(name, _) => {
+                let s = self.structs.get(name).cloned().ok_or_else(|| {
+                    CodegenError::Message(format!("unknown struct {name}"))
+                })?;
+                let agg = llvm_type(ty);
+                let mut acc: Option<String> = None;
+                for (i, field) in s.fields.iter().enumerate() {
+                    let lv = self.fresh("%feq");
+                    writeln!(out, "  {} = extractvalue {} {}, {}", lv, agg, l, i).unwrap();
+                    let rv = self.fresh("%feq");
+                    writeln!(out, "  {} = extractvalue {} {}, {}", rv, agg, r, i).unwrap();
+                    let eq = self.emit_value_eq(&lv, &rv, &field.ty, out)?;
+                    acc = Some(match acc {
+                        None => eq,
+                        Some(prev) => {
+                            let dst = self.fresh("%feq");
+                            writeln!(out, "  {} = and i1 {}, {}", dst, prev, eq).unwrap();
+                            dst
+                        }
+                    });
+                }
+                Ok(acc.unwrap_or_else(|| "1".to_string()))
+            }
+            Type::Enum(name) => {
+                let agg = llvm_type(ty);
+                let l_tag = self.fresh("%etag");
+                writeln!(out, "  {} = extractvalue {} {}, 0", l_tag, agg, l).unwrap();
+                let r_tag = self.fresh("%etag");
+                writeln!(out, "  {} = extractvalue {} {}, 0", r_tag, agg, r).unwrap();
+                let dst = self.fresh("%eeq");
+                writeln!(out, "  {} = icmp eq i32 {}, {}", dst, l_tag, r_tag).unwrap();
+                let _ = name;
+                Ok(dst)
+            }
             Type::Optional(inner) => {
                 let agg = llvm_type(ty);
                 let l_has = self.fresh("%lh");

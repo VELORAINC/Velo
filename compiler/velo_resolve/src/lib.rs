@@ -23,7 +23,13 @@ pub struct ResolveError {
 }
 
 impl ResolveError {
-    fn new(path: &Path, line: usize, col: usize, code: &'static str, message: impl Into<String>) -> Self {
+    fn new(
+        path: &Path,
+        line: usize,
+        col: usize,
+        code: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             path: path.to_path_buf(),
             line,
@@ -81,9 +87,15 @@ struct Loader {
 
 impl Loader {
     fn load_file(&mut self, input: &Path) -> Result<Program, ResolveError> {
-        let canonical = input
-            .canonicalize()
-            .map_err(|e| ResolveError::new(input, 1, 1, "E0002", format!("failed to read '{}': {e}", input.display())))?;
+        let canonical = input.canonicalize().map_err(|e| {
+            ResolveError::new(
+                input,
+                1,
+                1,
+                "E0002",
+                format!("failed to read '{}': {e}", input.display()),
+            )
+        })?;
         if self.stack.iter().any(|path| path == &canonical) {
             return Err(ResolveError::new(
                 input,
@@ -99,7 +111,13 @@ impl Loader {
 
         self.stack.push(canonical.clone());
         let source = fs::read_to_string(&canonical).map_err(|e| {
-            ResolveError::new(&canonical, 1, 1, "E0002", format!("failed to read '{}': {e}", canonical.display()))
+            ResolveError::new(
+                &canonical,
+                1,
+                1,
+                "E0002",
+                format!("failed to read '{}': {e}", canonical.display()),
+            )
         })?;
         self.files.push(LoadedFile {
             path: canonical.clone(),
@@ -114,8 +132,14 @@ impl Loader {
             .map_err(|e| ResolveError::new(&canonical, e.line, e.col, "E2001", e.message))?;
 
         let mut program = empty_program();
-        let parent = canonical.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        let parent = canonical
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
         for import in &parsed.imports {
+            if import.path.starts_with("module:") {
+                continue;
+            }
             let dep_path = parent.join(&import.path);
             let dep = self.load_file(&dep_path)?;
             merge(&mut program, dep);
@@ -129,6 +153,8 @@ impl Loader {
 }
 
 fn merge(into: &mut Program, from: Program) {
+    into.modules.extend(from.modules);
+    into.private_items.extend(from.private_items);
     into.aliases.extend(from.aliases);
     into.structs.extend(from.structs);
     into.enums.extend(from.enums);
@@ -142,6 +168,8 @@ fn merge(into: &mut Program, from: Program) {
 fn empty_program() -> Program {
     Program {
         imports: Vec::new(),
+        modules: Vec::new(),
+        private_items: Vec::new(),
         aliases: Vec::new(),
         structs: Vec::new(),
         enums: Vec::new(),

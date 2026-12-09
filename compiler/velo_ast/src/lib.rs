@@ -5,6 +5,8 @@ pub use velo_span::Span;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub imports: Vec<Import>,
+    pub modules: Vec<String>,
+    pub private_items: Vec<String>,
     pub aliases: Vec<Alias>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,

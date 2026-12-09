@@ -167,6 +167,9 @@ pub struct Analyzer {
     current_struct: Option<String>,
     current_class: Option<String>,
     current_enum: Option<String>,
+    current_module: Option<String>,
+    modules: Vec<String>,
+    private_items: Vec<String>,
     type_scopes: Vec<String>,
     in_init: bool,
     next_class_id: usize,
@@ -214,6 +217,9 @@ impl Analyzer {
             current_struct: None,
             current_class: None,
             current_enum: None,
+            current_module: None,
+            modules: Vec::new(),
+            private_items: Vec::new(),
             type_scopes: Vec::new(),
             in_init: false,
             next_class_id: 0,
@@ -237,6 +243,8 @@ impl Analyzer {
     }
 
     pub fn analyze(&mut self, program: &Program) -> Result<TypedProgram, SemaError> {
+        self.modules = program.modules.clone();
+        self.private_items = program.private_items.clone();
         for p in &program.protocols {
             if builtin_type(&p.name).is_some() {
                 return Err(err_code(
@@ -449,12 +457,15 @@ impl Analyzer {
                 self.generic_functions.insert(f.name.clone(), f.clone());
                 continue;
             }
+            let saved_module = self.current_module.clone();
+            self.current_module = self.module_of(&f.name).or(saved_module.clone());
             let params = f
                 .params
                 .iter()
                 .map(|p| self.param_sig(p))
                 .collect::<Result<Vec<_>, SemaError>>()?;
             let ret = self.resolve_type(&f.return_type, f.span)?;
+            self.current_module = saved_module;
             self.functions
                 .insert(f.name.clone(), FuncSig { params, ret });
         }
@@ -3363,6 +3374,8 @@ impl Analyzer {
     }
 
     fn check_function(&mut self, f: &Function) -> Result<TypedFunction, SemaError> {
+        let saved_module = self.current_module.clone();
+        self.current_module = self.module_of(&f.name).or(saved_module.clone());
         let return_type = self.resolve_type(&f.return_type, f.span)?;
         let sig = self.functions[&f.name].clone();
         let mut params = Vec::new();
@@ -3408,6 +3421,7 @@ impl Analyzer {
         }
         self.pop_scope();
         self.current_struct = saved_struct;
+        self.current_module = saved_module;
         Ok(TypedFunction {
             name: f.name.clone(),
             params,
@@ -4534,6 +4548,55 @@ impl Analyzer {
         Ok((expr, ty))
     }
 
+    fn module_of(&self, name: &str) -> Option<String> {
+        for module in &self.modules {
+            if name.starts_with(&format!("{}.", module)) {
+                return Some(module.clone());
+            }
+        }
+        None
+    }
+
+    fn check_access(&self, name: &str, span: Span) -> Result<(), SemaError> {
+        if self.private_items.iter().any(|item| item == name) {
+            let owner = name.split('.').next().unwrap_or("");
+            if self.current_module.as_deref() != Some(owner) {
+                return Err(err_code(
+                    span,
+                    format!("'{}' is private to module '{}'", name, owner),
+                    "E3041",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn qualify_type(&self, name: &str) -> String {
+        if let Some(module) = &self.current_module {
+            let qualified = format!("{}.{}", module, name);
+            if self.structs.contains_key(&qualified)
+                || self.enums.contains_key(&qualified)
+                || self.classes.contains_key(&qualified)
+                || self.generic_structs.contains_key(&qualified)
+                || self.generic_enums.contains_key(&qualified)
+                || self.generic_classes.contains_key(&qualified)
+            {
+                return qualified;
+            }
+        }
+        name.to_string()
+    }
+
+    fn qualify_function(&self, name: &str) -> String {
+        if let Some(module) = &self.current_module {
+            let qualified = format!("{}.{}", module, name);
+            if self.functions.contains_key(&qualified) {
+                return qualified;
+            }
+        }
+        name.to_string()
+    }
+
     fn check_mutation_target(
         &mut self,
         target: &Expr,
@@ -5109,9 +5172,10 @@ impl Analyzer {
                 let callee_name = if self.generic_functions.contains_key(callee) {
                     self.instantiate_generic_function(callee, args, type_args, *span)?
                 } else {
-                    callee.clone()
+                    self.qualify_function(callee)
                 };
                 let callee = &callee_name;
+                self.check_access(callee, *span)?;
                 let construct_name = if !type_args.is_empty() {
                     match self.instantiate_generic_type(callee, type_args, *span)? {
                         Type::Named(name, _) | Type::Enum(name) | Type::ClassRef(name) => name,
@@ -5119,7 +5183,7 @@ impl Analyzer {
                         _ => callee.clone(),
                     }
                 } else {
-                    callee.clone()
+                    self.qualify_type(callee)
                 };
                 if let Some((depth, callee_ty)) = self.lookup_var(callee) {
                     self.note_capture(callee, depth, &callee_ty);
@@ -6118,6 +6182,22 @@ impl Analyzer {
                 span,
             } => {
                 if let Expr::Ident(type_name, _) = base.as_ref() {
+                    if self.modules.iter().any(|m| m == type_name) {
+                        let qualified = format!("{}.{}", type_name, method);
+                        self.check_access(&qualified, *span)?;
+                        if let Some(sig) = self.functions.get(&qualified).cloned() {
+                            let typed_args =
+                                self.check_call_args(method, &sig, args, *span)?;
+                            return Ok(typed(
+                                TypedExprKind::Call {
+                                    callee: qualified,
+                                    args: typed_args,
+                                },
+                                sig.ret,
+                                *span,
+                            ));
+                        }
+                    }
                     if self.enums.contains_key(type_name) {
                         return self.make_enum_value(type_name, method, args, *span);
                     }
@@ -6999,7 +7079,9 @@ impl Analyzer {
                 // Comparing against `nil` only checks whether the optional has
                 // a value, so the payload does not need to be comparable.
                 let nil_check = matches!(left, Expr::Nil(_)) || matches!(right, Expr::Nil(_));
-                if !nil_check && !is_comparable(&common) {
+                let equatable = is_comparable(&common)
+                    || matches!(common, Type::Named(_, _) | Type::Enum(_));
+                if !nil_check && !equatable {
                     return Err(err_code(
                         span,
                         format!("cannot compare values of type '{}'", common),
@@ -7317,6 +7399,21 @@ impl Analyzer {
                         }
                         if self.classes.contains_key(&qualified) {
                             return Ok(Type::ClassRef(qualified));
+                        }
+                    }
+                    if let Some(module) = self.current_module.clone() {
+                        let qualified = format!("{}.{}", module, name);
+                        if self.structs.contains_key(&qualified) {
+                            return Ok(Type::Named(qualified, Vec::new()));
+                        }
+                        if self.enums.contains_key(&qualified) {
+                            return Ok(Type::Enum(qualified));
+                        }
+                        if self.classes.contains_key(&qualified) {
+                            return Ok(Type::ClassRef(qualified));
+                        }
+                        if self.protocols.contains_key(&qualified) {
+                            return Ok(Type::Protocol(qualified));
                         }
                     }
                 }

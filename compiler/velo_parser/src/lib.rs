@@ -10,6 +10,20 @@ pub struct ParseError {
     pub col: usize,
 }
 
+struct ModuleParts {
+    name: String,
+    imports: Vec<Import>,
+    aliases: Vec<Alias>,
+    structs: Vec<StructDecl>,
+    enums: Vec<EnumDecl>,
+    classes: Vec<ClassDecl>,
+    protocols: Vec<ProtocolDecl>,
+    extensions: Vec<ExtensionDecl>,
+    extern_functions: Vec<ExternFn>,
+    functions: Vec<Function>,
+    private_items: Vec<String>,
+}
+
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -39,11 +53,26 @@ impl Parser {
         let mut extensions = Vec::new();
         let mut extern_functions = Vec::new();
         let mut functions = Vec::new();
+        let mut modules = Vec::new();
+        let mut private_items = Vec::new();
         while !self.check(&TokenKind::Eof) {
             if self.match_kind(&TokenKind::Semicolon) {
                 continue;
             }
-            if self.check(&TokenKind::Import) {
+            if self.check(&TokenKind::Module) {
+                let parts = self.parse_module()?;
+                modules.push(parts.name);
+                private_items.extend(parts.private_items);
+                imports.extend(parts.imports);
+                aliases.extend(parts.aliases);
+                structs.extend(parts.structs);
+                enums.extend(parts.enums);
+                classes.extend(parts.classes);
+                protocols.extend(parts.protocols);
+                extensions.extend(parts.extensions);
+                extern_functions.extend(parts.extern_functions);
+                functions.extend(parts.functions);
+            } else if self.check(&TokenKind::Import) {
                 imports.push(self.parse_import()?);
             } else if self.check(&TokenKind::Alias) {
                 aliases.push(self.parse_alias()?);
@@ -81,6 +110,8 @@ impl Parser {
         classes.extend(self.extra_classes);
         Ok(Program {
             imports,
+            modules,
+            private_items,
             aliases,
             structs,
             enums,
@@ -90,6 +121,92 @@ impl Parser {
             extern_functions,
             functions,
         })
+    }
+
+    fn parse_module(&mut self) -> Result<ModuleParts, ParseError> {
+        self.consume(&TokenKind::Module, "expected 'module'")?;
+        let name = self.consume_ident("expected module name")?;
+        let module = name.lexeme.clone();
+        self.consume(&TokenKind::LBrace, "expected '{' after module name")?;
+        let mut parts = ModuleParts {
+            name: module.clone(),
+            imports: Vec::new(),
+            aliases: Vec::new(),
+            structs: Vec::new(),
+            enums: Vec::new(),
+            classes: Vec::new(),
+            protocols: Vec::new(),
+            extensions: Vec::new(),
+            extern_functions: Vec::new(),
+            functions: Vec::new(),
+            private_items: Vec::new(),
+        };
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            if self.match_kind(&TokenKind::Semicolon) {
+                continue;
+            }
+            let mut is_private = false;
+            if self.match_kind(&TokenKind::Public) {
+            } else if self.match_kind(&TokenKind::Private) {
+                is_private = true;
+            }
+            let mut qualified = String::new();
+            if self.check(&TokenKind::Import) {
+                parts.imports.push(self.parse_import()?);
+            } else if self.check(&TokenKind::Alias) {
+                let mut alias = self.parse_alias()?;
+                qualified = format!("{}.{}", module, alias.name);
+                alias.name = qualified.clone();
+                parts.aliases.push(alias);
+            } else if self.check(&TokenKind::TypeAlias) {
+                let mut alias = self.parse_typealias()?;
+                qualified = format!("{}.{}", module, alias.name);
+                alias.name = qualified.clone();
+                parts.aliases.push(alias);
+            } else if self.check(&TokenKind::Struct) {
+                let mut item = self.parse_struct_with_prefix(Some(module.clone()))?;
+                qualified = item.name.clone();
+                item.name = qualified.clone();
+                parts.structs.push(item);
+            } else if self.check(&TokenKind::Enum) {
+                let mut item = self.parse_enum_with_prefix(Some(module.clone()))?;
+                qualified = item.name.clone();
+                item.name = qualified.clone();
+                parts.enums.push(item);
+            } else if self.check(&TokenKind::Class) {
+                let mut item = self.parse_class_with_prefix(Some(module.clone()))?;
+                qualified = item.name.clone();
+                item.name = qualified.clone();
+                parts.classes.push(item);
+            } else if self.check(&TokenKind::Protocol) {
+                let mut item = self.parse_protocol()?;
+                qualified = format!("{}.{}", module, item.name);
+                item.name = qualified.clone();
+                parts.protocols.push(item);
+            } else if self.check(&TokenKind::Extension) {
+                parts.extensions.push(self.parse_extension()?);
+            } else if self.check(&TokenKind::Extern) {
+                let mut item = self.parse_extern_fn()?;
+                qualified = format!("{}.{}", module, item.name);
+                item.name = qualified.clone();
+                parts.extern_functions.push(item);
+            } else if self.check(&TokenKind::At) {
+                let item = self.parse_exported_function()?;
+                qualified = item.name.clone();
+                parts.functions.push(item);
+            } else {
+                let mut item = self.parse_function()?;
+                qualified = format!("{}.{}", module, item.name);
+                item.name = qualified.clone();
+                parts.functions.push(item);
+            }
+            if is_private && !qualified.is_empty() {
+                parts.private_items.push(qualified);
+            }
+        }
+        self.consume(&TokenKind::RBrace, "expected '}' after module body")?;
+        self.match_kind(&TokenKind::Semicolon);
+        Ok(parts)
     }
 
     /// Parse a whole program, recovering at top-level declaration boundaries.
@@ -103,6 +220,8 @@ impl Parser {
         let mut extensions = Vec::new();
         let mut extern_functions = Vec::new();
         let mut functions = Vec::new();
+        let mut modules = Vec::new();
+        let mut private_items = Vec::new();
         let mut diagnostics = Vec::new();
 
         while !self.check(&TokenKind::Eof) {
@@ -110,7 +229,21 @@ impl Parser {
                 continue;
             }
             let before = self.pos;
-            let result: Result<(), ParseError> = if self.check(&TokenKind::Import) {
+            let result: Result<(), ParseError> = if self.check(&TokenKind::Module) {
+                self.parse_module().map(|parts| {
+                    modules.push(parts.name);
+                    private_items.extend(parts.private_items);
+                    imports.extend(parts.imports);
+                    aliases.extend(parts.aliases);
+                    structs.extend(parts.structs);
+                    enums.extend(parts.enums);
+                    classes.extend(parts.classes);
+                    protocols.extend(parts.protocols);
+                    extensions.extend(parts.extensions);
+                    extern_functions.extend(parts.extern_functions);
+                    functions.extend(parts.functions);
+                })
+            } else if self.check(&TokenKind::Import) {
                 self.parse_import().map(|v| imports.push(v))
             } else if self.check(&TokenKind::Alias) {
                 self.parse_alias().map(|v| aliases.push(v))
@@ -164,6 +297,8 @@ impl Parser {
         (
             Program {
                 imports,
+                modules,
+                private_items,
                 aliases,
                 structs,
                 enums,
@@ -188,13 +323,23 @@ impl Parser {
 
     fn parse_import(&mut self) -> Result<Import, ParseError> {
         let kw = self.consume(&TokenKind::Import, "expected 'import'")?;
-        let path = self.consume(
-            &TokenKind::String,
-            "expected a file path string after 'import'",
-        )?;
+        if self.check(&TokenKind::String) {
+            let path = self.advance().clone();
+            self.consume(&TokenKind::Semicolon, "expected ';' after import")?;
+            return Ok(Import {
+                path: path.lexeme.clone(),
+                span: span_of(&kw),
+            });
+        }
+        let mut name = self.consume_ident("expected a file path or module name after 'import'")?.lexeme.clone();
+        while self.match_kind(&TokenKind::Dot) {
+            let part = self.consume_ident("expected a name after '.' in import")?;
+            name.push('.');
+            name.push_str(&part.lexeme);
+        }
         self.consume(&TokenKind::Semicolon, "expected ';' after import")?;
         Ok(Import {
-            path: path.lexeme.clone(),
+            path: format!("module:{}", name),
             span: span_of(&kw),
         })
     }

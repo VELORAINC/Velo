@@ -3200,6 +3200,113 @@ fn main() {
 }
 
 #[test]
+fn modules_qualify_and_hide_private_members() {
+    let dir = tmp_dir("modules");
+    let file = write_vl(
+        &dir,
+        "modules.vl",
+        r#"
+import Math;
+
+module Math {
+    public struct Point {
+        var x: Int;
+        var y: Int;
+    }
+
+    public fn make(x: Int) => Point {
+        return Point(x: x, y: 0);
+    }
+
+    private fn hidden() => Int {
+        return 99;
+    }
+
+    public fn reveal() => Int {
+        return hidden();
+    }
+}
+
+fn main() {
+    show(Math.make(3));
+    show(Math.reveal());
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Math.Point(x: 3, y: 0)\n99\n"
+    );
+
+    let bad = write_vl(
+        &dir,
+        "private.vl",
+        r#"
+module Math {
+    private fn hidden() => Int {
+        return 99;
+    }
+}
+
+fn main() {
+    show(Math.hidden());
+}
+"#,
+    );
+    let out = run_vl(&bad);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("E3041"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn structural_equality_for_structs_and_enums() {
+    let dir = tmp_dir("equatable");
+    let file = write_vl(
+        &dir,
+        "equatable.vl",
+        r#"
+struct Point: Equatable {
+    var x: Int;
+    var y: Int;
+}
+
+enum Kind: Equatable {
+    case a;
+    case b;
+}
+
+fn main() {
+    show(Point(x: 1, y: 2) == Point(x: 1, y: 2));
+    show(Point(x: 1, y: 2) == Point(x: 1, y: 3));
+    show(Kind.a == Kind.a);
+    show(Kind.a == Kind.b);
+    var p = Point(x: 4, y: 5);
+    show(clone(p));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "true\nfalse\ntrue\nfalse\nPoint(x: 4, y: 5)\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn lexes_and_parses_fuzz_seeds_without_panicking() {
     for file in corpus_files("fuzz", "vl") {
         let check = Command::new(velo())

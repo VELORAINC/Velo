@@ -1,0 +1,14 @@
+// Standard protocol names used for documentation and future synthesis.
+// Structural equality for structs/enums is built into `==` today.
+
+protocol Equatable { }
+protocol Hashable { }
+protocol Comparable { }
+protocol Clone { }
+protocol Default { }
+protocol Debug { }
+protocol Display { }
+
+fn clone<T>(value: T) => T {
+    return value;
+}

@@ -7,6 +7,7 @@ import "core/int.vl";
 import "core/bool.vl";
 import "core/optional.vl";
 import "core/result.vl";
+import "core/protocols.vl";
 import "alloc/string.vl";
 import "alloc/list.vl";
 import "alloc/map.vl";

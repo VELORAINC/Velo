@@ -1,0 +1,20 @@
+struct Point: Equatable {
+    var x: Int;
+    var y: Int;
+}
+
+enum Kind: Equatable {
+    case a;
+    case b;
+}
+
+fn main() {
+    show(Point(x: 1, y: 2) == Point(x: 1, y: 2));
+    show(Point(x: 1, y: 2) == Point(x: 1, y: 3));
+    show(Point(x: 1, y: 2) != Point(x: 1, y: 3));
+    show(Kind.a == Kind.a);
+    show(Kind.a == Kind.b);
+    var p = Point(x: 4, y: 5);
+    var q = clone(p);
+    show(q);
+}
