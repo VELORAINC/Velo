@@ -2742,6 +2742,200 @@ fn main() {
 }
 
 #[test]
+fn arithmetic_overflow_traps_but_wrapping_ops_do_not() {
+    let dir = tmp_dir("arith-overflow");
+    let file = write_vl(
+        &dir,
+        "overflow.vl",
+        r#"
+fn main() {
+    var a: Int = 9223372036854775807;
+    var b: Int = a + 1;
+    show(b);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("arithmetic overflow"), "stderr: {stderr}");
+
+    let wrap = write_vl(
+        &dir,
+        "wrap.vl",
+        r#"
+fn main() {
+    var a: Int = 9223372036854775807;
+    show(a +% 1);
+}
+"#,
+    );
+    let out = run_vl(&wrap);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "-9223372036854775808\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn list_index_out_of_bounds_traps() {
+    let dir = tmp_dir("oob");
+    let file = write_vl(
+        &dir,
+        "oob.vl",
+        r#"
+fn main() {
+    var xs: List[Int] = [1, 2, 3];
+    show(xs[5]);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("out of range"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn stdlib_string_list_and_map_apis() {
+    let dir = tmp_dir("apis");
+    let file = write_vl(
+        &dir,
+        "apis.vl",
+        r#"
+fn main() {
+    var xs: List[Int] = [1, 2, 3, 4];
+    show(contains(xs, 3));
+    show(contains(xs, 9));
+    show(index_of(xs, 4));
+    show(remove_at(xs, 1));
+    insert_at(xs, 0, 9);
+    show(xs);
+
+    var names: List[String] = ["ana", "bob"];
+    show(contains(names, "bob"));
+    show(index_of(names, "zoe"));
+
+    var m: Map[String, Int] = ["a": 1, "b": 2];
+    show(contains_key(m, "a"));
+    show(contains_key(m, "z"));
+    remove_key(m, "a");
+    show(m);
+
+    show(uppercase("Hola"));
+    show(lowercase("HOLA"));
+    show(trim("  hi  "));
+    show(has_prefix("velo", "ve"));
+    show(has_suffix("velo", "lo"));
+    show(contains("velo lang", "lo l"));
+    show(index_of("abcabc", "bca"));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "true\nfalse\n3\n2\n[9, 1, 3, 4]\ntrue\n-1\ntrue\nfalse\n[b: 2]\nHOLA\nhola\nhi\ntrue\ntrue\ntrue\n1\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn prints_structs_classes_and_containers() {
+    let dir = tmp_dir("printing");
+    let file = write_vl(
+        &dir,
+        "printing.vl",
+        r#"
+struct Point {
+    var x: Int;
+    var y: Int;
+}
+
+class Dog {
+    var name: String;
+    var age: Int;
+    init(name: String, age: Int) {
+        self.name = name;
+        self.age = age;
+    }
+}
+
+enum Color {
+    case red;
+    case green;
+}
+
+fn main() {
+    var p = Point(x: 1, y: 2);
+    show(p);
+    show(Dog(name: "Rex", age: 3));
+    show(Color.green);
+    show([p, Point(x: 3, y: 4)]);
+    show(["pet": Dog(name: "Milo", age: 5)]);
+    show((1, "two", true));
+    var maybe: Int? = nil;
+    show(maybe);
+    show(7);
+    show(3.5);
+    show('x');
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Point(x: 1, y: 2)\nDog(name: Rex, age: 3)\ngreen\n[Point(x: 1, y: 2), Point(x: 3, y: 4)]\n[pet: Dog(name: Milo, age: 5)]\n(1, two, true)\nnil\n7\n3.5\nx\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn repl_persists_declarations_and_evaluates_expressions() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = Command::new(velo())
+        .arg("repl")
+        .env("VELO_RUNTIME", runtime_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn repl");
+    {
+        let stdin = child.stdin.as_mut().expect("repl stdin");
+        stdin
+            .write_all(
+                b"var x = 2;\nx = x + 3;\nshow(x);\nfn double(n: Int) => Int { return n * 2; }\nshow(double(7));\n1 + 2\n:quit\n",
+            )
+            .expect("write repl input");
+    }
+    let out = child.wait_with_output().expect("wait repl");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains('5'), "stdout: {stdout}");
+    assert!(stdout.contains("14"), "stdout: {stdout}");
+    assert!(stdout.contains('3'), "stdout: {stdout}");
+}
+
+#[test]
 fn lexes_and_parses_fuzz_seeds_without_panicking() {
     for file in corpus_files("fuzz", "vl") {
         let check = Command::new(velo())

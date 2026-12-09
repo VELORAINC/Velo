@@ -24,3 +24,8 @@ void velo_panic_bad_cast(void) {
     fprintf(stderr, "runtime error: invalid class cast\n");
     exit(1);
 }
+
+void velo_panic_overflow(void) {
+    fprintf(stderr, "runtime error: arithmetic overflow\n");
+    exit(1);
+}

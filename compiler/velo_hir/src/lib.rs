@@ -380,6 +380,35 @@ pub enum TypedExprKind {
         list: Box<TypedExpr>,
         value: Box<TypedExpr>,
     },
+    StringCall {
+        method: String,
+        args: Vec<TypedExpr>,
+    },
+    ListRemoveAt {
+        list: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+    },
+    ListInsertAt {
+        list: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+        value: Box<TypedExpr>,
+    },
+    ListIndexOf {
+        list: Box<TypedExpr>,
+        value: Box<TypedExpr>,
+    },
+    ListContains {
+        list: Box<TypedExpr>,
+        value: Box<TypedExpr>,
+    },
+    MapRemove {
+        map: Box<TypedExpr>,
+        key: Box<TypedExpr>,
+    },
+    MapContains {
+        map: Box<TypedExpr>,
+        key: Box<TypedExpr>,
+    },
     Unary {
         op: UnaryOp,
         expr: Box<TypedExpr>,

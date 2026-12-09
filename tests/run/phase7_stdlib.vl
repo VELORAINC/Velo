@@ -1,0 +1,30 @@
+fn main() {
+    var xs: List[Int] = [1, 2, 3, 4];
+    show(contains(xs, 3));
+    show(contains(xs, 9));
+    show(index_of(xs, 4));
+    var removed = remove_at(xs, 1);
+    show(removed);
+    show(xs);
+    insert_at(xs, 0, 9);
+    show(xs);
+
+    var names: List[String] = ["ana", "bob"];
+    show(contains(names, "bob"));
+    show(index_of(names, "zoe"));
+
+    var m: Map[String, Int] = ["a": 1, "b": 2];
+    show(contains_key(m, "a"));
+    show(contains_key(m, "z"));
+    remove_key(m, "a");
+    show(m);
+    show(count(m));
+
+    show(uppercase("Hola"));
+    show(lowercase("HOLA"));
+    show(trim("  hi  "));
+    show(has_prefix("velo", "ve"));
+    show(has_suffix("velo", "lo"));
+    show(contains("velo lang", "lo l"));
+    show(index_of("abcabc", "bca"));
+}

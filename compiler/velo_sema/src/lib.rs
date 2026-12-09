@@ -5211,6 +5211,250 @@ impl Analyzer {
                         *span,
                     ));
                 }
+                if callee == "remove_at" || callee == "insert_at" {
+                    let want = if callee == "remove_at" { 2 } else { 3 };
+                    if args.len() != want {
+                        return Err(err_code(
+                            *span,
+                            format!("'{}' expects {} arguments, got {}", callee, want, args.len()),
+                            "E3007",
+                        ));
+                    }
+                    if let Expr::Ident(name, _) = &args[0].value {
+                        let sym = self.lookup(name).ok_or_else(|| {
+                            err_code(*span, format!("undefined variable '{}'", name), "E3002")
+                        })?;
+                        if !sym.mutable {
+                            return Err(err_code(
+                                *span,
+                                format!("cannot mutate const '{}'", name),
+                                "E3004",
+                            ));
+                        }
+                    } else {
+                        return Err(err_code(
+                            *span,
+                            format!("'{}' target must be a mutable variable", callee),
+                            "E3024",
+                        ));
+                    }
+                    let list = self.check_expr(&args[0].value)?;
+                    let elem = match &list.ty {
+                        Type::Array(elem) => elem.as_ref().clone(),
+                        other => {
+                            return Err(err_code(
+                                *span,
+                                format!("'{}' requires a List, found '{}'", callee, other),
+                                "E3023",
+                            ));
+                        }
+                    };
+                    let index = self.check_expr_expected(&args[1].value, Some(&Type::Int))?;
+                    let index = self.coerce_expr(index, &Type::Int)?;
+                    if callee == "remove_at" {
+                        return Ok(typed(
+                            TypedExprKind::ListRemoveAt {
+                                list: Box::new(list),
+                                index: Box::new(index),
+                            },
+                            elem,
+                            *span,
+                        ));
+                    }
+                    let value = self.check_expr_expected(&args[2].value, Some(&elem))?;
+                    let value = self.coerce_expr(value, &elem)?;
+                    return Ok(typed(
+                        TypedExprKind::ListInsertAt {
+                            list: Box::new(list),
+                            index: Box::new(index),
+                            value: Box::new(value),
+                        },
+                        Type::Void,
+                        *span,
+                    ));
+                }
+                if callee == "index_of" || callee == "contains" {
+                    if args.len() != 2 {
+                        return Err(err_code(
+                            *span,
+                            format!("'{}' expects 2 arguments, got {}", callee, args.len()),
+                            "E3007",
+                        ));
+                    }
+                    let subject = self.check_expr(&args[0].value)?;
+                    match &subject.ty {
+                        Type::String => {
+                            let needle =
+                                self.check_expr_expected(&args[1].value, Some(&Type::String))?;
+                            let needle = self.coerce_expr(needle, &Type::String)?;
+                            let method = if callee == "contains" {
+                                "contains"
+                            } else {
+                                "index_of"
+                            };
+                            return Ok(typed(
+                                TypedExprKind::StringCall {
+                                    method: method.into(),
+                                    args: vec![subject, needle],
+                                },
+                                if callee == "contains" {
+                                    Type::Bool
+                                } else {
+                                    Type::Int
+                                },
+                                *span,
+                            ));
+                        }
+                        Type::Array(elem) => {
+                            let elem = elem.as_ref().clone();
+                            if !is_comparable(&elem) {
+                                return Err(err_code(
+                                    *span,
+                                    format!(
+                                        "'{}' does not support elements of type '{}'",
+                                        callee, elem
+                                    ),
+                                    "E3023",
+                                ));
+                            }
+                            let value =
+                                self.check_expr_expected(&args[1].value, Some(&elem))?;
+                            let value = self.coerce_expr(value, &elem)?;
+                            if callee == "contains" {
+                                return Ok(typed(
+                                    TypedExprKind::ListContains {
+                                        list: Box::new(subject),
+                                        value: Box::new(value),
+                                    },
+                                    Type::Bool,
+                                    *span,
+                                ));
+                            }
+                            return Ok(typed(
+                                TypedExprKind::ListIndexOf {
+                                    list: Box::new(subject),
+                                    value: Box::new(value),
+                                },
+                                Type::Int,
+                                *span,
+                            ));
+                        }
+                        other => {
+                            return Err(err_code(
+                                *span,
+                                format!("'{}' does not support type '{}'", callee, other),
+                                "E3023",
+                            ));
+                        }
+                    }
+                }
+                if matches!(
+                    callee.as_str(),
+                    "has_prefix" | "has_suffix" | "uppercase" | "lowercase" | "trim"
+                ) {
+                    let expected_len = if callee == "has_prefix" || callee == "has_suffix" {
+                        2
+                    } else {
+                        1
+                    };
+                    if args.len() != expected_len {
+                        return Err(err_code(
+                            *span,
+                            format!(
+                                "'{}' expects {} arguments, got {}",
+                                callee,
+                                expected_len,
+                                args.len()
+                            ),
+                            "E3007",
+                        ));
+                    }
+                    let mut params = Vec::new();
+                    for arg in args {
+                        let value =
+                            self.check_expr_expected(&arg.value, Some(&Type::String))?;
+                        params.push(self.coerce_expr(value, &Type::String)?);
+                    }
+                    let method = if callee == "has_prefix" {
+                        "has_prefix"
+                    } else if callee == "has_suffix" {
+                        "has_suffix"
+                    } else {
+                        callee.as_str()
+                    };
+                    return Ok(typed(
+                        TypedExprKind::StringCall {
+                            method: method.into(),
+                            args: params,
+                        },
+                        if callee == "has_prefix" || callee == "has_suffix" {
+                            Type::Bool
+                        } else {
+                            Type::String
+                        },
+                        *span,
+                    ));
+                }
+                if callee == "remove_key" || callee == "contains_key" {
+                    if args.len() != 2 {
+                        return Err(err_code(
+                            *span,
+                            format!("'{}' expects 2 arguments, got {}", callee, args.len()),
+                            "E3007",
+                        ));
+                    }
+                    if callee == "remove_key" {
+                        if let Expr::Ident(name, _) = &args[0].value {
+                            let sym = self.lookup(name).ok_or_else(|| {
+                                err_code(*span, format!("undefined variable '{}'", name), "E3002")
+                            })?;
+                            if !sym.mutable {
+                                return Err(err_code(
+                                    *span,
+                                    format!("cannot mutate const '{}'", name),
+                                    "E3004",
+                                ));
+                            }
+                        } else {
+                            return Err(err_code(
+                                *span,
+                                "'remove_key' target must be a mutable variable",
+                                "E3024",
+                            ));
+                        }
+                    }
+                    let map = self.check_expr(&args[0].value)?;
+                    let key_ty = match &map.ty {
+                        Type::Dictionary(key, _) => key.as_ref().clone(),
+                        other => {
+                            return Err(err_code(
+                                *span,
+                                format!("'{}' requires a Map, found '{}'", callee, other),
+                                "E3023",
+                            ));
+                        }
+                    };
+                    let key = self.check_expr_expected(&args[1].value, Some(&key_ty))?;
+                    let key = self.coerce_expr(key, &key_ty)?;
+                    if callee == "remove_key" {
+                        return Ok(typed(
+                            TypedExprKind::MapRemove {
+                                map: Box::new(map),
+                                key: Box::new(key),
+                            },
+                            Type::Void,
+                            *span,
+                        ));
+                    }
+                    return Ok(typed(
+                        TypedExprKind::MapContains {
+                            map: Box::new(map),
+                            key: Box::new(key),
+                        },
+                        Type::Bool,
+                        *span,
+                    ));
+                }
                 if let Some(class_name) = self.current_class.clone() {
                     if let Some(method_sig) = self
                         .lookup_class_method(&class_name, callee)
@@ -7114,6 +7358,7 @@ fn is_printable(ty: &Type) -> bool {
         Type::Bool | Type::String | Type::Character => true,
         Type::Array(_) | Type::Dictionary(_, _) => true,
         Type::Enum(_) => true,
+        Type::Named(_, _) | Type::ClassRef(_) => true,
         Type::Tuple(items) => items.iter().all(is_printable),
         Type::Optional(inner) => is_printable(inner),
         other => other.is_numeric(),

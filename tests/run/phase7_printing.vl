@@ -1,0 +1,40 @@
+struct Point {
+    var x: Int;
+    var y: Int;
+}
+
+class Dog {
+    var name: String;
+    var age: Int;
+
+    init(name: String, age: Int) {
+        self.name = name;
+        self.age = age;
+    }
+}
+
+enum Color {
+    case red;
+    case green;
+}
+
+fn main() {
+    var p = Point(x: 1, y: 2);
+    show(p);
+    show(Dog(name: "Rex", age: 3));
+    show(Color.red);
+    show([p, Point(x: 3, y: 4)]);
+    show(["pet": Dog(name: "Milo", age: 5)]);
+    show((1, "two", true));
+    var none: Int? = nil;
+    var some: Int? = 42;
+    show(none);
+    show(some);
+    show(7);
+    show(-3);
+    show(3.5);
+    show(2.25);
+    show(true);
+    show('v');
+    show("texto");
+}

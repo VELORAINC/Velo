@@ -69,6 +69,8 @@ enum Commands {
     Symbols { input: Option<PathBuf> },
     /// Run the file-based test suite (expected stdout in expected/<name>.out)
     Test { path: Option<PathBuf> },
+    /// Start an interactive read-eval-print loop
+    Repl,
 }
 
 fn main() {
@@ -185,6 +187,9 @@ fn run_cli() -> Result<(), CliError> {
         Commands::Test { path } => {
             let code = run_tests(path.as_deref())?;
             std::process::exit(code);
+        }
+        Commands::Repl => {
+            run_repl()?;
         }
     }
     Ok(())
@@ -343,4 +348,224 @@ fn expected_output_for(file: &Path, root: &Path) -> Option<PathBuf> {
         file.with_extension("out"),
     ];
     candidates.into_iter().find(|path| path.is_file())
+}
+
+fn run_repl() -> Result<(), CliError> {
+    use std::io::{BufRead, Write};
+
+    println!("Velo REPL — escribe :help para ayuda, :quit para salir.");
+    let stdin = std::io::stdin();
+    let mut topdefs = String::new();
+    let mut body = String::new();
+    let mut pending = String::new();
+    let mut counter: u64 = 0;
+
+    loop {
+        let prompt = if pending.trim().is_empty() {
+            "velo> "
+        } else {
+            "  ...> "
+        };
+        print!("{prompt}");
+        std::io::stdout().flush().ok();
+
+        let mut line = String::new();
+        let read = stdin
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| cli_err(format!("failed to read input: {e}")))?;
+        if read == 0 {
+            println!();
+            break;
+        }
+
+        let trimmed = line.trim();
+        if pending.trim().is_empty() {
+            match trimmed {
+                ":quit" | ":q" | ":exit" => break,
+                ":help" | ":h" => {
+                    println!(":quit  salir");
+                    println!(":reset borrar definiciones");
+                    println!("Las declaraciones (var, fn, class, ...) persisten entre líneas.");
+                    println!("Las expresiones se evalúan y se muestran automáticamente.");
+                    continue;
+                }
+                ":reset" => {
+                    topdefs.clear();
+                    body.clear();
+                    println!("estado borrado");
+                    continue;
+                }
+                "" => continue,
+                _ => {}
+            }
+        }
+
+        pending.push_str(&line);
+        if !repl_balanced(&pending) {
+            continue;
+        }
+
+        let chunk = pending.trim().to_string();
+        pending.clear();
+        if chunk.is_empty() {
+            continue;
+        }
+
+        counter += 1;
+        let top = is_top_decl(&chunk);
+        let body_decl = is_body_decl(&chunk);
+        let control = is_control_statement(&chunk);
+        let assignment = is_assignment_like(&chunk);
+        let is_expr = !chunk.trim_end().ends_with(';');
+
+        if top {
+            let candidate = format!("{topdefs}\n{chunk}\n");
+            let src = format!("{candidate}\nfn main() {{ }}\n");
+            match repl_check_source(&src, counter) {
+                Ok(()) => topdefs = candidate,
+                Err(err) => eprintln!("{err}"),
+            }
+        } else if body_decl || assignment {
+            let candidate = format!("{body}\n{chunk}\n");
+            let src = format!("{topdefs}\nfn main() {{\n{candidate}\n}}\n");
+            match repl_check_source(&src, counter) {
+                Ok(()) => body = candidate,
+                Err(err) => eprintln!("{err}"),
+            }
+        } else {
+            let extra = if is_expr && !control {
+                format!("show({});", chunk.trim_end().trim_end_matches(';'))
+            } else {
+                chunk.clone()
+            };
+            let src = format!("{topdefs}\nfn main() {{\n{body}\n{extra}\n}}\n");
+            match run_repl_source(&src, counter) {
+                Ok(out) => print!("{out}"),
+                Err(err) => eprintln!("{err}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn repl_balanced(text: &str) -> bool {
+    let mut depth: i64 = 0;
+    let mut in_string = false;
+    let mut in_char = false;
+    let mut escaped = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if in_char {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '\'' {
+                in_char = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '\'' => in_char = true,
+            '/' if chars.peek() == Some(&'/') => {
+                for ch in chars.by_ref() {
+                    if ch == '\n' {
+                        break;
+                    }
+                }
+            }
+            '{' | '(' | '[' => depth += 1,
+            '}' | ')' | ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth <= 0
+}
+
+fn is_top_decl(chunk: &str) -> bool {
+    const KEYS: [&str; 8] = [
+        "fn ", "class ", "struct ", "enum ", "protocol ", "extension ", "alias ", "import ",
+    ];
+    let trimmed = chunk.trim_start();
+    KEYS.iter().any(|k| trimmed.starts_with(k))
+}
+
+fn is_body_decl(chunk: &str) -> bool {
+    let trimmed = chunk.trim_start();
+    trimmed.starts_with("var ") || trimmed.starts_with("const ")
+}
+
+fn is_assignment_like(chunk: &str) -> bool {
+    let trimmed = chunk.trim_start();
+    if is_top_decl(trimmed) || is_control_statement(trimmed) {
+        return false;
+    }
+    trimmed.ends_with(';') && trimmed.contains('=') && !trimmed.contains("==")
+        && !trimmed.contains("!=") && !trimmed.contains("<=") && !trimmed.contains(">=")
+        && !trimmed.contains("=>")
+}
+
+fn is_control_statement(chunk: &str) -> bool {
+    const KEYS: [&str; 8] = [
+        "if ", "while ", "repeat ", "for ", "match ", "return", "show", "{",
+    ];
+    let trimmed = chunk.trim_start();
+    KEYS.iter().any(|k| trimmed.starts_with(k))
+}
+
+fn run_repl_source(src: &str, counter: u64) -> Result<String, String> {
+    let dir = velo_driver::temp_dir();
+    let file = dir.join(format!("repl-{}-{counter}.vl", std::process::id()));
+    fs::write(&file, src).map_err(|e| format!("failed to write REPL file: {e}"))?;
+    let options = CompileOptions {
+        require_main: true,
+        with_prelude: true,
+    };
+    let compilation = match velo_driver::compile(&file, &options) {
+        Ok(c) => c,
+        Err(diagnostics) => {
+            let _ = fs::remove_file(&file);
+            return Err(format_diagnostics(&diagnostics));
+        }
+    };
+    let bin = dir.join(format!("repl-{}-{counter}", std::process::id()));
+    if let Err(e) = velo_driver::build_binary(&compilation.ir, &bin) {
+        let _ = fs::remove_file(&file);
+        return Err(e);
+    }
+    let output = Command::new(&bin)
+        .output()
+        .map_err(|e| format!("failed to run REPL binary: {e}"))?;
+    let _ = fs::remove_file(&file);
+    let _ = fs::remove_file(&bin);
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.status.success() {
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    Ok(text)
+}
+
+fn repl_check_source(src: &str, counter: u64) -> Result<(), String> {
+    let dir = velo_driver::temp_dir();
+    let file = dir.join(format!("repl-check-{}-{counter}.vl", std::process::id()));
+    fs::write(&file, src).map_err(|e| format!("failed to write REPL file: {e}"))?;
+    let diagnostics = velo_driver::check(&file);
+    let _ = fs::remove_file(&file);
+    if diagnostics.iter().any(Diagnostic::is_error) {
+        Err(format_diagnostics(&diagnostics))
+    } else {
+        Ok(())
+    }
 }

@@ -80,8 +80,7 @@ int32_t velo_string_next_char(velo_string s, int64_t* cursor) {
     return cp;
 }
 
-velo_string velo_string_concat(velo_string a, velo_string b) {
-    int64_t len = a.len + b.len;
+velo_string velo_string_concat(velo_string a, velo_string b) {    int64_t len = a.len + b.len;
     char* buffer = malloc((size_t)(len == 0 ? 1 : len));
     if (buffer == NULL) {
         velo_out_of_memory();
@@ -89,6 +88,89 @@ velo_string velo_string_concat(velo_string a, velo_string b) {
     if (a.len > 0) memcpy(buffer, a.data, (size_t)a.len);
     if (b.len > 0) memcpy(buffer + a.len, b.data, (size_t)b.len);
     return velo_string_new(buffer, len);
+}
+
+bool velo_string_has_prefix(velo_string s, velo_string prefix) {
+    if (prefix.len > s.len) return false;
+    if (prefix.len == 0) return true;
+    return memcmp(s.data, prefix.data, (size_t)prefix.len) == 0;
+}
+
+bool velo_string_has_suffix(velo_string s, velo_string suffix) {
+    if (suffix.len > s.len) return false;
+    if (suffix.len == 0) return true;
+    return memcmp(s.data + (s.len - suffix.len), suffix.data, (size_t)suffix.len) == 0;
+}
+
+bool velo_string_contains(velo_string s, velo_string needle) {
+    if (needle.len == 0) return true;
+    if (needle.len > s.len) return false;
+    int64_t last = s.len - needle.len;
+    for (int64_t i = 0; i <= last; i++) {
+        if (memcmp(s.data + i, needle.data, (size_t)needle.len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int64_t velo_string_index_of(velo_string s, velo_string needle) {
+    if (needle.len == 0) return 0;
+    if (needle.len > s.len) return -1;
+    int64_t last = s.len - needle.len;
+    for (int64_t i = 0; i <= last; i++) {
+        if (memcmp(s.data + i, needle.data, (size_t)needle.len) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static velo_string velo_string_map_case(velo_string s, bool upper) {
+    char* buffer = malloc((size_t)(s.len == 0 ? 1 : s.len));
+    if (buffer == NULL) {
+        velo_out_of_memory();
+    }
+    for (int64_t i = 0; i < s.len; i++) {
+        char c = s.data[i];
+        if (upper && c >= 'a' && c <= 'z') {
+            c = (char)(c - 'a' + 'A');
+        } else if (!upper && c >= 'A' && c <= 'Z') {
+            c = (char)(c - 'A' + 'a');
+        }
+        buffer[i] = c;
+    }
+    return velo_string_new(buffer, s.len);
+}
+
+velo_string velo_string_uppercase(velo_string s) {
+    return velo_string_map_case(s, true);
+}
+
+velo_string velo_string_lowercase(velo_string s) {
+    return velo_string_map_case(s, false);
+}
+
+velo_string velo_string_trim(velo_string s) {
+    int64_t start = 0;
+    int64_t end = s.len;
+    while (start < end) {
+        char c = s.data[start];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    while (end > start) {
+        char c = s.data[end - 1];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    return velo_string_copy(s.data + start, end - start);
 }
 
 velo_string velo_to_string_int(int64_t value) {

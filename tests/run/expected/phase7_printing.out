@@ -1,0 +1,15 @@
+Point(x: 1, y: 2)
+Dog(name: Rex, age: 3)
+red
+[Point(x: 1, y: 2), Point(x: 3, y: 4)]
+[pet: Dog(name: Milo, age: 5)]
+(1, two, true)
+nil
+42
+7
+-3
+3.5
+2.25
+true
+v
+texto

@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+static bool velo_key_eq(const void* a, const void* b, int64_t size, int32_t kind);
+
 void velo_list_init(velo_list* list) {
     list->data = NULL;
     list->len = 0;
@@ -41,6 +43,67 @@ void* velo_list_at(velo_list* list, int64_t index) {
 
 int64_t velo_list_len(velo_list* list) {
     return list->len;
+}
+
+void velo_list_remove_at(velo_list* list, int64_t index) {
+    if (index < 0 || index >= list->len) {
+        fprintf(stderr, "runtime error: index %lld out of range (length %lld)\n",
+                (long long)index, (long long)list->len);
+        exit(1);
+    }
+    char* base = (char*)list->data;
+    int64_t stride = list->stride;
+    if (index + 1 < list->len) {
+        memmove(base + index * stride, base + (index + 1) * stride,
+                (size_t)((list->len - index - 1) * stride));
+    }
+    list->len -= 1;
+}
+
+void velo_list_insert_at(velo_list* list, int64_t index, const void* value, int64_t stride) {
+    if (index < 0 || index > list->len) {
+        fprintf(stderr, "runtime error: index %lld out of range (length %lld)\n",
+                (long long)index, (long long)list->len);
+        exit(1);
+    }
+    if (stride <= 0) {
+        return;
+    }
+    list->stride = stride;
+    if (list->len == list->cap) {
+        int64_t next = list->cap == 0 ? 4 : list->cap * 2;
+        void* data = realloc(list->data, (size_t)(next * stride));
+        if (data == NULL) {
+            velo_out_of_memory();
+        }
+        list->data = data;
+        list->cap = next;
+    }
+    char* base = (char*)list->data;
+    if (index < list->len) {
+        memmove(base + (index + 1) * stride, base + index * stride,
+                (size_t)((list->len - index) * stride));
+    }
+    memcpy(base + index * stride, value, (size_t)stride);
+    list->len += 1;
+}
+
+static bool velo_list_elem_eq(const void* a, const void* b, int64_t size, int32_t kind) {
+    return velo_key_eq(a, b, size, kind);
+}
+
+int64_t velo_list_index_of(velo_list* list, const void* value, int64_t stride, int32_t kind) {
+    for (int64_t i = 0; i < list->len; i++) {
+        const void* entry = (const char*)list->data + i * list->stride;
+        if (velo_list_elem_eq(entry, value, stride, kind)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+bool velo_list_contains(velo_list* list, const void* value, int64_t stride, int32_t kind) {
+    return velo_list_index_of(list, value, stride, kind) >= 0;
 }
 
 void velo_map_init(velo_map* map) {
@@ -137,4 +200,25 @@ void* velo_map_entry_val(velo_map* map, int64_t index, int64_t key_size) {
 
 int64_t velo_map_len(velo_map* map) {
     return map->len;
+}
+
+void velo_map_remove(velo_map* map, const void* key, int64_t key_size, int64_t val_size,
+                     int32_t kind) {
+    int64_t stride = key_size + val_size;
+    for (int64_t i = 0; i < map->len; i++) {
+        void* entry = (char*)map->data + i * stride;
+        if (velo_key_eq(entry, key, key_size, kind)) {
+            if (i + 1 < map->len) {
+                memmove(entry, (char*)entry + stride,
+                        (size_t)((map->len - i - 1) * stride));
+            }
+            map->len -= 1;
+            return;
+        }
+    }
+}
+
+bool velo_map_contains(velo_map* map, const void* key, int64_t key_size, int64_t val_size,
+                       int32_t kind) {
+    return velo_map_find(map, key, key_size, val_size, kind) != NULL;
 }
