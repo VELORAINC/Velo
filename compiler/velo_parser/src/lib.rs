@@ -2251,6 +2251,9 @@ impl Parser {
             } else if self.match_kind(&TokenKind::Bang) {
                 let tok = self.previous().clone();
                 expr = Expr::ForceUnwrap(Box::new(expr), span_of(&tok));
+            } else if self.match_kind(&TokenKind::Question) {
+                let tok = self.previous().clone();
+                expr = Expr::TryPropagate(Box::new(expr), span_of(&tok));
             } else {
                 break;
             }

@@ -67,6 +67,25 @@ int64_t velo_string_is_valid_utf8(velo_string s);
 velo_string velo_string_substring(velo_string s, int64_t start, int64_t len);
 velo_string velo_string_replace(velo_string s, velo_string from, velo_string to);
 velo_list velo_string_split(velo_string s, velo_string sep);
+void* velo_builder_new(void);
+void velo_builder_append(void* builder, velo_string text);
+velo_string velo_builder_build(void* builder);
+void velo_builder_free(void* builder);
+int64_t velo_builder_len(void* builder);
+
+/* Byte buffers */
+void* velo_bytes_new(int64_t capacity);
+void* velo_bytes_from_string(velo_string text);
+void* velo_fs_read_bytes(velo_string path);
+int64_t velo_bytes_len(void* bytes);
+int64_t velo_bytes_get(void* bytes, int64_t index);
+void velo_bytes_set(void* bytes, int64_t index, int64_t value);
+void velo_bytes_push(void* bytes, int64_t value);
+void velo_bytes_append_string(void* bytes, velo_string text);
+int64_t velo_bytes_is_valid_utf8(void* bytes);
+velo_string velo_bytes_to_string_lossy(void* bytes);
+velo_string velo_bytes_to_hex(void* bytes);
+void velo_bytes_free(void* bytes);
 velo_string velo_to_string_int(int64_t value);
 velo_string velo_to_string_uint(uint64_t value);
 velo_string velo_to_string_double(double value);
@@ -83,6 +102,8 @@ void velo_list_remove_at(velo_list* list, int64_t index);
 void velo_list_insert_at(velo_list* list, int64_t index, const void* value, int64_t stride);
 int64_t velo_list_index_of(velo_list* list, const void* value, int64_t stride, int32_t kind);
 bool velo_list_contains(velo_list* list, const void* value, int64_t stride, int32_t kind);
+void velo_list_sort(velo_list* list, int32_t kind, int64_t elem_size);
+void velo_list_reverse(velo_list* list);
 
 void velo_map_init(velo_map* map);
 void velo_map_set(velo_map* map, const void* key, const void* value, int64_t key_size,

@@ -402,6 +402,12 @@ pub enum TypedExprKind {
         list: Box<TypedExpr>,
         value: Box<TypedExpr>,
     },
+    ListSort {
+        list: Box<TypedExpr>,
+    },
+    ListReverse {
+        list: Box<TypedExpr>,
+    },
     MapRemove {
         map: Box<TypedExpr>,
         key: Box<TypedExpr>,
@@ -510,6 +516,7 @@ pub enum TypedExprKind {
     },
     Group(Box<TypedExpr>),
     ForceUnwrap(Box<TypedExpr>),
+    TryPropagate(Box<TypedExpr>),
     InjectOptional(Box<TypedExpr>),
     NilCoalesce {
         left: Box<TypedExpr>,

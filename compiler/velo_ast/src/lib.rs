@@ -612,6 +612,7 @@ pub enum Expr {
     },
     Group(Box<Expr>, Span),
     ForceUnwrap(Box<Expr>, Span),
+    TryPropagate(Box<Expr>, Span),
     NilCoalesce {
         left: Box<Expr>,
         right: Box<Expr>,
@@ -653,6 +654,7 @@ impl Expr {
             | Expr::Closure { span: s, .. }
             | Expr::Group(_, s)
             | Expr::ForceUnwrap(_, s)
+            | Expr::TryPropagate(_, s)
             | Expr::NilCoalesce { span: s, .. }
             | Expr::Range { span: s, .. } => *s,
         }

@@ -1,0 +1,28 @@
+// A Result type with ok/err cases. Use `?` inside a function returning
+// `Result<T, E>` to propagate the error case.
+
+enum Result<T, E> {
+    case ok(T);
+    case err(E);
+
+    fn is_ok() => Bool {
+        match self {
+            when Result.ok(_): return true;
+            default: return false;
+        }
+    }
+
+    fn is_err() => Bool {
+        match self {
+            when Result.ok(_): return false;
+            default: return true;
+        }
+    }
+
+    fn unwrap_or(fallback: T) => T {
+        match self {
+            when Result.ok(item): return item;
+            default: return fallback;
+        }
+    }
+}

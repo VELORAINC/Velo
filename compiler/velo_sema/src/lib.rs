@@ -5010,6 +5010,42 @@ impl Analyzer {
                     span: *span,
                 })
             }
+            Expr::TryPropagate(inner, span) => {
+                let inner = self.check_expr(inner)?;
+                let name = match &inner.ty {
+                    Type::Enum(name) => name.clone(),
+                    other => {
+                        return Err(err_code(
+                            *span,
+                            format!("'?' requires a Result value, found '{}'", other),
+                            "E3040",
+                        ));
+                    }
+                };
+                let sig = self.enums.get(&name).cloned().ok_or_else(|| {
+                    err_code(*span, format!("unknown enum '{}'", name), "E3040")
+                })?;
+                let ok = sig.cases.iter().find(|c| c.name == "ok").ok_or_else(|| {
+                    err_code(
+                        *span,
+                        format!("'?' requires a Result with an 'ok' case, found '{}'", name),
+                        "E3040",
+                    )
+                })?;
+                if sig.cases.iter().all(|c| c.name != "err") {
+                    return Err(err_code(
+                        *span,
+                        format!("'?' requires a Result with an 'err' case, found '{}'", name),
+                        "E3040",
+                    ));
+                }
+                let ok_ty = ok.associated.first().cloned().unwrap_or(Type::Void);
+                Ok(TypedExpr {
+                    kind: TypedExprKind::TryPropagate(Box::new(inner)),
+                    ty: ok_ty,
+                    span: *span,
+                })
+            }
             Expr::NilCoalesce { left, right, span } => self.check_nil_coalesce(left, right, *span),
             Expr::Range {
                 start,
@@ -5208,6 +5244,77 @@ impl Analyzer {
                         TypedExprKind::Append {
                             list: Box::new(list),
                             value: Box::new(value),
+                        },
+                        Type::Void,
+                        *span,
+                    ));
+                }
+                if callee == "sort" || callee == "reverse" {
+                    if args.len() != 1 {
+                        return Err(err_code(
+                            *span,
+                            format!("'{}' expects 1 argument, got {}", callee, args.len()),
+                            "E3007",
+                        ));
+                    }
+                    if let Expr::Ident(name, _) = &args[0].value {
+                        let sym = self.lookup(name).ok_or_else(|| {
+                            err_code(*span, format!("undefined variable '{}'", name), "E3002")
+                        })?;
+                        if !sym.mutable {
+                            return Err(err_code(
+                                *span,
+                                format!("cannot mutate const '{}'", name),
+                                "E3004",
+                            ));
+                        }
+                    } else {
+                        return Err(err_code(
+                            *span,
+                            format!("'{}' target must be a mutable variable", callee),
+                            "E3024",
+                        ));
+                    }
+                    let list = self.check_expr(&args[0].value)?;
+                    if callee == "sort" {
+                        let elem = match &list.ty {
+                            Type::Array(elem) => elem.as_ref().clone(),
+                            other => {
+                                return Err(err_code(
+                                    *span,
+                                    format!("'sort' requires a List, found '{}'", other),
+                                    "E3023",
+                                ));
+                            }
+                        };
+                        if !is_comparable(&elem) {
+                            return Err(err_code(
+                                *span,
+                                format!("'sort' does not support elements of type '{}'", elem),
+                                "E3023",
+                            ));
+                        }
+                        return Ok(typed(
+                            TypedExprKind::ListSort {
+                                list: Box::new(list),
+                            },
+                            Type::Void,
+                            *span,
+                        ));
+                    }
+                    match &list.ty {
+                        Type::Array(_) => {}
+                        other => {
+                            return Err(err_code(
+                                *span,
+                                format!("'reverse' requires a List, found '{}'", other),
+                                "E3023",
+                            ));
+                        }
+                    }
+                    return Ok(typed(
+                        TypedExprKind::ListReverse {
+                            list: Box::new(list),
                         },
                         Type::Void,
                         *span,
@@ -6028,6 +6135,18 @@ impl Analyzer {
                 if let Expr::Ident(type_name, _) = base.as_ref() {
                     if self.enums.contains_key(type_name) {
                         return self.make_enum_value(type_name, method, args, *span);
+                    }
+                    if self.generic_enums.contains_key(type_name) {
+                        if let Some(Type::Enum(expected_name)) = expected {
+                            if expected_name.starts_with(&format!("{}__", type_name)) {
+                                return self.make_enum_value(
+                                    expected_name,
+                                    method,
+                                    args,
+                                    *span,
+                                );
+                            }
+                        }
                     }
                     if let Some(template) = self.generic_enums.get(type_name).cloned() {
                         if let Some(case) =

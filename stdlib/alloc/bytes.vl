@@ -1,0 +1,78 @@
+// Mutable byte buffers, useful for process output and non-UTF-8 files.
+
+extern fn velo_bytes_new(capacity: Int) => Ptr;
+extern fn velo_bytes_from_string(text: String) => Ptr;
+extern fn velo_fs_read_bytes(path: String) => Ptr;
+extern fn velo_bytes_len(bytes: Ptr) => Int;
+extern fn velo_bytes_get(bytes: Ptr, index: Int) => Int;
+extern fn velo_bytes_set(bytes: Ptr, index: Int, value: Int) => Void;
+extern fn velo_bytes_push(bytes: Ptr, value: Int) => Void;
+extern fn velo_bytes_append_string(bytes: Ptr, text: String) => Void;
+extern fn velo_bytes_is_valid_utf8(bytes: Ptr) => Int;
+extern fn velo_bytes_to_string_lossy(bytes: Ptr) => String;
+extern fn velo_bytes_to_hex(bytes: Ptr) => String;
+extern fn velo_bytes_free(bytes: Ptr) => Void;
+
+class Bytes {
+    var handle: Ptr;
+
+    init(handle: Ptr) {
+        self.handle = handle;
+    }
+
+    deinit {
+        velo_bytes_free(self.handle);
+    }
+
+    fn len() => Int {
+        return velo_bytes_len(self.handle);
+    }
+
+    fn get(index: Int) => Int {
+        return velo_bytes_get(self.handle, index);
+    }
+
+    fn set(index: Int, value: Int) {
+        velo_bytes_set(self.handle, index, value);
+    }
+
+    fn push(value: Int) {
+        velo_bytes_push(self.handle, value);
+    }
+
+    fn append_string(text: String) {
+        velo_bytes_append_string(self.handle, text);
+    }
+
+    fn is_valid_utf8() => Bool {
+        return velo_bytes_is_valid_utf8(self.handle) != 0;
+    }
+
+    fn to_string_lossy() => String {
+        return velo_bytes_to_string_lossy(self.handle);
+    }
+
+    fn to_hex() => String {
+        return velo_bytes_to_hex(self.handle);
+    }
+}
+
+fn bytes_empty() => Bytes {
+    return Bytes(handle: velo_bytes_new(0));
+}
+
+fn bytes_with_capacity(capacity: Int) => Bytes {
+    return Bytes(handle: velo_bytes_new(capacity));
+}
+
+fn bytes_from_string(text: String) => Bytes {
+    return Bytes(handle: velo_bytes_from_string(text));
+}
+
+fn read_file_bytes(path: String) => Bytes? {
+    const handle = velo_fs_read_bytes(path);
+    if velo_ptr_is_null(handle) != 0 {
+        return nil;
+    }
+    return Bytes(handle: handle);
+}

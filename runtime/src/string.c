@@ -390,3 +390,48 @@ velo_list velo_string_split(velo_string s, velo_string sep) {
     velo_list_append(&list, &last, (int64_t)sizeof(velo_string));
     return list;
 }
+
+typedef struct {
+    char* data;
+    int64_t len;
+    int64_t cap;
+} velo_builder;
+
+void* velo_builder_new(void) {
+    velo_builder* b = calloc(1, sizeof(velo_builder));
+    if (b == NULL) velo_out_of_memory();
+    return b;
+}
+
+void velo_builder_append(void* raw, velo_string text) {
+    velo_builder* b = (velo_builder*)raw;
+    if (b == NULL || text.len <= 0) return;
+    if (b->len + text.len > b->cap) {
+        int64_t next = b->cap == 0 ? 64 : b->cap * 2;
+        while (next < b->len + text.len) next *= 2;
+        char* grown = realloc(b->data, (size_t)next);
+        if (grown == NULL) velo_out_of_memory();
+        b->data = grown;
+        b->cap = next;
+    }
+    memcpy(b->data + b->len, text.data, (size_t)text.len);
+    b->len += text.len;
+}
+
+velo_string velo_builder_build(void* raw) {
+    velo_builder* b = (velo_builder*)raw;
+    if (b == NULL) return velo_string_new_copy("", 0);
+    return velo_string_new_copy(b->data == NULL ? "" : b->data, b->len);
+}
+
+void velo_builder_free(void* raw) {
+    velo_builder* b = (velo_builder*)raw;
+    if (b == NULL) return;
+    free(b->data);
+    free(b);
+}
+
+int64_t velo_builder_len(void* raw) {
+    velo_builder* b = (velo_builder*)raw;
+    return b == NULL ? 0 : b->len;
+}

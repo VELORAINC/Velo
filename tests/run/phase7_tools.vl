@@ -1,0 +1,29 @@
+fn main() {
+    var xs: List[Int] = [3, 1, 2];
+    sort(xs);
+    show(xs);
+    reverse(xs);
+    show(xs);
+
+    var names: List[String] = ["zoe", "ana", "milo"];
+    sort(names);
+    show(names);
+
+    var sb = StringBuilder();
+    sb.append("hola");
+    sb.append(" ");
+    sb.append("mundo");
+    show(sb.len());
+    show(sb.build());
+
+    var bytes = bytes_from_string("hi");
+    bytes.push(33);
+    show(bytes.to_hex());
+    show(bytes.to_string_lossy());
+
+    var bad = bytes_empty();
+    bad.push(255);
+    bad.push(65);
+    show(bad.is_valid_utf8());
+    show(bad.to_string_lossy());
+}

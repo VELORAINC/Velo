@@ -56,3 +56,43 @@ fn replace_string(text: String, from: String, to: String) => String {
 fn split_string(text: String, separator: String) => List[String] {
     return velo_string_split(text, separator);
 }
+
+// Growable text builder. The buffer lives in the C runtime.
+extern fn velo_builder_new() => Ptr;
+extern fn velo_builder_append(builder: Ptr, text: String) => Void;
+extern fn velo_builder_build(builder: Ptr) => String;
+extern fn velo_builder_free(builder: Ptr) => Void;
+extern fn velo_builder_len(builder: Ptr) => Int;
+
+class StringBuilder {
+    var handle: Ptr;
+
+    init() {
+        self.handle = velo_builder_new();
+    }
+
+    deinit {
+        velo_builder_free(self.handle);
+    }
+
+    fn append(text: String) {
+        velo_builder_append(self.handle, text);
+    }
+
+    fn append_line(text: String) {
+        velo_builder_append(self.handle, text + "\n");
+    }
+
+    fn len() => Int {
+        return velo_builder_len(self.handle);
+    }
+
+    fn clear() {
+        velo_builder_free(self.handle);
+        self.handle = velo_builder_new();
+    }
+
+    fn build() => String {
+        return velo_builder_build(self.handle);
+    }
+}

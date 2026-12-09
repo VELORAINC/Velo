@@ -222,3 +222,86 @@ bool velo_map_contains(velo_map* map, const void* key, int64_t key_size, int64_t
                        int32_t kind) {
     return velo_map_find(map, key, key_size, val_size, kind) != NULL;
 }
+
+static int g_list_sort_kind = 0;
+static int64_t g_list_sort_size = 8;
+
+static int velo_list_sort_compare(const void* a, const void* b) {
+    switch (g_list_sort_kind) {
+        case 1: {
+            if (g_list_sort_size == 1) { int8_t x, y; memcpy(&x, a, 1); memcpy(&y, b, 1); return (x > y) - (x < y); }
+            if (g_list_sort_size == 2) { int16_t x, y; memcpy(&x, a, 2); memcpy(&y, b, 2); return (x > y) - (x < y); }
+            if (g_list_sort_size == 4) { int32_t x, y; memcpy(&x, a, 4); memcpy(&y, b, 4); return (x > y) - (x < y); }
+            int64_t x, y; memcpy(&x, a, 8); memcpy(&y, b, 8); return (x > y) - (x < y);
+        }
+        case 2: {
+            if (g_list_sort_size == 1) { uint8_t x, y; memcpy(&x, a, 1); memcpy(&y, b, 1); return (x > y) - (x < y); }
+            if (g_list_sort_size == 2) { uint16_t x, y; memcpy(&x, a, 2); memcpy(&y, b, 2); return (x > y) - (x < y); }
+            if (g_list_sort_size == 4) { uint32_t x, y; memcpy(&x, a, 4); memcpy(&y, b, 4); return (x > y) - (x < y); }
+            uint64_t x, y; memcpy(&x, a, 8); memcpy(&y, b, 8); return (x > y) - (x < y);
+        }
+        case 5: {
+            velo_string x, y;
+            memcpy(&x, a, sizeof(velo_string));
+            memcpy(&y, b, sizeof(velo_string));
+            int64_t min = x.len < y.len ? x.len : y.len;
+            int cmp = min > 0 ? memcmp(x.data, y.data, (size_t)min) : 0;
+            if (cmp != 0) return cmp;
+            return (x.len > y.len) - (x.len < y.len);
+        }
+        case 6: {
+            int32_t x = 0, y = 0;
+            memcpy(&x, a, sizeof(int32_t));
+            memcpy(&y, b, sizeof(int32_t));
+            return (x > y) - (x < y);
+        }
+        case 7: {
+            int x = 0, y = 0;
+            memcpy(&x, a, sizeof(int));
+            memcpy(&y, b, sizeof(int));
+            return (x > y) - (x < y);
+        }
+        case 3: {
+            float x = 0, y = 0;
+            memcpy(&x, a, sizeof(float));
+            memcpy(&y, b, sizeof(float));
+            return (x > y) - (x < y);
+        }
+        case 4: {
+            double x = 0, y = 0;
+            memcpy(&x, a, sizeof(double));
+            memcpy(&y, b, sizeof(double));
+            return (x > y) - (x < y);
+        }
+        default:
+            return 0;
+    }
+}
+
+void velo_list_sort(velo_list* list, int32_t kind, int64_t elem_size) {
+    if (list->len < 2 || list->stride <= 0) {
+        return;
+    }
+    g_list_sort_kind = kind;
+    g_list_sort_size = elem_size;
+    qsort(list->data, (size_t)list->len, (size_t)list->stride, velo_list_sort_compare);
+}
+
+void velo_list_reverse(velo_list* list) {
+    if (list->len < 2 || list->stride <= 0) {
+        return;
+    }
+    char* data = (char*)list->data;
+    int64_t stride = list->stride;
+    char* temp = malloc((size_t)stride);
+    if (temp == NULL) {
+        velo_out_of_memory();
+    }
+    for (int64_t i = 0; i < list->len / 2; i++) {
+        int64_t j = list->len - 1 - i;
+        memcpy(temp, data + i * stride, (size_t)stride);
+        memcpy(data + i * stride, data + j * stride, (size_t)stride);
+        memcpy(data + j * stride, temp, (size_t)stride);
+    }
+    free(temp);
+}

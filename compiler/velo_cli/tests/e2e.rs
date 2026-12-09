@@ -3019,6 +3019,65 @@ fn main() {
 }
 
 #[test]
+fn result_propagation_and_collection_helpers() {
+    let dir = tmp_dir("result");
+    let file = write_vl(
+        &dir,
+        "result.vl",
+        r#"
+fn parse(value: Int) => Result<Int, String> {
+    if value < 0 {
+        return Result.err("negativo");
+    }
+    return Result.ok(value * 2);
+}
+
+fn double(value: Int) => Result<Int, String> {
+    const n = parse(value)?;
+    return Result.ok(n + 1);
+}
+
+fn main() {
+    const a = double(4);
+    show(a.is_ok());
+    show(a.unwrap_or(-1));
+    const b = double(-2);
+    show(b.is_err());
+    show(b.unwrap_or(-1));
+
+    var xs: List[Int] = [3, 1, 2];
+    sort(xs);
+    show(xs);
+    reverse(xs);
+    show(xs);
+
+    var sb = StringBuilder();
+    sb.append("a");
+    sb.append("b");
+    show(sb.len());
+    show(sb.build());
+
+    var bytes = bytes_from_string("hi");
+    bytes.push(33);
+    show(bytes.to_hex());
+    show(bytes.to_string_lossy());
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "true\n9\ntrue\n-1\n[1, 2, 3]\n[3, 2, 1]\n2\nab\n686921\nhi!\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn lexes_and_parses_fuzz_seeds_without_panicking() {
     for file in corpus_files("fuzz", "vl") {
         let check = Command::new(velo())

@@ -44,6 +44,8 @@ pub struct Codegen {
     weak_cells: Vec<String>,
     /// Heap cells of `unowned` locals (borrowed raw references).
     unowned_cells: Vec<String>,
+    /// Return type of the function currently being emitted, used by `?`.
+    current_return: Option<Type>,
 }
 
 #[derive(Clone)]
@@ -84,6 +86,7 @@ impl Codegen {
             loop_bases: Vec::new(),
             weak_cells: Vec::new(),
             unowned_cells: Vec::new(),
+            current_return: None,
         }
     }
 
@@ -295,6 +298,12 @@ impl Codegen {
         writeln!(pre, "declare void @velo_list_append(%velo_list*, i8*, i64)").unwrap();
         writeln!(pre, "declare i8* @velo_list_at(%velo_list*, i64)").unwrap();
         writeln!(pre, "declare i64 @velo_list_len(%velo_list*)").unwrap();
+        writeln!(
+            pre,
+            "declare void @velo_list_sort(%velo_list*, i32, i64)"
+        )
+        .unwrap();
+        writeln!(pre, "declare void @velo_list_reverse(%velo_list*)").unwrap();
         writeln!(pre, "declare void @velo_list_remove_at(%velo_list*, i64)").unwrap();
         writeln!(
             pre,
@@ -487,6 +496,7 @@ impl Codegen {
         self.tmp = 0;
 
         let is_main = f.name == "main";
+        self.current_return = Some(f.return_type.clone());
         let llvm_ret = llvm_type(&f.return_type);
         let params: Vec<String> = f
             .params
@@ -717,6 +727,7 @@ impl Codegen {
         self.loop_bases.clear();
         self.weak_cells.clear();
         self.unowned_cells.clear();
+        self.current_return = None;
         self.tmp = 0;
     }
 
@@ -3966,6 +3977,51 @@ impl Codegen {
                 .unwrap();
                 Ok(dst)
             }
+            TypedExprKind::ListSort { list } => {
+                let (name, elem) = match (&list.kind, &list.ty) {
+                    (TypedExprKind::Ident(name), Type::Array(elem)) => {
+                        (name.clone(), elem.as_ref().clone())
+                    }
+                    _ => {
+                        return Err(CodegenError::Message(
+                            "'sort' target must be a mutable list variable".into(),
+                        ));
+                    }
+                };
+                let var = self
+                    .lookup(&name)
+                    .ok_or_else(|| CodegenError::Message(format!("unknown var {name}")))?;
+                let kind = key_kind(&elem).ok_or_else(|| {
+                    CodegenError::Message(format!(
+                        "'sort' does not support element type '{}'",
+                        elem
+                    ))
+                })?;
+                let size = self.emit_sizeof(&elem, out);
+                writeln!(
+                    out,
+                    "  call void @velo_list_sort(%velo_list* {}, i32 {}, i64 {})",
+                    var.ptr, kind, size
+                )
+                .unwrap();
+                Ok("0".into())
+            }
+            TypedExprKind::ListReverse { list } => {
+                let name = match &list.kind {
+                    TypedExprKind::Ident(name) => name.clone(),
+                    _ => {
+                        return Err(CodegenError::Message(
+                            "'reverse' target must be a mutable list variable".into(),
+                        ));
+                    }
+                };
+                let var = self
+                    .lookup(&name)
+                    .ok_or_else(|| CodegenError::Message(format!("unknown var {name}")))?;
+                writeln!(out, "  call void @velo_list_reverse(%velo_list* {})", var.ptr)
+                    .unwrap();
+                Ok("0".into())
+            }
             TypedExprKind::MapRemove { map, key } => {
                 let name = match &map.kind {
                     TypedExprKind::Ident(name) => name.clone(),
@@ -5697,6 +5753,200 @@ impl Codegen {
                 let dst = self.fresh("%unwrapped");
                 writeln!(out, "  {} = extractvalue {} {}, 1", dst, opt_ty, opt).unwrap();
                 Ok(dst)
+            }
+            TypedExprKind::TryPropagate(inner) => {
+                let value = self.emit_expr(inner, out)?;
+                let inner_name = match &inner.ty {
+                    Type::Enum(name) => name.clone(),
+                    other => {
+                        return Err(CodegenError::Message(format!(
+                            "'?' requires a Result, found '{}'",
+                            other
+                        )));
+                    }
+                };
+                let ie = self.enums.get(&inner_name).cloned().ok_or_else(|| {
+                    CodegenError::Message(format!("unknown enum {inner_name}"))
+                })?;
+                let ok_case = ie
+                    .cases
+                    .iter()
+                    .find(|c| c.name == "ok")
+                    .cloned()
+                    .ok_or_else(|| CodegenError::Message("Result has no 'ok' case".into()))?;
+                let err_case = ie
+                    .cases
+                    .iter()
+                    .find(|c| c.name == "err")
+                    .cloned()
+                    .ok_or_else(|| CodegenError::Message("Result has no 'err' case".into()))?;
+                let ret_ty = self.current_return.clone().ok_or_else(|| {
+                    CodegenError::Message("'?' outside a function".into())
+                })?;
+                let ret_name = match &ret_ty {
+                    Type::Enum(name) => name.clone(),
+                    other => {
+                        return Err(CodegenError::Message(format!(
+                            "'?' requires the function to return a Result, found '{}'",
+                            other
+                        )));
+                    }
+                };
+                let re = self.enums.get(&ret_name).cloned().ok_or_else(|| {
+                    CodegenError::Message(format!("unknown enum {ret_name}"))
+                })?;
+                let ret_err = re
+                    .cases
+                    .iter()
+                    .find(|c| c.name == "err")
+                    .cloned()
+                    .ok_or_else(|| CodegenError::Message("Result has no 'err' case".into()))?;
+                let err_ty = err_case
+                    .associated
+                    .first()
+                    .cloned()
+                    .unwrap_or(Type::Void);
+                let ok_ty = ok_case
+                    .associated
+                    .first()
+                    .cloned()
+                    .unwrap_or(Type::Void);
+                let inner_lty = llvm_type(&inner.ty);
+                let tag = self.fresh("%trytag");
+                writeln!(out, "  {} = extractvalue {} {}, 0", tag, inner_lty, value).unwrap();
+                let is_err = self.fresh("%tryerr");
+                writeln!(out, "  {} = icmp eq i32 {}, {}", is_err, tag, err_case.tag).unwrap();
+                let inner_slot = self.store_temp_value(&inner.ty, &value, out);
+                let inner_payload = self.fresh("%trypayload");
+                writeln!(
+                    out,
+                    "  {} = getelementptr {}, {}* {}, i32 0, i32 1",
+                    inner_payload, inner_lty, inner_lty, inner_slot
+                )
+                .unwrap();
+                let inner_len = static_size(
+                    &inner.ty,
+                    &self.structs,
+                    &self.enums,
+                    &self.classes,
+                )
+                .saturating_sub(4);
+                let err_payload_ty = format!("{{ {} }}", llvm_type(&err_ty));
+                let id = self.loop_count;
+                self.loop_count += 1;
+                let err_l = format!("tryerr{id}");
+                let ok_l = format!("tryok{id}");
+                let merge_l = format!("trymerge{id}");
+                writeln!(out, "  br i1 {}, label %{}, label %{}", is_err, err_l, ok_l)
+                    .unwrap();
+
+                writeln!(out, "{}:", err_l).unwrap();
+                let err_cast = self.fresh("%tryerrc");
+                writeln!(
+                    out,
+                    "  {} = bitcast [{} x i8]* {} to {}*",
+                    err_cast, inner_len, inner_payload, err_payload_ty
+                )
+                .unwrap();
+                let err_value = self.fresh("%tryerrv");
+                writeln!(
+                    out,
+                    "  {} = load {}, {}* {}",
+                    err_value, err_payload_ty, err_payload_ty, err_cast
+                )
+                .unwrap();
+                let ret_lty = llvm_type(&ret_ty);
+                let ret_slot = self.fresh("%tryretslot");
+                writeln!(out, "  {} = alloca {}", ret_slot, ret_lty).unwrap();
+                writeln!(
+                    out,
+                    "  store {} zeroinitializer, {}* {}",
+                    ret_lty, ret_lty, ret_slot
+                )
+                .unwrap();
+                let ret_tag_ptr = self.fresh("%tryrettag");
+                writeln!(
+                    out,
+                    "  {} = getelementptr {}, {}* {}, i32 0, i32 0",
+                    ret_tag_ptr, ret_lty, ret_lty, ret_slot
+                )
+                .unwrap();
+                writeln!(out, "  store i32 {}, i32* {}", ret_err.tag, ret_tag_ptr).unwrap();
+                let ret_payload = self.fresh("%tryretpayload");
+                writeln!(
+                    out,
+                    "  {} = getelementptr {}, {}* {}, i32 0, i32 1",
+                    ret_payload, ret_lty, ret_lty, ret_slot
+                )
+                .unwrap();
+                let ret_len = static_size(&ret_ty, &self.structs, &self.enums, &self.classes)
+                    .saturating_sub(4);
+                let ret_cast = self.fresh("%tryretc");
+                writeln!(
+                    out,
+                    "  {} = bitcast [{} x i8]* {} to {}*",
+                    ret_cast, ret_len, ret_payload, err_payload_ty
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "  store {} {}, {}* {}",
+                    err_payload_ty, err_value, err_payload_ty, ret_cast
+                )
+                .unwrap();
+                let ret_value = self.fresh("%tryretv");
+                writeln!(
+                    out,
+                    "  {} = load {}, {}* {}",
+                    ret_value, ret_lty, ret_lty, ret_slot
+                )
+                .unwrap();
+                self.emit_release_all_owned(out);
+                writeln!(out, "  ret {} {}", ret_lty, ret_value).unwrap();
+
+                writeln!(out, "{}:", ok_l).unwrap();
+                let ok_payload = self.fresh("%tryokpayload");
+                writeln!(
+                    out,
+                    "  {} = getelementptr {}, {}* {}, i32 0, i32 1",
+                    ok_payload, inner_lty, inner_lty, inner_slot
+                )
+                .unwrap();
+                let ok_payload_ty = format!("{{ {} }}", llvm_type(&ok_ty));
+                let ok_cast = self.fresh("%tryokc");
+                writeln!(
+                    out,
+                    "  {} = bitcast [{} x i8]* {} to {}*",
+                    ok_cast, inner_len, ok_payload, ok_payload_ty
+                )
+                .unwrap();
+                let ok_agg = self.fresh("%tryokagg");
+                writeln!(
+                    out,
+                    "  {} = load {}, {}* {}",
+                    ok_agg, ok_payload_ty, ok_payload_ty, ok_cast
+                )
+                .unwrap();
+                let ok_value = self.fresh("%tryokv");
+                writeln!(
+                    out,
+                    "  {} = extractvalue {} {}, 0",
+                    ok_value, ok_payload_ty, ok_agg
+                )
+                .unwrap();
+                writeln!(out, "  br label %{}", merge_l).unwrap();
+                writeln!(out, "{}:", merge_l).unwrap();
+                let phi = self.fresh("%tryphi");
+                writeln!(
+                    out,
+                    "  {} = phi {} [ {}, %{} ]",
+                    phi,
+                    llvm_type(&ok_ty),
+                    ok_value,
+                    ok_l
+                )
+                .unwrap();
+                Ok(phi)
             }
             TypedExprKind::InjectOptional(inner) => {
                 let payload = self.emit_expr(inner, out)?;
