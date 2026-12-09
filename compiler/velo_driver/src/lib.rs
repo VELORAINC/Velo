@@ -1,0 +1,542 @@
+//! Compiler orchestration: manifests, phase order, diagnostics, and linking.
+//!
+//! The CLI is a thin wrapper over this crate. Editors and future tools should
+//! call `velo_driver` directly so they share the exact same pipeline.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use velo_diag::Diagnostic;
+use velo_span::Span;
+
+#[derive(Debug, Clone, Default)]
+pub struct CompileOptions {
+    pub require_main: bool,
+    pub with_prelude: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Compilation {
+    pub entry: PathBuf,
+    pub ir: String,
+    pub files: Vec<velo_resolve::LoadedFile>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Manifest {
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub entry: Option<String>,
+    pub dependencies: Vec<String>,
+}
+
+impl Manifest {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let src = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+        parse_manifest(&src)
+    }
+}
+
+fn parse_manifest(src: &str) -> Result<Manifest, String> {
+    let mut manifest = Manifest::default();
+    let mut section = String::new();
+    for (idx, raw) in src.lines().enumerate() {
+        let line = strip_comment(raw).trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!("velo.toml:{}: expected key = value", idx + 1));
+        };
+        let key = key.trim();
+        let value = parse_value(value.trim(), idx + 1)?;
+        match (section.as_str(), key) {
+            ("package", "name") => manifest.name = Some(value),
+            ("package", "version") => manifest.version = Some(value),
+            ("package", "entry") => manifest.entry = Some(value),
+            ("dependencies", name) => manifest.dependencies.push(format!("{name} = {value}")),
+            _ => {}
+        }
+    }
+    Ok(manifest)
+}
+
+fn strip_comment(line: &str) -> &str {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_string => escaped = true,
+            '"' => in_string = !in_string,
+            '#' if !in_string => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_value(value: &str, line: usize) -> Result<String, String> {
+    if let Some(rest) = value.strip_prefix('"') {
+        let end = rest.find('"').ok_or_else(|| format!("velo.toml:{line}: unterminated string"))?;
+        return Ok(rest[..end].to_string());
+    }
+    if value.starts_with('[') {
+        return Ok(value.to_string());
+    }
+    Ok(value.trim_matches('\'').to_string())
+}
+
+#[derive(Debug, Clone)]
+pub struct Package {
+    pub root: PathBuf,
+    pub entry: PathBuf,
+    pub name: String,
+    pub manifest: Option<Manifest>,
+}
+
+/// Resolve the entry file. With no input, read `velo.toml` (preferred) or the
+/// legacy `Package.vl` from the current directory.
+pub fn resolve_package(input: Option<&Path>) -> Result<Package, String> {
+    if let Some(input) = input {
+        if input.is_dir() {
+            return package_from_dir(input);
+        }
+        let root = input
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let name = input
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "main".into());
+        return Ok(Package {
+            root,
+            entry: input.to_path_buf(),
+            name,
+            manifest: None,
+        });
+    }
+    package_from_dir(Path::new("."))
+}
+
+fn package_from_dir(dir: &Path) -> Result<Package, String> {
+    let manifest_path = dir.join("velo.toml");
+    if manifest_path.is_file() {
+        let manifest = Manifest::load(&manifest_path)?;
+        let entry = manifest.entry.clone().unwrap_or_else(|| "main.vl".into());
+        let path = dir.join(entry);
+        if !path.is_file() {
+            return Err(format!("entry '{}' from velo.toml was not found", path.display()));
+        }
+        let name = manifest
+            .name
+            .clone()
+            .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().to_string());
+        return Ok(Package {
+            root: dir.to_path_buf(),
+            entry: path,
+            name,
+            manifest: Some(manifest),
+        });
+    }
+
+    let package = dir.join("Package.vl");
+    if !package.is_file() {
+        return Err("no input file and no velo.toml in the current directory".into());
+    }
+    let src = fs::read_to_string(&package).map_err(|e| format!("failed to read Package.vl: {e}"))?;
+    let tokens = velo_lexer::Lexer::new(&src)
+        .tokenize()
+        .map_err(|e| format!("Package.vl:{}:{}: {}", e.line, e.col, e.message))?;
+    let program = velo_parser::Parser::new(tokens)
+        .parse_program()
+        .map_err(|e| format!("Package.vl:{}:{}: {}", e.line, e.col, e.message))?;
+    let entry = program
+        .functions
+        .iter()
+        .find(|f| f.name == "package_entry")
+        .and_then(string_return)
+        .ok_or_else(|| "Package.vl must define package_entry() returning a String".to_string())?;
+    let path = dir.join(entry);
+    let name = program
+        .functions
+        .iter()
+        .find(|f| f.name == "package_name")
+        .and_then(string_return)
+        .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().to_string());
+    Ok(Package {
+        root: dir.to_path_buf(),
+        entry: path,
+        name,
+        manifest: None,
+    })
+}
+
+fn string_return(function: &velo_ast::Function) -> Option<String> {
+    for stmt in function.body.statements.iter().rev() {
+        if let velo_ast::Stmt::Return {
+            value: Some(velo_ast::Expr::String(value, _)),
+            ..
+        } = stmt
+        {
+            return Some(value.clone());
+        }
+    }
+    None
+}
+
+pub fn default_prelude() -> Option<PathBuf> {
+    if std::env::var_os("VELO_NO_PRELUDE").is_some() {
+        return None;
+    }
+    if let Some(stdlib) = std::env::var_os("VELO_STDLIB") {
+        let path = PathBuf::from(stdlib).join("prelude.vl");
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let mut candidates = vec![PathBuf::from("stdlib/prelude.vl")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("stdlib/prelude.vl"));
+            candidates.push(dir.join("../stdlib/prelude.vl"));
+            candidates.push(dir.join("../../stdlib/prelude.vl"));
+            candidates.push(dir.join("../../../stdlib/prelude.vl"));
+            candidates.push(dir.join("../../../../stdlib/prelude.vl"));
+            candidates.push(dir.join("../share/velo/stdlib/prelude.vl"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/share/velo/stdlib/prelude.vl"));
+    }
+    candidates.push(PathBuf::from("/usr/local/share/velo/stdlib/prelude.vl"));
+    candidates.push(PathBuf::from("/usr/share/velo/stdlib/prelude.vl"));
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+fn load_program(entry: &Path, with_prelude: bool) -> Result<velo_resolve::LoadedProgram, Vec<Diagnostic>> {
+    let prelude = if with_prelude { default_prelude() } else { None };
+    let options = velo_resolve::LoadOptions { prelude };
+    velo_resolve::load_with(entry, &options).map_err(|e| {
+        vec![Diagnostic::error(
+            e.path.display().to_string(),
+            e.code,
+            e.message,
+            Span::new(0, 0, e.line, e.col),
+        )]
+    })
+}
+
+/// Runs lexing, parsing, imports, and semantic analysis, then lowers to MIR and
+/// LLVM IR.
+pub fn compile(entry: &Path, options: &CompileOptions) -> Result<Compilation, Vec<Diagnostic>> {
+    let loaded = load_program(entry, options.with_prelude)?;
+    let mut analyzer = velo_sema::Analyzer::new();
+    let analyzed = if options.require_main {
+        analyzer.analyze(&loaded.program)
+    } else {
+        analyzer.analyze_library(&loaded.program)
+    };
+    let typed = analyzed.map_err(|e| {
+        vec![Diagnostic::error(
+            entry.display().to_string(),
+            e.code,
+            e.message,
+            Span::new(0, 0, e.line, e.col),
+        )]
+    })?;
+
+    let mir = velo_mir::MirProgram::lower(&typed);
+    let ir = velo_codegen_llvm::Codegen::new()
+        .generate(&mir)
+        .map_err(|e| {
+            vec![Diagnostic::error(
+                entry.display().to_string(),
+                "E9001",
+                e.to_string(),
+                Span::new(0, 0, 1, 1),
+            )]
+        })?;
+
+    Ok(Compilation {
+        entry: entry.to_path_buf(),
+        ir,
+        files: loaded.files,
+    })
+}
+
+/// Type-check without emitting code, collecting as many parser errors as the
+/// recovery strategy finds.
+pub fn check(entry: &Path) -> Vec<Diagnostic> {
+    let file = entry.display().to_string();
+    let src = match fs::read_to_string(entry) {
+        Ok(src) => src,
+        Err(e) => {
+            return vec![Diagnostic::error(
+                file,
+                "E0001",
+                format!("failed to read file: {e}"),
+                Span::default(),
+            )];
+        }
+    };
+    let tokens = match velo_lexer::Lexer::new(&src).tokenize() {
+        Ok(tokens) => tokens,
+        Err(e) => {
+            return vec![Diagnostic::error(
+                file,
+                "E1001",
+                e.message,
+                Span::new(0, 0, e.line, e.col),
+            )];
+        }
+    };
+    let (_, parse_errors) = velo_parser::Parser::new(tokens).parse_program_recover();
+    if !parse_errors.is_empty() {
+        return parse_errors
+            .into_iter()
+            .map(|e| Diagnostic::error(file.clone(), "E2001", e.message, Span::new(0, 0, e.line, e.col)))
+            .collect();
+    }
+    let loaded = match load_program(entry, true) {
+        Ok(loaded) => loaded,
+        Err(diagnostics) => return diagnostics,
+    };
+    let mut analyzer = velo_sema::Analyzer::new();
+    let typed = match analyzer.analyze(&loaded.program) {
+        Ok(typed) => typed,
+        Err(e) => {
+            return vec![Diagnostic::error(
+                file,
+                e.code,
+                e.message,
+                Span::new(0, 0, e.line, e.col),
+            )];
+        }
+    };
+    let mir = velo_mir::MirProgram::lower(&typed);
+    match velo_codegen_llvm::Codegen::new().generate(&mir) {
+        Ok(_) => Vec::new(),
+        Err(e) => vec![Diagnostic::error(
+            file,
+            "E9001",
+            e.to_string(),
+            Span::new(0, 0, 1, 1),
+        )],
+    }
+}
+
+/// Renders diagnostics as source snippets.
+pub fn render_diagnostics(diagnostics: &[Diagnostic], sources: &[velo_resolve::LoadedFile]) -> String {
+    let mut out = String::new();
+    for diagnostic in diagnostics {
+        let source = sources
+            .iter()
+            .find(|f| f.path.display().to_string() == diagnostic.file)
+            .map(|f| velo_span::SourceFile::new(0, f.path.clone(), f.source.clone()));
+        match source {
+            Some(source) => out.push_str(&diagnostic.render(&source)),
+            None => out.push_str(&diagnostic.to_string()),
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct BuildOutput {
+    pub path: PathBuf,
+    pub ir: Option<String>,
+}
+
+pub fn emit_ir(entry: &Path, out: &Path, options: &CompileOptions) -> Result<(), Vec<Diagnostic>> {
+    let compilation = compile(entry, options)?;
+    fs::write(out, &compilation.ir)
+        .map_err(|e| vec![Diagnostic::error(out.display().to_string(), "E0004", format!("failed to write IR: {e}"), Span::default())])
+}
+
+pub fn build_binary(ir: &str, out: &Path) -> Result<(), String> {
+    let tmp_dir = temp_dir();
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create temp dir: {e}"))?;
+    let ir_path = tmp_dir.join(format!("velo-{}.ll", std::process::id()));
+    fs::write(&ir_path, ir).map_err(|e| format!("failed to write temp IR: {e}"))?;
+
+    let (sources, includes) = find_runtime()?;
+    let mut cmd = Command::new("clang");
+    cmd.arg("-O0").arg("-Wno-override-module").arg(&ir_path);
+    for source in &sources {
+        cmd.arg(source);
+    }
+    for include in &includes {
+        cmd.arg("-I").arg(include);
+    }
+    cmd.arg("-o").arg(out);
+    let output = cmd.output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "clang not found; install clang to build Velo programs".to_string()
+        } else {
+            format!("failed to invoke clang: {e}")
+        }
+    })?;
+
+    let _ = fs::remove_file(&ir_path);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "clang failed while building '{}':\n{}",
+            out.display(),
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+pub fn build_library(ir: &str, out: &Path) -> Result<(), String> {
+    let tmp_dir = temp_dir();
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create temp dir: {e}"))?;
+    let ir_path = tmp_dir.join(format!("velo-lib-{}.ll", std::process::id()));
+    fs::write(&ir_path, ir).map_err(|e| format!("failed to write temp IR: {e}"))?;
+    let (sources, includes) = find_runtime()?;
+    let mut objects = Vec::new();
+
+    let mut cmd = Command::new("clang");
+    cmd.arg("-O0").arg("-Wno-override-module").arg("-c").arg(&ir_path);
+    for include in &includes {
+        cmd.arg("-I").arg(include);
+    }
+    let obj = tmp_dir.join(format!("velo-lib-{}.o", std::process::id()));
+    cmd.arg("-o").arg(&obj);
+    let status = cmd.status().map_err(|e| format!("failed to invoke clang: {e}"))?;
+    if !status.success() {
+        return Err("clang failed while compiling library IR".into());
+    }
+    objects.push(obj);
+
+    for (idx, source) in sources.iter().enumerate() {
+        let rt_obj = tmp_dir.join(format!("velo-rt-{}-{idx}.o", std::process::id()));
+        let mut cmd = Command::new("clang");
+        cmd.arg("-O0").arg("-c").arg(source).arg("-o").arg(&rt_obj);
+        for include in &includes {
+            cmd.arg("-I").arg(include);
+        }
+        let status = cmd.status().map_err(|e| format!("failed to invoke clang: {e}"))?;
+        if !status.success() {
+            return Err(format!("clang failed while compiling '{}'", source.display()));
+        }
+        objects.push(rt_obj);
+    }
+
+    let mut cmd = Command::new("ar");
+    cmd.arg("rcs").arg(out);
+    for object in &objects {
+        cmd.arg(object);
+    }
+    let status = cmd.status().map_err(|e| format!("failed to invoke ar: {e}"))?;
+    for path in std::iter::once(&ir_path).chain(objects.iter()) {
+        let _ = fs::remove_file(path);
+    }
+    if !status.success() {
+        return Err(format!("ar failed while creating '{}'", out.display()));
+    }
+    Ok(())
+}
+
+pub fn temp_dir() -> PathBuf {
+    std::env::temp_dir().join("velo")
+}
+
+/// Finds runtime C sources and include directories.
+///
+/// `VELO_RUNTIME` may point to a directory (`runtime/`) or to a single C file
+/// for backwards compatibility.
+pub fn find_runtime() -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    if let Some(value) = std::env::var_os("VELO_RUNTIME") {
+        let path = PathBuf::from(value);
+        return runtime_from_path(&path);
+    }
+
+    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("runtime")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("runtime"));
+            candidates.push(dir.join("../../runtime"));
+            candidates.push(dir.join("../../../runtime"));
+            candidates.push(dir.join("../share/velo/runtime"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/share/velo/runtime"));
+    }
+    candidates.push(PathBuf::from("/usr/local/share/velo/runtime"));
+    candidates.push(PathBuf::from("/usr/share/velo/runtime"));
+
+    for candidate in candidates {
+        if candidate.is_dir() || candidate.is_file() {
+            if let Ok(found) = runtime_from_path(&candidate) {
+                return Ok(found);
+            }
+        }
+    }
+    Err("could not find the Velo runtime; set VELO_RUNTIME or install the runtime".into())
+}
+
+fn runtime_from_path(path: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    if path.is_file() {
+        let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        let include = dir.join("include");
+        let includes = if include.is_dir() { vec![include] } else { Vec::new() };
+        return Ok((vec![path.to_path_buf()], includes));
+    }
+    if path.is_dir() {
+        let mut sources = Vec::new();
+        let src_dir = path.join("src");
+        if src_dir.is_dir() {
+            let mut entries: Vec<_> = fs::read_dir(&src_dir)
+                .map_err(|e| format!("failed to read '{}': {e}", src_dir.display()))?
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|p| p.extension().map(|e| e == "c").unwrap_or(false))
+                .collect();
+            entries.sort();
+            sources.extend(entries);
+        }
+        if sources.is_empty() {
+            let legacy = path.join("velo_runtime.c");
+            if legacy.is_file() {
+                sources.push(legacy);
+            }
+        }
+        if sources.is_empty() {
+            return Err(format!("no runtime C sources found in '{}'", path.display()));
+        }
+        let include = path.join("include");
+        let includes = if include.is_dir() { vec![include] } else { Vec::new() };
+        return Ok((sources, includes));
+    }
+    Err(format!("VELO_RUNTIME path does not exist: {}", path.display()))
+}
+
+/// Runs a compiled program and returns its exit code.
+pub fn run_binary(path: &Path) -> Result<i32, String> {
+    let status = Command::new(path)
+        .status()
+        .map_err(|e| format!("failed to run binary: {e}"))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+/// Everything discovered while loading a project, used by tests and tools.
+#[derive(Debug, Default)]
+pub struct ProjectIndex {
+    pub packages: HashSet<String>,
+}

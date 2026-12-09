@@ -46,30 +46,20 @@ else
 fi
 
 tar -xzf "$archive" -C "$tmp" || fail "invalid Velo archive"
-[ -f "$tmp/veloc" ] || fail "archive is missing the veloc compiler"
-[ -f "$tmp/runtime/velo_runtime.c" ] || fail "archive is missing the Velo runtime"
+[ -f "$tmp/velo" ] || fail "archive is missing the velo compiler"
+[ -d "$tmp/runtime/src" ] || fail "archive is missing the Velo runtime"
+[ -f "$tmp/runtime/include/velo_rt.h" ] || fail "archive is missing the runtime header"
+[ -f "$tmp/stdlib/prelude.vl" ] || fail "archive is missing the Velo standard library"
 
-mkdir -p "$INSTALL_DIR" "$DATA_DIR/runtime"
-install -m 755 "$tmp/veloc" "$INSTALL_DIR/veloc"
-install -m 644 "$tmp/runtime/velo_runtime.c" "$DATA_DIR/runtime/velo_runtime.c"
-if [ -f "$tmp/runtime/velo_runtime.h" ]; then
-    install -m 644 "$tmp/runtime/velo_runtime.h" "$DATA_DIR/runtime/velo_runtime.h"
-fi
-
-cat > "$INSTALL_DIR/run" <<EOF
-#!/usr/bin/env sh
-if [ -z "\${VELO_RUNTIME:-}" ]; then
-    VELO_RUNTIME="$DATA_DIR/runtime/velo_runtime.c"
-    export VELO_RUNTIME
-fi
-exec "$INSTALL_DIR/veloc" run "\$@"
-EOF
-chmod 755 "$INSTALL_DIR/run"
+mkdir -p "$INSTALL_DIR" "$DATA_DIR/runtime" "$DATA_DIR/stdlib"
+install -m 755 "$tmp/velo" "$INSTALL_DIR/velo"
+cp -R "$tmp/runtime/." "$DATA_DIR/runtime/"
+cp -R "$tmp/stdlib/." "$DATA_DIR/stdlib/"
 
 printf '\nVelo installed successfully.\n'
-printf '  compiler: %s\n' "$INSTALL_DIR/veloc"
-printf '  runner:   %s\n' "$INSTALL_DIR/run"
-printf '  runtime:  %s\n' "$DATA_DIR/runtime/velo_runtime.c"
+printf '  compiler: %s\n' "$INSTALL_DIR/velo"
+printf '  runtime:  %s\n' "$DATA_DIR/runtime"
+printf '  stdlib:   %s\n' "$DATA_DIR/stdlib"
 
 if ! command -v clang >/dev/null 2>&1; then
     printf '\nwarning: clang was not found. Velo uses clang to build programs.\n'

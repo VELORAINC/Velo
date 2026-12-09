@@ -1,12 +1,17 @@
 [workspace]
 members = [
-  "crates/velo_ast",
-  "crates/velo_lexer",
-  "crates/velo_parser",
-  "crates/velo_sema",
-  "crates/velo_ir",
-  "crates/velo_codegen",
-  "crates/velo_cli",
+  "compiler/velo_span",
+  "compiler/velo_diag",
+  "compiler/velo_lexer",
+  "compiler/velo_parser",
+  "compiler/velo_ast",
+  "compiler/velo_resolve",
+  "compiler/velo_sema",
+  "compiler/velo_hir",
+  "compiler/velo_mir",
+  "compiler/velo_codegen_llvm",
+  "compiler/velo_driver",
+  "compiler/velo_cli",
 ]
 resolver = "2"
 

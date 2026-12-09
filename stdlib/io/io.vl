@@ -1,0 +1,9 @@
+// Input/output helpers built on the `show` primitive.
+
+fn velo_print_label(label: String, value: Int) {
+    show("{label}: {value}");
+}
+
+fn velo_print_separator() {
+    show("----------");
+}

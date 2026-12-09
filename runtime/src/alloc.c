@@ -1,0 +1,140 @@
+/* Lists and ordered maps. Both share the same header layout. */
+#include "velo_rt.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void velo_list_init(velo_list* list) {
+    list->data = NULL;
+    list->len = 0;
+    list->cap = 0;
+    list->stride = 0;
+}
+
+void velo_list_append(velo_list* list, const void* value, int64_t stride) {
+    if (stride <= 0) {
+        return;
+    }
+    list->stride = stride;
+    if (list->len == list->cap) {
+        int64_t next = list->cap == 0 ? 4 : list->cap * 2;
+        void* data = realloc(list->data, (size_t)(next * stride));
+        if (data == NULL) {
+            velo_out_of_memory();
+        }
+        list->data = data;
+        list->cap = next;
+    }
+    memcpy((char*)list->data + list->len * stride, value, (size_t)stride);
+    list->len += 1;
+}
+
+void* velo_list_at(velo_list* list, int64_t index) {
+    if (index < 0 || index >= list->len) {
+        fprintf(stderr, "runtime error: index %lld out of range (length %lld)\n",
+                (long long)index, (long long)list->len);
+        exit(1);
+    }
+    return (char*)list->data + index * list->stride;
+}
+
+int64_t velo_list_len(velo_list* list) {
+    return list->len;
+}
+
+void velo_map_init(velo_map* map) {
+    velo_list_init(map);
+}
+
+static bool velo_key_eq(const void* a, const void* b, int64_t size, int32_t kind) {
+    switch (kind) {
+        case 1: { /* signed integer */
+            if (size == 1) { int8_t x, y; memcpy(&x, a, 1); memcpy(&y, b, 1); return x == y; }
+            if (size == 2) { int16_t x, y; memcpy(&x, a, 2); memcpy(&y, b, 2); return x == y; }
+            if (size == 4) { int32_t x, y; memcpy(&x, a, 4); memcpy(&y, b, 4); return x == y; }
+            int64_t x, y; memcpy(&x, a, 8); memcpy(&y, b, 8); return x == y;
+        }
+        case 2: { /* unsigned integer */
+            if (size == 1) { uint8_t x, y; memcpy(&x, a, 1); memcpy(&y, b, 1); return x == y; }
+            if (size == 2) { uint16_t x, y; memcpy(&x, a, 2); memcpy(&y, b, 2); return x == y; }
+            if (size == 4) { uint32_t x, y; memcpy(&x, a, 4); memcpy(&y, b, 4); return x == y; }
+            uint64_t x, y; memcpy(&x, a, 8); memcpy(&y, b, 8); return x == y;
+        }
+        case 3: { /* float */
+            float x, y; memcpy(&x, a, 4); memcpy(&y, b, 4); return x == y;
+        }
+        case 4: { /* double */
+            double x, y; memcpy(&x, a, 8); memcpy(&y, b, 8); return x == y;
+        }
+        case 5: { /* string */
+            velo_string x, y; memcpy(&x, a, sizeof(velo_string)); memcpy(&y, b, sizeof(velo_string));
+            return velo_string_eq(x, y);
+        }
+        case 6: { /* character */
+            uint32_t x, y; memcpy(&x, a, 4); memcpy(&y, b, 4); return x == y;
+        }
+        case 7: { /* bool */
+            bool x, y; memcpy(&x, a, 1); memcpy(&y, b, 1); return x == y;
+        }
+        default:
+            return memcmp(a, b, (size_t)size) == 0;
+    }
+}
+
+static void* velo_map_find(velo_map* map, const void* key, int64_t key_size, int64_t val_size,
+                           int32_t kind) {
+    int64_t stride = key_size + val_size;
+    for (int64_t i = 0; i < map->len; i++) {
+        void* entry = (char*)map->data + i * stride;
+        if (velo_key_eq(entry, key, key_size, kind)) {
+            return (char*)entry + key_size;
+        }
+    }
+    return NULL;
+}
+
+void velo_map_set(velo_map* map, const void* key, const void* value, int64_t key_size,
+                  int64_t val_size, int32_t kind) {
+    void* existing = velo_map_find(map, key, key_size, val_size, kind);
+    if (existing != NULL) {
+        memcpy(existing, value, (size_t)val_size);
+        return;
+    }
+    // Append key and value contiguously by growing through the list header.
+    if (map->len == map->cap) {
+        int64_t next = map->cap == 0 ? 4 : map->cap * 2;
+        void* data = realloc(map->data, (size_t)(next * (key_size + val_size)));
+        if (data == NULL) {
+            velo_out_of_memory();
+        }
+        map->data = data;
+        map->cap = next;
+    }
+    map->stride = key_size + val_size;
+    char* slot = (char*)map->data + map->len * (key_size + val_size);
+    memcpy(slot, key, (size_t)key_size);
+    memcpy(slot + key_size, value, (size_t)val_size);
+    map->len += 1;
+}
+
+void* velo_map_get(velo_map* map, const void* key, int64_t key_size, int64_t val_size,
+                   int32_t kind) {
+    return velo_map_find(map, key, key_size, val_size, kind);
+}
+
+void* velo_map_entry_key(velo_map* map, int64_t index) {
+    if (index < 0 || index >= map->len) {
+        return NULL;
+    }
+    return (char*)map->data + index * map->stride;
+}
+
+void* velo_map_entry_val(velo_map* map, int64_t index, int64_t key_size) {
+    char* key = (char*)velo_map_entry_key(map, index);
+    return key == NULL ? NULL : key + key_size;
+}
+
+int64_t velo_map_len(velo_map* map) {
+    return map->len;
+}

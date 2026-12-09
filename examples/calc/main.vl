@@ -1,0 +1,82 @@
+fn digit_value(ch: Char) => Int {
+    return Int(ch) - Int('0');
+}
+
+fn skip_spaces(chars: List[Char], pos: inout Int) {
+    while pos < count(chars) && chars[pos] == ' ' {
+        pos = pos + 1;
+    }
+}
+
+fn parse_number(chars: List[Char], pos: inout Int) => Int {
+    var value: Int = 0;
+    while pos < count(chars) && Int(chars[pos]) >= Int('0') && Int(chars[pos]) <= Int('9') {
+        value = value * 10 + digit_value(chars[pos]);
+        pos = pos + 1;
+    }
+    return value;
+}
+
+fn parse_factor(chars: List[Char], pos: inout Int) => Int {
+    skip_spaces(chars, &pos);
+    if pos < count(chars) && chars[pos] == '(' {
+        pos = pos + 1;
+        var value: Int = parse_expr(chars, &pos);
+        skip_spaces(chars, &pos);
+        if pos < count(chars) && chars[pos] == ')' {
+            pos = pos + 1;
+        }
+        return value;
+    }
+    return parse_number(chars, &pos);
+}
+
+fn parse_term(chars: List[Char], pos: inout Int) => Int {
+    var value: Int = parse_factor(chars, &pos);
+    skip_spaces(chars, &pos);
+    while pos < count(chars) {
+        if chars[pos] == '*' {
+            pos = pos + 1;
+            value = value * parse_factor(chars, &pos);
+        } else if chars[pos] == '/' {
+            pos = pos + 1;
+            value = value / parse_factor(chars, &pos);
+        } else {
+            break;
+        }
+        skip_spaces(chars, &pos);
+    }
+    return value;
+}
+
+fn parse_expr(chars: List[Char], pos: inout Int) => Int {
+    var value: Int = parse_term(chars, &pos);
+    skip_spaces(chars, &pos);
+    while pos < count(chars) {
+        if chars[pos] == '+' {
+            pos = pos + 1;
+            value = value + parse_term(chars, &pos);
+        } else if chars[pos] == '-' {
+            pos = pos + 1;
+            value = value - parse_term(chars, &pos);
+        } else {
+            break;
+        }
+        skip_spaces(chars, &pos);
+    }
+    return value;
+}
+
+fn evaluate(text: String) => Int {
+    var chars: List[Char] = [];
+    for ch in text {
+        append(chars, ch);
+    }
+    var pos: Int = 0;
+    return parse_expr(chars, &pos);
+}
+
+fn main() {
+    show(evaluate("2 + 3 * (4 - 1)"));
+    show(evaluate("10 / 2 + 7"));
+}

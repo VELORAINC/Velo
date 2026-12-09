@@ -1,0 +1,15 @@
+// String helpers that only depend on the core runtime.
+
+fn velo_repeat(text: String, times: Int) => String {
+    var out: String = "";
+    var i: Int = 0;
+    while i < times {
+        out = out + text;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn velo_join_2(a: String, b: String, separator: String) => String {
+    return a + separator + b;
+}

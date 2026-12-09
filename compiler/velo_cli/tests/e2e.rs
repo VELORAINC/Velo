@@ -1,0 +1,2657 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn velo() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_velo"))
+}
+
+fn runtime_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../runtime")
+        .canonicalize()
+        .expect("runtime path")
+}
+
+fn tmp_dir(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("velo-{name}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create tmp dir");
+    dir
+}
+
+fn write_vl(dir: &Path, name: &str, src: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, src).expect("write vl");
+    path
+}
+
+fn run_vl(file: &Path) -> std::process::Output {
+    Command::new(velo())
+        .arg("run")
+        .arg(file)
+        .env("VELO_RUNTIME", runtime_path())
+        .output()
+        .expect("run velo")
+}
+
+fn check_vl(file: &Path) -> std::process::Output {
+    Command::new(velo())
+        .arg("check")
+        .arg(file)
+        .env("VELO_RUNTIME", runtime_path())
+        .output()
+        .expect("check velo")
+}
+
+fn compile_error(file: &Path) -> String {
+    let out = check_vl(file);
+    assert!(!out.status.success());
+    String::from_utf8_lossy(&out.stderr).to_string()
+}
+
+#[test]
+fn runs_hello_example() {
+    let dir = tmp_dir("hello");
+    let file = write_vl(
+        &dir,
+        "hello.vl",
+        r#"
+fn main() {
+    const greeting: String = "Hello, Velo";
+    var x: Int = 10;
+    var y: Int = 20;
+
+    show(greeting);
+
+    if x < y {
+        y = y + x;
+        show(y);
+    }
+
+    while y > 0 {
+        y = y - 10;
+        show(y);
+    }
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Hello, Velo\n30\n20\n10\n0\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_bool_and_comparisons() {
+    let dir = tmp_dir("bool");
+    let file = write_vl(
+        &dir,
+        "bool.vl",
+        r#"
+fn main() {
+    var ok: Bool = true;
+    var n: Int = 3;
+
+    if ok {
+        show(n == 3);
+        show(n != 4);
+        show(n < 4);
+        show(n >= 3);
+    }
+
+    ok = !ok;
+    show(ok);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "true\ntrue\ntrue\ntrue\nfalse\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_const_assignment() {
+    let dir = tmp_dir("const");
+    let file = write_vl(
+        &dir,
+        "const.vl",
+        r#"
+fn main() {
+    const x: Int = 1;
+    x = 2;
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("cannot assign to const"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3004]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_type_mismatch() {
+    let dir = tmp_dir("type");
+    let file = write_vl(
+        &dir,
+        "type.vl",
+        r#"
+fn main() {
+    var x: Int = "hello";
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("type mismatch"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3003]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn main_can_return_exit_code() {
+    let dir = tmp_dir("exit");
+    let file = write_vl(
+        &dir,
+        "exit.vl",
+        r#"
+fn main() => Int {
+    return 7;
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn division_by_zero_aborts() {
+    let dir = tmp_dir("divzero");
+    let file = write_vl(
+        &dir,
+        "divzero.vl",
+        r#"
+fn main() {
+    var x: Int = 10 / 0;
+    show(x);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("division by zero"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_strings_and_escapes() {
+    let dir = tmp_dir("strings");
+    let file = write_vl(
+        &dir,
+        "strings.vl",
+        r#"
+fn main() {
+    show("a" == "a");
+    show("a" != "b");
+    show("line\nbreak");
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "true\ntrue\nline\nbreak\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_utf8_text() {
+    let dir = tmp_dir("utf8");
+    let file = write_vl(
+        &dir,
+        "utf8.vl",
+        r#"
+fn main() {
+    show("hola, ñandú 🚀");
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hola, ñandú 🚀\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_function_return_in_expression() {
+    let dir = tmp_dir("fnret");
+    let file = write_vl(
+        &dir,
+        "fnret.vl",
+        r#"
+fn add(a: Int, b: Int) => Int {
+    return a + b;
+}
+
+fn main() {
+    var x: Int = add(2, 3);
+    show(x);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "5\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_returns_in_all_branches() {
+    let dir = tmp_dir("branches");
+    let file = write_vl(
+        &dir,
+        "branches.vl",
+        r#"
+fn sign(n: Int) => Int {
+    if n < 0 {
+        return -1;
+    } else {
+        return 1;
+    }
+}
+
+fn main() {
+    show(sign(-4));
+    show(sign(9));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "-1\n1\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_else_if() {
+    let dir = tmp_dir("elseif");
+    let file = write_vl(
+        &dir,
+        "elseif.vl",
+        r#"
+fn main() {
+    var n: Int = 2;
+
+    if n == 1 {
+        show(1);
+    } else if n == 2 {
+        show(2);
+    } else {
+        show(3);
+    }
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "2\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_out_of_scope_variable() {
+    let dir = tmp_dir("scope");
+    let file = write_vl(
+        &dir,
+        "scope.vl",
+        r#"
+fn main() {
+    if true {
+        var hidden: Int = 1;
+        show(hidden);
+    }
+    show(hidden);
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("undefined variable 'hidden'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3002]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_shadowing() {
+    let dir = tmp_dir("shadow");
+    let file = write_vl(
+        &dir,
+        "shadow.vl",
+        r#"
+fn main() {
+    var x: Int = 1;
+    if true {
+        var x: Int = 2;
+        show(x);
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("duplicate declaration 'x'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3008]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_missing_return() {
+    let dir = tmp_dir("missingret");
+    let file = write_vl(
+        &dir,
+        "missingret.vl",
+        r#"
+fn value() => Int {
+    var x: Int = 1;
+}
+
+fn main() {
+    show(value());
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("must return a value"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3009]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_integer_overflow_literal() {
+    let dir = tmp_dir("overflow");
+    let file = write_vl(
+        &dir,
+        "overflow.vl",
+        r#"
+fn main() {
+    var x: Int = 999999999999999999999999999;
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("out of range"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E2001]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_missing_semicolon() {
+    let dir = tmp_dir("semicolon");
+    let file = write_vl(
+        &dir,
+        "semicolon.vl",
+        r#"
+fn main() {
+    var x: Int = 1
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("expected ';'"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E2001]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_old_arrow_syntax() {
+    let dir = tmp_dir("arrow");
+    let file = write_vl(
+        &dir,
+        "arrow.vl",
+        r#"
+fn value() -> Int {
+    return 1;
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("use '=>' instead of '->'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E1001]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_comments_and_precedence() {
+    let dir = tmp_dir("precedence");
+    let file = write_vl(
+        &dir,
+        "precedence.vl",
+        r#"
+// arithmetic and comparison precedence
+fn main() {
+    var x: Int = 2 + 3 * 4;
+    show(x);
+    show((2 + 3) * 4);
+    if 1 + 1 == 2 {
+        show("ok");
+    }
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "14\n20\nok\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_optionals_end_to_end() {
+    let dir = tmp_dir("optionals");
+    let file = write_vl(
+        &dir,
+        "optionals.vl",
+        r#"
+fn find(ok: Bool) => Int? {
+    if ok {
+        return 42;
+    }
+    return nil;
+}
+
+fn main() {
+    const a: Int? = find(true);
+    const b: Int? = find(false);
+    show(a);
+    show(b);
+    show(a!);
+    show(a ?? 0);
+    show(b ?? 7);
+    show(a == nil);
+    show(b == nil);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "42\nnil\n42\n42\n7\nfalse\ntrue\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_optional_binding_and_string_optionals() {
+    let dir = tmp_dir("iflet");
+    let file = write_vl(
+        &dir,
+        "iflet.vl",
+        r#"
+fn maybe(ok: Bool) => String? {
+    if ok {
+        return "value";
+    }
+    return nil;
+}
+
+fn main() {
+    const a: String? = maybe(true);
+    const b: String? = maybe(false);
+
+    if const x = a {
+        show(x);
+    } else {
+        show("none");
+    }
+
+    if const y = b {
+        show(y);
+    } else {
+        show("none");
+    }
+
+    show(a == b);
+    show(a ?? "fallback");
+    show(b ?? "fallback");
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "value\nnone\nfalse\nvalue\nfallback\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn force_unwrap_nil_aborts() {
+    let dir = tmp_dir("unwrap-nil");
+    let file = write_vl(
+        &dir,
+        "unwrap.vl",
+        r#"
+fn main() {
+    const x: Int? = nil;
+    show(x!);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unexpectedly found nil"),
+        "stderr: {stderr}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_local_type_inference() {
+    let dir = tmp_dir("inference");
+    let file = write_vl(
+        &dir,
+        "inference.vl",
+        r#"
+fn add(a: Int, b: Int) => Int {
+    return a + b;
+}
+
+fn main() {
+    var x = 10;
+    const s = "hello";
+    var ok = true;
+    const y = add(x, 32);
+
+    show(s);
+    show(ok);
+    show(y);
+    x = x + 1;
+    show(x);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello\ntrue\n42\n11\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_nil_without_annotation() {
+    let dir = tmp_dir("nil-infer");
+    let file = write_vl(
+        &dir,
+        "nil.vl",
+        r#"
+fn main() {
+    var x = nil;
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("cannot infer the type of 'nil'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3010]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_double_and_float() {
+    let dir = tmp_dir("floats");
+    let file = write_vl(
+        &dir,
+        "floats.vl",
+        r#"
+fn half(x: Double) => Double {
+    return x / 2.0;
+}
+
+fn main() {
+    var a: Double = 1.5;
+    const b = 2.25;
+    var f: Float = 1.5;
+
+    show(a);
+    show(b);
+    show(f);
+    show(a + b);
+    show(half(5.0));
+    show(a < b);
+    show(a == 1.5);
+    show(-a);
+
+    var o: Double? = nil;
+    show(o);
+    o = 2.5;
+    show(o);
+    show(o!);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "1.5\n2.25\n1.5\n3.75\n2.5\ntrue\ntrue\n-1.5\nnil\n2.5\n2.5\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_mixed_numeric_variables() {
+    let dir = tmp_dir("mixed-numeric");
+    let file = write_vl(
+        &dir,
+        "mixed.vl",
+        r#"
+fn main() {
+    var i: Int = 1;
+    var d: Double = 1.0;
+    show(i + d);
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("type mismatch"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3003]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_for_in_ranges_and_loop_control() {
+    let dir = tmp_dir("for-in");
+    let file = write_vl(
+        &dir,
+        "for.vl",
+        r#"
+fn main() {
+    var sum = 0;
+    for i in 0..<5 {
+        sum = sum + i;
+    }
+    show(sum);
+
+    for i in 1...3 {
+        show(i);
+    }
+
+    for i in 0..<10 {
+        if i == 2 {
+            continue;
+        }
+        if i == 5 {
+            break;
+        }
+        show(i);
+    }
+
+    const r = 2..<4;
+    for i in r {
+        show(i * 10);
+    }
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "10\n1\n2\n3\n0\n1\n3\n4\n20\n30\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_break_outside_loop() {
+    let dir = tmp_dir("break-outside");
+    let file = write_vl(
+        &dir,
+        "break.vl",
+        r#"
+fn main() {
+    break;
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("'break' outside of a loop"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3016]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_for_in_over_non_range() {
+    let dir = tmp_dir("for-non-range");
+    let file = write_vl(
+        &dir,
+        "for.vl",
+        r#"
+fn main() {
+    for i in 5 {
+        show(i);
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("requires a range of Int"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3015]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_match_and_repeat_while() {
+    let dir = tmp_dir("match");
+    let file = write_vl(
+        &dir,
+        "match.vl",
+        r#"
+fn classify(n: Int) => String {
+    match n {
+        when 0: return "cero";
+        when 1...5: return "bajo";
+        when 6..<10: return "medio";
+        when _: return "alto";
+    }
+}
+
+fn main() {
+    show(classify(0));
+    show(classify(3));
+    show(classify(7));
+    show(classify(42));
+
+    var flag = true;
+    match flag {
+        when true: show("si");
+        when false: show("no");
+    }
+
+    var total = 0;
+    repeat {
+        total = total + 1;
+        show("rep {total}");
+    } while total < 2;
+
+    var pair = (2, "dos");
+    match pair {
+        when (1, "uno"): show("uno");
+        when (2, "dos"): show("dos");
+        default: show("otro");
+    }
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "cero\nbajo\nmedio\nalto\nsi\nrep 1\nrep 2\ndos\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_labeled_break_and_continue() {
+    let dir = tmp_dir("labels");
+    let file = write_vl(
+        &dir,
+        "labels.vl",
+        r#"
+fn main() {
+    var visited = 0;
+    outer: for i in 0..<4 {
+        for j in 0..<4 {
+            if j == 2 {
+                continue outer;
+            }
+            if i == 3 {
+                break outer;
+            }
+            visited = visited + 1;
+        }
+    }
+    show(visited);
+
+    var stopped = false;
+    tag: while true {
+        break tag;
+    }
+    show(stopped);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "6\nfalse\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_map_iteration() {
+    let dir = tmp_dir("map-iteration");
+    let file = write_vl(
+        &dir,
+        "map.vl",
+        r#"
+fn main() {
+    var ages: Map[String, Int] = ["ana": 30, "luis": 25];
+    var total = 0;
+    for (name, age) in ages {
+        total = total + age;
+        show("{name}:{age}");
+    }
+    show(total);
+
+    for entry in ages {
+        show("{entry.0}={entry.1}");
+    }
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "ana:30\nluis:25\n55\nana=30\nluis=25\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_string_iteration() {
+    let dir = tmp_dir("string-iteration");
+    let file = write_vl(
+        &dir,
+        "string.vl",
+        r#"
+fn main() {
+    var out = "";
+    for c in "hola" {
+        out = out + String(c);
+    }
+    show(out);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hola\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_string_iteration_with_two_bindings() {
+    let dir = tmp_dir("string-bindings");
+    let file = write_vl(
+        &dir,
+        "string.vl",
+        r#"
+fn main() {
+    for (a, b) in "hola" {
+        show(a);
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("a String loop binds exactly one Character"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3015]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_map_iteration_with_three_bindings() {
+    let dir = tmp_dir("map-bindings");
+    let file = write_vl(
+        &dir,
+        "map.vl",
+        r#"
+fn main() {
+    var ages: Map[String, Int] = ["ana": 30];
+    for (a, b, c) in ages {
+        show(a);
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("binds either one tuple or two variables"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3015]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_non_exhaustive_match() {
+    let dir = tmp_dir("match-exhaustive");
+    let file = write_vl(
+        &dir,
+        "match.vl",
+        r#"
+fn main() {
+    var x = 4;
+    match x {
+        when 1: show("uno");
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("is not exhaustive"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3027]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_fallthrough_in_last_match_arm() {
+    let dir = tmp_dir("fallthrough-last");
+    let file = write_vl(
+        &dir,
+        "match.vl",
+        r#"
+fn main() {
+    var x = 1;
+    match x {
+        when 1: show("uno"); fallthrough;
+        default: show("fin"); fallthrough;
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("'fallthrough' cannot appear in the last match arm"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3025]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_unknown_loop_label() {
+    let dir = tmp_dir("label-unknown");
+    let file = write_vl(
+        &dir,
+        "labels.vl",
+        r#"
+fn main() {
+    outer: while true {
+        break missing;
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("no enclosing loop or match labeled 'missing'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3016]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_continue_to_match_label() {
+    let dir = tmp_dir("continue-match");
+    let file = write_vl(
+        &dir,
+        "labels.vl",
+        r#"
+fn main() {
+    var x = 1;
+    tag: match x {
+        when 1: continue tag;
+        default: show("otro");
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("'continue' target 'tag' is not a loop"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3016]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_function_parameters() {
+    let dir = tmp_dir("function-params");
+    let file = write_vl(
+        &dir,
+        "functions.vl",
+        r#"
+fn saludar(a nombre: String) => String {
+    return "Hola, " + nombre;
+}
+
+fn con_default(a: Int, b: Int = 10) => Int {
+    return a + b;
+}
+
+fn promedio(xs: Int...) => Double {
+    var total = 0;
+    for x in xs {
+        total = total + x;
+    }
+    return Double(total) / Double(count(xs));
+}
+
+fn incrementar(x: inout Int) {
+    x = x + 1;
+}
+
+fn main() {
+    show(saludar(a: "Ana"));
+    show(con_default(5));
+    show(con_default(a: 5, b: 7));
+    show(promedio(1, 2, 3));
+    var n = 10;
+    incrementar(&n);
+    show(n);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Hola, Ana\n15\n12\n2.0\n11\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_function_values_and_closures() {
+    let dir = tmp_dir("closures");
+    let file = write_vl(
+        &dir,
+        "closures.vl",
+        r#"
+fn doble(x: Int) => Int {
+    return x * 2;
+}
+
+fn aplicar(x: Int, f: (Int) => Int) => Int {
+    return f(x);
+}
+
+fn make_adder(n: Int) => (Int) => Int {
+    return { (x: Int) => x + n };
+}
+
+fn main() {
+    var f: (Int) => Int = doble;
+    show(f(21));
+    show(aplicar(x: 5, f: doble));
+    show(aplicar(x: 5) { (v: Int) => v + 10 });
+
+    var base = 100;
+    var sumar_base: (Int) => Int = { (x: Int) => x + base };
+    base = 1;
+    show(sumar_base(5));
+
+    var contador = 0;
+    var inc: () => Void = { () => contador = contador + 1; };
+    inc();
+    inc();
+    show(contador);
+
+    fn triple(x: Int) => Int {
+        return x * 3;
+    }
+    show(triple(4));
+
+    var add7 = make_adder(7);
+    show(add7(8));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "42\n10\n15\n6\n2\n12\n15\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_missing_argument_label() {
+    let dir = tmp_dir("missing-label");
+    let file = write_vl(
+        &dir,
+        "labels.vl",
+        r#"
+fn saludar(a nombre: String) => String {
+    return nombre;
+}
+
+fn main() {
+    show(saludar("Ana"));
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("missing argument label 'a:'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3007]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_inout_on_const() {
+    let dir = tmp_dir("inout-const");
+    let file = write_vl(
+        &dir,
+        "inout.vl",
+        r#"
+fn incrementar(x: inout Int) {
+    x = x + 1;
+}
+
+fn main() {
+    const n = 1;
+    incrementar(&n);
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("cannot pass const 'n' as 'inout'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3004]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_unknown_closure_capture() {
+    let dir = tmp_dir("closure-capture");
+    let file = write_vl(
+        &dir,
+        "capture.vl",
+        r#"
+fn main() {
+    var f: (Int) => Int = { [missing] (x: Int) => x + 1 };
+    show(f(1));
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("cannot capture unknown variable 'missing'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3002]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_local_imports() {
+    let dir = tmp_dir("imports");
+    write_vl(
+        &dir,
+        "util.vl",
+        r#"
+fn doble(x: Int) => Int {
+    return x * 2;
+}
+"#,
+    );
+    let file = write_vl(
+        &dir,
+        "main.vl",
+        r#"
+import "util.vl";
+
+fn main() {
+    show(doble(21));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_circular_imports() {
+    let dir = tmp_dir("import-cycle");
+    write_vl(
+        &dir,
+        "a.vl",
+        r#"
+import "b.vl";
+fn a() => Int { return 1; }
+"#,
+    );
+    write_vl(
+        &dir,
+        "b.vl",
+        r#"
+import "a.vl";
+fn b() => Int { return 2; }
+"#,
+    );
+    let file = write_vl(
+        &dir,
+        "main.vl",
+        r#"
+import "a.vl";
+fn main() { show(a()); }
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("circular import"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_logical_operators_and_short_circuit() {
+    let dir = tmp_dir("logical");
+    let file = write_vl(
+        &dir,
+        "logical.vl",
+        r#"
+fn has(m: Map[String, Int], k: String) => Bool {
+    return m[k] != nil;
+}
+
+fn main() {
+    show(true && false);
+    show(true || false);
+    show(1 < 2 && 3 < 4);
+
+    var x: Int? = nil;
+    if x != nil && x! > 0 {
+        show("positivo");
+    } else {
+        show("sin valor");
+    }
+
+    var m: Map[String, Int] = ["a": 3];
+    show(has(m, "a"));
+    show(has(m, "b"));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "false\ntrue\ntrue\nsin valor\ntrue\nfalse\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_main_as_value() {
+    let dir = tmp_dir("main-value");
+    let file = write_vl(
+        &dir,
+        "main.vl",
+        r#"
+fn main() {
+    var f: () => Void = main;
+    f();
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("'main' is the entry point and cannot be used as a value"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3007]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_arithmetic_precedence_conversions_and_recursion() {
+    let dir = tmp_dir("basics");
+    let file = write_vl(
+        &dir,
+        "basics.vl",
+        r#"
+fn fact(n: Int) => Int {
+    if n <= 1 {
+        return 1;
+    }
+    return n * fact(n - 1);
+}
+
+fn main() {
+    show(2 + 3 * 4);
+    show((2 + 3) * 4);
+    show(10 % 3);
+    show(Int8(127) +% Int8(1));
+    show(Int(3.9));
+    show(Double(7) / 2.0);
+    show(fact(5));
+
+    var c: Char = 'A';
+    show(c);
+    show(Char(66));
+    show(Int(c));
+    show(String(c));
+
+    var name = "Velo";
+    show("Hola, {name}! {1 + 2}");
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "14\n20\n1\n-128\n3\n3.5\n120\nA\nB\n65\nA\nHola, Velo! 3\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_structs_and_value_semantics() {
+    let dir = tmp_dir("structs");
+    let file = write_vl(
+        &dir,
+        "structs.vl",
+        r#"
+struct Point {
+    var x: Int;
+    var y: Int;
+
+    fn sum(a other: Point) => Point {
+        return Point(x: x + other.x, y: y + other.y);
+    }
+
+    mutating fn move(dx: Int) {
+        x = x + dx;
+    }
+}
+
+fn main() {
+    var p = Point(x: 1, y: 2);
+    var q = p;
+    q.move(dx: 5);
+    show(p.x);
+    show(q.x);
+
+    var r = p.sum(a: q);
+    show(r.x);
+    show(r.y);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n6\n7\n4\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_struct_init_methods_and_captured_self() {
+    let dir = tmp_dir("struct-init");
+    let file = write_vl(
+        &dir,
+        "structs.vl",
+        r#"
+struct Counter {
+    var value: Int;
+
+    init(start: Int = 0) {
+        self.value = start;
+    }
+
+    fn get() => Int {
+        return value;
+    }
+
+    mutating fn add(n: Int) {
+        value = value + n;
+    }
+
+    mutating fn bumper() => () => Void {
+        return { () => value = value + 1; };
+    }
+}
+
+fn main() {
+    var c = Counter(start: 5);
+    c.add(n: 2);
+    var bump = c.bumper();
+    bump();
+    bump();
+    show(c.get());
+
+    var d = Counter();
+    show(d.get());
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "9\n0\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_non_mutating_field_assignment() {
+    let dir = tmp_dir("struct-mutating");
+    let file = write_vl(
+        &dir,
+        "structs.vl",
+        r#"
+struct P {
+    var x: Int;
+    fn bad() => Int {
+        x = 3;
+        return x;
+    }
+}
+
+fn main() {
+    var p = P(x: 1);
+    show(p.bad());
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("cannot mutate field 'x' from a non-mutating method"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3029]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_unknown_struct_field() {
+    let dir = tmp_dir("struct-field");
+    let file = write_vl(
+        &dir,
+        "structs.vl",
+        r#"
+struct P {
+    var x: Int;
+}
+
+fn main() {
+    var p = P(x: 1);
+    show(p.y);
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("struct 'P' has no field 'y'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3028]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_list_and_map_mutation() {
+    let dir = tmp_dir("collections-mutation");
+    let file = write_vl(
+        &dir,
+        "collections.vl",
+        r#"
+fn main() {
+    var xs: List[Int] = [1, 2];
+    append(xs, 3);
+    xs[0] = 9;
+    show(xs);
+    show(count(xs));
+
+    var m: Map[String, Int] = ["a": 1];
+    m["a"] = 2;
+    m["b"] = 3;
+    show(count(m));
+    show(m["b"]!);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "[9, 2, 3]\n3\n2\n3\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_tuple_patterns_and_nested_closures() {
+    let dir = tmp_dir("tuples-closures");
+    let file = write_vl(
+        &dir,
+        "patterns.vl",
+        r#"
+fn classify(pair: (Int, Int)) => String {
+    match pair {
+        when (0, _): return "eje-y";
+        when (_, 0): return "eje-x";
+        when _: return "otro";
+    }
+}
+
+fn main() {
+    show(classify(pair: (0, 5)));
+    show(classify(pair: (5, 0)));
+    show(classify(pair: (5, 5)));
+
+    var a = 1;
+    var make = { (x: Int) => { (y: Int) => x + y + a } };
+    var add2 = make(2);
+    show(add2(3));
+    a = 10;
+    show(add2(3));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "eje-y\neje-x\notro\n6\n15\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_imported_structs() {
+    let dir = tmp_dir("struct-import");
+    write_vl(
+        &dir,
+        "point.vl",
+        r#"
+struct Point {
+    var x: Int;
+    var y: Int;
+    fn sum(a other: Point) => Point {
+        return Point(x: x + other.x, y: y + other.y);
+    }
+}
+"#,
+    );
+    let file = write_vl(
+        &dir,
+        "main.vl",
+        r#"
+import "point.vl";
+
+fn main() {
+    var p = Point(x: 1, y: 2);
+    var q = Point(x: 3, y: 4);
+    var r = p.sum(a: q);
+    show(r.x);
+    show(r.y);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "4\n6\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_method_defaults_and_variadics() {
+    let dir = tmp_dir("method-variadic");
+    let file = write_vl(
+        &dir,
+        "methods.vl",
+        r#"
+struct Math {
+    fn sum(base: Int, xs: Int...) => Int {
+        var total = base;
+        for x in xs {
+            total = total + x;
+        }
+        return total;
+    }
+}
+
+fn main() {
+    var m = Math();
+    show(m.sum(base: 10, 1, 2, 3));
+    show(m.sum(base: 5));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "16\n5\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_duplicate_function() {
+    let dir = tmp_dir("duplicate-function");
+    let file = write_vl(
+        &dir,
+        "duplicate.vl",
+        r#"
+fn f() => Int { return 1; }
+fn f() => Int { return 2; }
+
+fn main() {
+    show(f());
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("duplicate declaration 'f'"),
+        "stderr: {stderr}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_enums_and_associated_values() {
+    let dir = tmp_dir("enums");
+    let file = write_vl(
+        &dir,
+        "enums.vl",
+        r#"
+enum Token {
+    case number(Int);
+    case word(String);
+    case end;
+
+    fn label() => String {
+        match self {
+            when Token.number(n): return "num {n}";
+            when Token.word(w): return "word {w}";
+            when Token.end: return "end";
+        }
+    }
+}
+
+fn main() {
+    var tokens: List[Token] = [Token.number(7), Token.word("hola"), Token.end];
+    for token in tokens {
+        show(token);
+        show(token.label());
+    }
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "number\nnum 7\nword\nword hola\nend\nend\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_class_inheritance_and_dynamic_dispatch() {
+    let dir = tmp_dir("classes");
+    let file = write_vl(
+        &dir,
+        "classes.vl",
+        r#"
+class A {
+    var x: Int;
+    init(x: Int) { self.x = x; }
+    fn value() => Int { return x; }
+    fn label() => String { return "A"; }
+}
+
+class B: A {
+    var y: Int;
+    init(x: Int, y: Int) {
+        super.init(x: x);
+        self.y = y;
+    }
+    override fn value() => Int { return x + y; }
+    override fn label() => String { return super.label() + "B"; }
+}
+
+fn main() {
+    var a: A = B(x: 1, y: 2);
+    show(a.value());
+    show(a.label());
+    show(a.x);
+    var b = a as! B;
+    show(b.y);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "3\nAB\n1\n2\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_casting_and_optional_chaining() {
+    let dir = tmp_dir("casting");
+    let file = write_vl(
+        &dir,
+        "casting.vl",
+        r#"
+class A {
+    var name: String;
+    init(name: String) { self.name = name; }
+    fn hello() => String { return "hola " + name; }
+}
+
+class B: A {
+}
+
+fn main() {
+    var a: A? = B(name: "Velo");
+    show(a?.name);
+    show(a?.hello());
+    show(a is B);
+    show(a is A);
+
+    var none: A? = nil;
+    show(none?.hello());
+    show(none is B);
+
+    var b = a as? B;
+    show(b != nil);
+    var c = a!;
+    show(c.name);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Velo\nhola Velo\ntrue\ntrue\nnil\nfalse\ntrue\nVelo\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_missing_override() {
+    let dir = tmp_dir("missing-override");
+    let file = write_vl(
+        &dir,
+        "override.vl",
+        r#"
+class A {
+    fn value() => Int { return 1; }
+}
+class B: A {
+    fn value() => Int { return 2; }
+}
+fn main() {
+    show(B().value());
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("add 'override'"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3031]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_non_exhaustive_enum_match() {
+    let dir = tmp_dir("enum-exhaustive");
+    let file = write_vl(
+        &dir,
+        "enums.vl",
+        r#"
+enum Color {
+    case red;
+    case blue;
+}
+fn main() {
+    var c = Color.red;
+    match c {
+        when Color.red: show("rojo");
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(stderr.contains("is not exhaustive"), "stderr: {stderr}");
+    assert!(stderr.contains("error[E3027]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_generic_functions_and_types() {
+    let dir = tmp_dir("generics");
+    let file = write_vl(
+        &dir,
+        "generics.vl",
+        r#"
+struct Box<T> {
+    var value: T;
+    init(value: T) { self.value = value; }
+    fn get() => T { return value; }
+}
+
+enum Maybe<T> {
+    case none;
+    case some(T);
+    fn is_some() => Bool {
+        match self {
+            when Maybe.some(_): return true;
+            when Maybe.none: return false;
+        }
+    }
+}
+
+class Holder<T> {
+    var value: T;
+    init(value: T) { self.value = value; }
+    fn get() => T { return value; }
+}
+
+fn identity<T>(x: T) => T { return x; }
+
+fn main() {
+    var b = Box<Int>(value: 5);
+    show(b.get());
+    var h = Holder<String>(value: "hola");
+    show(h.get());
+    var m: Maybe<Int> = Maybe.some(7);
+    show(m.is_some());
+    match m {
+        when Maybe.some(n): show(n);
+        when Maybe.none: show("nada");
+    }
+    show(identity("x"));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "5\nhola\ntrue\n7\nx\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_protocols_and_dynamic_dispatch() {
+    let dir = tmp_dir("protocols");
+    let file = write_vl(
+        &dir,
+        "protocols.vl",
+        r#"
+protocol Shape {
+    var name: String { get };
+    fn area() => Double;
+}
+
+struct Circle: Shape {
+    var name: String;
+    var r: Double;
+    init(name: String, r: Double) { self.name = name; self.r = r; }
+    fn area() => Double { return 3.0 * r * r; }
+}
+
+struct Square: Shape {
+    var name: String;
+    var side: Double;
+    init(name: String, side: Double) { self.name = name; self.side = side; }
+    fn area() => Double { return side * side; }
+}
+
+fn main() {
+    var shapes: List[Shape] = [
+        Circle(name: "c", r: 2.0),
+        Square(name: "s", side: 3.0),
+    ];
+    for shape in shapes {
+        show(shape.name);
+        show(shape.area());
+    }
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "c\n12.0\ns\n9.0\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_protocol_constraints_and_associated_types() {
+    let dir = tmp_dir("assoc");
+    let file = write_vl(
+        &dir,
+        "associated.vl",
+        r#"
+protocol Container {
+    associatedtype Item;
+    fn first() => Item;
+}
+
+struct Box: Container {
+    var value: Int;
+    init(value: Int) { self.value = value; }
+    fn first() => Int { return value; }
+}
+
+fn show_first<C: Container>(c: C) {
+    show(c.first());
+}
+
+fn main() {
+    show_first(Box(value: 9));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "9\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_extensions_with_conformance() {
+    let dir = tmp_dir("extensions");
+    let file = write_vl(
+        &dir,
+        "extensions.vl",
+        r#"
+protocol Doubler {
+    fn doubled() => Int;
+}
+
+struct Number {
+    var value: Int;
+    init(value: Int) { self.value = value; }
+}
+
+extension Number: Doubler {
+    fn doubled() => Int { return value * 2; }
+}
+
+extension Number {
+    fn tripled() => Int { return value * 3; }
+}
+
+fn main() {
+    var n = Number(value: 4);
+    show(n.doubled());
+    show(n.tripled());
+    var d: Doubler = n;
+    show(d.doubled());
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "8\n12\n8\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_missing_protocol_requirement() {
+    let dir = tmp_dir("protocol-missing");
+    let file = write_vl(
+        &dir,
+        "protocol.vl",
+        r#"
+protocol P {
+    fn value() => Int;
+}
+struct S: P {
+}
+fn main() {
+    var s = S();
+    show(1);
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("does not satisfy protocol 'P': missing method 'value'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3036]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_non_conforming_generic_constraint() {
+    let dir = tmp_dir("generic-constraint");
+    let file = write_vl(
+        &dir,
+        "constraint.vl",
+        r#"
+protocol P {
+    fn value() => Int;
+}
+struct S {
+    var x: Int;
+    init(x: Int) { self.x = x; }
+}
+fn use_p<T: P>(x: T) => Int { return x.value(); }
+fn main() {
+    show(use_p(S(x: 1)));
+}
+"#,
+    );
+    let stderr = compile_error(&file);
+    assert!(
+        stderr.contains("does not conform to 'P'"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("error[E3037]"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_generic_type_conformance() {
+    let dir = tmp_dir("generic-conformance");
+    let file = write_vl(
+        &dir,
+        "generic.vl",
+        r#"
+protocol P {
+    var name: String { get set };
+    fn value() => Int;
+}
+
+struct Box<T>: P {
+    var name: String;
+    var v: T;
+    init(name: String, v: T) {
+        self.name = name;
+        self.v = v;
+    }
+    fn value() => Int { return 1; }
+}
+
+fn main() {
+    var b = Box<Int>(name: "b", v: 3);
+    var p: P = b;
+    show(p.name);
+    p.name = "x";
+    show(p.name);
+    show(p.value());
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "b\nx\n1\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_extern_functions() {
+    let dir = tmp_dir("ffi");
+    let file = write_vl(
+        &dir,
+        "ffi.vl",
+        r#"
+extern fn labs(x: Int) => Int;
+
+fn main() {
+    show(labs(-42));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn builds_c_export_library() {
+    let dir = tmp_dir("ffi-lib");
+    let file = write_vl(
+        &dir,
+        "lib.vl",
+        r#"
+@c_export
+fn velo_sum(a: Int, b: Int) => Int {
+    return a + b;
+}
+"#,
+    );
+    let archive = dir.join("libvelo.a");
+    let out = Command::new(velo())
+        .arg("build")
+        .arg("--lib")
+        .arg(&file)
+        .arg("-o")
+        .arg(&archive)
+        .env("VELO_RUNTIME", runtime_path())
+        .output()
+        .expect("build library");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(archive.is_file());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_json_reports_diagnostics() {
+    let dir = tmp_dir("json-diag");
+    let file = write_vl(
+        &dir,
+        "bad.vl",
+        r#"
+fn main() {
+    var x: Int = "hola";
+}
+"#,
+    );
+    let out = Command::new(velo())
+        .arg("check")
+        .arg("--json")
+        .arg(&file)
+        .output()
+        .expect("check json");
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("\"diagnostics\""));
+    assert!(text.contains("\"code\":\"E3003\""));
+    assert!(text.contains("\"line\":3"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn recovers_multiple_parse_errors() {
+    let dir = tmp_dir("parser-recovery");
+    let file = write_vl(
+        &dir,
+        "bad.vl",
+        r#"
+fn main() {
+    var x = ;
+}
+fn other() {
+    var y = ;
+}
+"#,
+    );
+    let out = Command::new(velo())
+        .arg("check")
+        .arg("--json")
+        .arg(&file)
+        .output()
+        .expect("check json");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.matches("\"code\":\"E2001\"").count(), 2, "{text}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn builds_package_manifest() {
+    let dir = tmp_dir("package");
+    write_vl(
+        &dir,
+        "Package.vl",
+        r#"
+fn package_name() => String { return "Demo"; }
+fn package_entry() => String { return "Main.vl"; }
+fn package_version() => String { return "0.1.0"; }
+"#,
+    );
+    write_vl(
+        &dir,
+        "Main.vl",
+        r#"
+fn main() {
+    show("hola proyecto");
+}
+"#,
+    );
+    let out = Command::new(velo())
+        .arg("build")
+        .current_dir(&dir)
+        .env("VELO_RUNTIME", runtime_path())
+        .output()
+        .expect("build package");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let binary = dir.join("Main");
+    assert!(binary.is_file());
+    let run = Command::new(&binary).output().expect("run package");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "hola proyecto\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn formats_source() {
+    let dir = tmp_dir("fmt");
+    let file = write_vl(
+        &dir,
+        "fmt.vl",
+        "fn main(){var x:Int=1;if x<2{show(\"si\");}else{show(\"no\");}}\n",
+    );
+    let out = Command::new(velo())
+        .arg("fmt")
+        .arg(&file)
+        .output()
+        .expect("fmt");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let formatted = fs::read_to_string(&file).expect("formatted");
+    assert!(formatted.contains("fn main() {"));
+    assert!(formatted.contains("    var x: Int = 1;"));
+    assert!(formatted.contains("        show(\"si\");"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn lists_symbols_json() {
+    let dir = tmp_dir("symbols");
+    let file = write_vl(
+        &dir,
+        "symbols.vl",
+        r#"
+// Saluda.
+fn hello(name: String) => String {
+    return name;
+}
+
+struct Point {
+    var x: Int;
+}
+"#,
+    );
+    let out = Command::new(velo())
+        .arg("symbols")
+        .arg(&file)
+        .output()
+        .expect("symbols");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("\"name\":\"hello\""));
+    assert!(text.contains("\"signature\":\"fn hello(name: String) => String\""));
+    assert!(text.contains("\"docs\":\"Saluda.\""));
+    assert!(text.contains("\"kind\":\"struct\""));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn runs_file_based_examples() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/run")
+        .canonicalize()
+        .expect("tests/run directory");
+
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+        .expect("read tests/run")
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("vl"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "no .vl examples found in tests/run");
+
+    let expected_dir = dir.join("expected");
+    for file in files {
+        let stem = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .expect("example file name");
+        let expected_path = expected_dir.join(format!("{stem}.out"));
+        let expected = fs::read_to_string(&expected_path)
+            .unwrap_or_else(|e| panic!("missing expected output {}: {e}", expected_path.display()));
+        let out = run_vl(&file);
+        assert!(
+            out.status.success(),
+            "{} failed: {}",
+            file.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            expected,
+            "unexpected output for {}",
+            file.display()
+        );
+    }
+}
+
+fn corpus_dir(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../../tests/{name}"))
+        .canonicalize()
+        .expect("corpus directory")
+}
+
+fn corpus_files(name: &str, ext: &str) -> Vec<PathBuf> {
+    let dir = corpus_dir(name);
+    let mut files: Vec<PathBuf> = Vec::new();
+    fn walk(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).expect("read corpus").filter_map(Result::ok) {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, ext, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
+                out.push(path);
+            }
+        }
+    }
+    walk(&dir, ext, &mut files);
+    files.sort();
+    files
+}
+
+#[test]
+fn lexes_tooling_corpus() {
+    for file in corpus_files("lexer", "vl") {
+        let out = Command::new(velo())
+            .arg("check")
+            .arg("--json")
+            .arg(&file)
+            .output()
+            .expect("run check");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text.contains("E1001"),
+            "{} produced lexer errors: {text}",
+            file.display()
+        );
+    }
+}
+
+#[test]
+fn parses_tooling_corpus_with_recovery() {
+    for file in corpus_files("parser", "vl") {
+        let out = Command::new(velo())
+            .arg("check")
+            .arg("--json")
+            .arg(&file)
+            .output()
+            .expect("run check");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text.contains("E2001"),
+            "{} produced parser errors: {text}",
+            file.display()
+        );
+        assert!(
+            !text.contains("E1001"),
+            "{} produced lexer errors: {text}",
+            file.display()
+        );
+    }
+}
+
+#[test]
+fn sema_corpus_reports_expected_codes() {
+    for file in corpus_files("sema", "vl") {
+        let expected_code = fs::read_to_string(file.with_extension("err"))
+            .expect("expected error code")
+            .trim()
+            .to_string();
+        let out = Command::new(velo())
+            .arg("check")
+            .arg("--json")
+            .arg(&file)
+            .output()
+            .expect("run check");
+        assert!(!out.status.success(), "{} unexpectedly passed", file.display());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains(&format!("\"code\":\"{expected_code}\"")),
+            "{} did not report {expected_code}: {text}",
+            file.display()
+        );
+    }
+}
+
+#[test]
+fn fail_corpus_reports_expected_codes() {
+    for file in corpus_files("fail", "vl") {
+        let expected_code = fs::read_to_string(file.with_extension("err"))
+            .expect("expected error code")
+            .trim()
+            .to_string();
+        let out = Command::new(velo())
+            .arg("check")
+            .arg("--json")
+            .arg(&file)
+            .output()
+            .expect("run check");
+        assert!(!out.status.success(), "{} unexpectedly passed", file.display());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains(&format!("\"code\":\"{expected_code}\"")),
+            "{} did not report {expected_code}: {text}",
+            file.display()
+        );
+    }
+}
+
+#[test]
+fn lexes_and_parses_fuzz_seeds_without_panicking() {
+    for file in corpus_files("fuzz", "vl") {
+        let check = Command::new(velo())
+            .arg("check")
+            .arg("--json")
+            .arg(&file)
+            .output()
+            .expect("run check");
+        let stderr = String::from_utf8_lossy(&check.stderr);
+        assert!(!stderr.contains("panicked"), "check crashed on {}", file.display());
+        let stdout = String::from_utf8_lossy(&check.stdout);
+        assert!(
+            check.status.success() || stdout.contains("\"diagnostics\""),
+            "check produced no result for {}: {stdout} {stderr}",
+            file.display()
+        );
+    }
+}

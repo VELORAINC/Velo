@@ -1,0 +1,15 @@
+enum Shape {
+    case circle(Double);
+    case rect(Double, Double);
+}
+
+fn area(shape: Shape) => Double {
+    match shape {
+        when Shape.circle(r): return 3.0 * r * r;
+        when Shape.rect(w, h): return w * h;
+    }
+}
+
+fn main() {
+    show(area(Shape.rect(2.0, 3.0)));
+}

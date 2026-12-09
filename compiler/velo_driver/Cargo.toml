@@ -1,0 +1,18 @@
+[package]
+name = "velo_driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+velo_ast = { path = "../velo_ast" }
+velo_codegen_llvm = { path = "../velo_codegen_llvm" }
+velo_diag = { path = "../velo_diag" }
+velo_hir = { path = "../velo_hir" }
+velo_lexer = { path = "../velo_lexer" }
+velo_mir = { path = "../velo_mir" }
+velo_parser = { path = "../velo_parser" }
+velo_resolve = { path = "../velo_resolve" }
+velo_sema = { path = "../velo_sema" }
+velo_span = { path = "../velo_span" }

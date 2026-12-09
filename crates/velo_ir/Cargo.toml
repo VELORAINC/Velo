@@ -1,7 +1,0 @@
-[package]
-name = "velo_ir"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]

@@ -1,0 +1,5 @@
+// Los comentarios se conservan en modo trivia.
+fn main() {
+    var x: Int = 1; // fin de línea
+    show(x);
+}

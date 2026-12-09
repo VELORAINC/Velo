@@ -19,8 +19,11 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      - name: Runtime tests
+        run: ./runtime/tests/run.sh
+
       - name: Build release asset
-        run: ./scripts/package-linux.sh "${GITHUB_REF_NAME#v}"
+        run: ./tools/package-linux.sh "${GITHUB_REF_NAME#v}"
 
       - name: Publish release
         uses: softprops/action-gh-release@v2

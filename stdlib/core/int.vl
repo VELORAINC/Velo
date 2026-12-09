@@ -1,0 +1,36 @@
+// Core integer helpers. This module must not allocate.
+
+fn velo_min(a: Int, b: Int) => Int {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+fn velo_max(a: Int, b: Int) => Int {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+fn velo_abs(value: Int) => Int {
+    if value < 0 {
+        return -value;
+    }
+    return value;
+}
+
+fn velo_clamp(value: Int, low: Int, high: Int) => Int {
+    return velo_min(velo_max(value, low), high);
+}
+
+fn velo_sign(value: Int) => Int {
+    if value < 0 {
+        return -1;
+    }
+    if value > 0 {
+        return 1;
+    }
+    return 0;
+}

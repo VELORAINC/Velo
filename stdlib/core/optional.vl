@@ -1,0 +1,9 @@
+// Core optional helpers.
+
+fn velo_or_int(value: Int?, fallback: Int) => Int {
+    return value ?? fallback;
+}
+
+fn velo_or_string(value: String?, fallback: String) => String {
+    return value ?? fallback;
+}

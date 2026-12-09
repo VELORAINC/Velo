@@ -1,0 +1,21 @@
+// List helpers. These require heap allocation.
+
+fn velo_sum_ints(items: List[Int]) => Int {
+    var total: Int = 0;
+    for item in items {
+        total = total + item;
+    }
+    return total;
+}
+
+fn velo_max_int_list(items: List[Int]) => Int {
+    var best: Int = items[0];
+    var i: Int = 1;
+    while i < count(items) {
+        if items[i] > best {
+            best = items[i];
+        }
+        i = i + 1;
+    }
+    return best;
+}

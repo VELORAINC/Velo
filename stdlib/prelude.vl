@@ -1,0 +1,11 @@
+// Automatically imported prelude.
+//
+// Keep declarations here prefixed with `velo_` until namespacing lands so a
+// user program can still define its own `min`, `max`, `sign`, and friends.
+
+import "core/int.vl";
+import "core/bool.vl";
+import "core/optional.vl";
+import "alloc/string.vl";
+import "alloc/list.vl";
+import "io/io.vl";

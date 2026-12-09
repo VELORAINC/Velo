@@ -1,0 +1,4 @@
+fn main() {
+    show("hola, 世界 🌍");
+    show('ñ');
+}
