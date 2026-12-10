@@ -149,6 +149,7 @@ pub struct Analyzer {
     generic_classes: HashMap<String, ClassDecl>,
     generic_functions: HashMap<String, Function>,
     extern_names: Vec<String>,
+    c_conventions: HashSet<String>,
     protocols: HashMap<String, ProtocolSig>,
     extensions: Vec<ExtensionDecl>,
     type_subst: Vec<HashMap<String, Type>>,
@@ -204,6 +205,7 @@ impl Analyzer {
             generic_classes: HashMap::new(),
             generic_functions: HashMap::new(),
             extern_names: Vec::new(),
+            c_conventions: HashSet::new(),
             protocols: HashMap::new(),
             extensions: Vec::new(),
             type_subst: Vec::new(),
@@ -474,6 +476,10 @@ impl Analyzer {
                 .collect::<Result<Vec<_>, SemaError>>()?;
             let ret = self.resolve_type(&f.return_type, f.span)?;
             self.current_module = saved_module;
+            if f.c_convention {
+                validate_c_function_type(params.iter().map(|param| &param.ty), &ret, f.span)?;
+                self.c_conventions.insert(f.name.clone());
+            }
             self.functions
                 .insert(f.name.clone(), FuncSig { params, ret });
         }
@@ -1983,8 +1989,9 @@ impl Analyzer {
                 self.mangle_type_name(k),
                 self.mangle_type_name(v)
             ),
-            Type::Function(params, ret) => format!(
-                "Fn_{}_{}",
+            Type::Function(params, ret) | Type::CFunction(params, ret) => format!(
+                "{}_{}_{}",
+                if matches!(ty, Type::CFunction(..)) { "CFn" } else { "Fn" },
                 params
                     .iter()
                     .map(|t| self.mangle_type_name(t))
@@ -5151,6 +5158,10 @@ impl Analyzer {
                         ));
                     }
                     let params = sig.params.iter().map(|p| p.ty.clone()).collect();
+                    if self.c_conventions.contains(name) {
+                        return Ok(typed(TypedExprKind::CFunctionRef(name.clone()),
+                            Type::CFunction(params, Box::new(sig.ret)), *span));
+                    }
                     return Ok(TypedExpr {
                         kind: TypedExprKind::FunctionRef(name.clone()),
                         ty: Type::Function(params, Box::new(sig.ret)),
@@ -5491,7 +5502,7 @@ impl Analyzer {
                 if let Some((depth, callee_ty)) = self.lookup_var(callee) {
                     self.note_capture(callee, depth, &callee_ty);
                     let (params, ret) = match callee_ty.clone() {
-                        Type::Function(params, ret) => (params, *ret),
+                        Type::Function(params, ret) | Type::CFunction(params, ret) => (params, *ret),
                         other => {
                             return Err(err_code(
                                 *span,
@@ -7800,6 +7811,13 @@ impl Analyzer {
                 Box::new(self.resolve_type_depth(key, span, depth)?),
                 Box::new(self.resolve_type_depth(value, span, depth)?),
             )),
+            Type::CFunction(params, ret) => {
+                let params = params.iter().map(|t| self.resolve_type_depth(t, span, depth))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let ret = self.resolve_type_depth(ret, span, depth)?;
+                validate_c_function_type(params.iter(), &ret, span)?;
+                Ok(Type::CFunction(params, Box::new(ret)))
+            }
             Type::Function(params, ret) => Ok(Type::Function(
                 params
                     .iter()
@@ -8092,4 +8110,18 @@ fn match_is_exhaustive_base(ty: &Type, arms: &[TypedMatchArm]) -> bool {
         return saw_true && saw_false;
     }
     false
+}
+
+fn validate_c_function_type<'a>(
+    params: impl Iterator<Item = &'a Type>,
+    ret: &Type,
+    span: Span,
+) -> Result<(), SemaError> {
+    let c_scalar = |ty: &Type| ty.is_numeric() || ty.is_pointer()
+        || matches!(ty, Type::Bool | Type::Character | Type::CFunction(..));
+    if params.into_iter().all(c_scalar) && (*ret == Type::Void || c_scalar(ret)) {
+        Ok(())
+    } else {
+        Err(err_code(span, "C function types require scalar or pointer parameters and results", "E3045"))
+    }
 }

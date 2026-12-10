@@ -1,0 +1,36 @@
+extern fn malloc(size: UInt) => Ptr[Void];
+extern fn free(pointer: Ptr[Void]);
+extern fn qsort_r(
+    base: Ptr[Void],
+    count: UInt,
+    size: UInt,
+    compare: fn(Ptr[Void], Ptr[Void], Ptr[Void]) => Int32,
+    user: Ptr[Void]
+);
+
+@convention(c)
+fn compare(left: Ptr[Void], right: Ptr[Void], user: Ptr[Void]) => Int32 {
+    const lhs = (left as Ptr[Int32]).load();
+    const rhs = (right as Ptr[Int32]).load();
+    const direction = (user as Ptr[Int32]).load();
+    return ((lhs - rhs) * direction);
+}
+
+fn main() {
+    const data = malloc(12);
+    const user = malloc(4);
+    expect(data != NULL && user != NULL);
+    const values = data as Ptr[Int32];
+    values.store(1);
+    (values + 1).store(3);
+    (values + 2).store(2);
+    (user as Ptr[Int32]).store(-1);
+    const callback = compare;
+    show(callback(data, (values + 1) as Ptr[Void], user));
+    qsort_r(data, 3, 4, callback, user);
+    show(values.load());
+    show((values + 1).load());
+    show((values + 2).load());
+    free(data);
+    free(user);
+}

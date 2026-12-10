@@ -202,6 +202,7 @@ pub struct Function {
     pub body: Block,
     pub c_export: bool,
     pub is_test: bool,
+    pub c_convention: bool,
     pub span: Span,
 }
 
@@ -260,6 +261,7 @@ pub enum Type {
     Array(Box<Type>),
     Dictionary(Box<Type>, Box<Type>),
     Function(Vec<Type>, Box<Type>),
+    CFunction(Vec<Type>, Box<Type>),
     Named(String, Vec<Type>),
     Enum(String),
     ClassRef(String),
@@ -359,7 +361,10 @@ impl fmt::Display for Type {
             }
             Type::Array(inner) => write!(f, "List[{}]", inner),
             Type::Dictionary(key, value) => write!(f, "Map[{}, {}]", key, value),
-            Type::Function(params, ret) => {
+            Type::Function(params, ret) | Type::CFunction(params, ret) => {
+                if matches!(self, Type::CFunction(..)) {
+                    write!(f, "fn")?;
+                }
                 write!(f, "(")?;
                 for (i, p) in params.iter().enumerate() {
                     if i > 0 {

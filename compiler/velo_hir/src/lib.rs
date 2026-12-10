@@ -367,6 +367,7 @@ pub enum TypedExprKind {
     Nil,
     Ident(String),
     FunctionRef(String),
+    CFunctionRef(String),
     Closure {
         id: usize,
         captures: Vec<TypedExpr>,

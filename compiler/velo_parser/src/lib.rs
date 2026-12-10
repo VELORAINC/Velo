@@ -1040,6 +1040,23 @@ impl Parser {
         let attr = self.consume_ident("expected attribute name")?;
         match attr.lexeme.as_str() {
             "c_export" => self.parse_function_with_export(true),
+            "convention" => {
+                self.consume(&TokenKind::LParen, "expected '(' after '@convention'")?;
+                let convention = self.consume_ident("expected calling convention 'c'")?;
+                if convention.lexeme != "c" {
+                    return Err(self.err_at(&convention, "unsupported calling convention; expected 'c'"));
+                }
+                self.consume(&TokenKind::RParen, "expected ')' after calling convention")?;
+                let mut function = self.parse_function()?;
+                if function.name == "main" || !function.generic_params.is_empty()
+                    || function.params.iter().any(|param| param.inout || param.variadic)
+                {
+                    return Err(self.err_at(&attr,
+                        "'@convention(c)' requires a non-generic function without inout or variadics"));
+                }
+                function.c_convention = true;
+                Ok(function)
+            }
             "test" => {
                 let mut function = self.parse_function()?;
                 if !function.params.is_empty() || !function.generic_params.is_empty()
@@ -1050,7 +1067,7 @@ impl Parser {
                 function.is_test = true;
                 Ok(function)
             }
-            _ => Err(self.err_at(&attr, "unknown function attribute; expected '@c_export' or '@test'")),
+            _ => Err(self.err_at(&attr, "unknown function attribute; expected '@c_export', '@convention(c)', or '@test'")),
         }
     }
 
@@ -1121,6 +1138,7 @@ impl Parser {
             body,
             c_export,
             is_test: false,
+            c_convention: false,
             span: span_of(&fn_tok),
         })
     }
@@ -1471,6 +1489,25 @@ impl Parser {
                 let value = self.parse_type()?;
                 self.consume(&TokenKind::RBracket, "expected ']' after map types")?;
                 Type::Dictionary(Box::new(key), Box::new(value))
+            }
+            TokenKind::Fn => {
+                self.consume(&TokenKind::LParen, "expected '(' in C function type")?;
+                let mut params = Vec::new();
+                if !self.check(&TokenKind::RParen) {
+                    loop {
+                        params.push(self.parse_type()?);
+                        if !self.match_kind(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                self.consume(&TokenKind::RParen, "expected ')' in C function type")?;
+                let ret = if self.match_kind(&TokenKind::FatArrow) {
+                    self.parse_type()?
+                } else {
+                    Type::Void
+                };
+                Type::CFunction(params, Box::new(ret))
             }
             TokenKind::LParen => {
                 let mut items = Vec::new();

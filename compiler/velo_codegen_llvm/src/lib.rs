@@ -4189,6 +4189,15 @@ impl Codegen {
                 }
                 Ok(dst)
             }
+            TypedExprKind::CFunctionRef(name) => {
+                let Type::CFunction(params, ret) = &expr.ty else {
+                    return Err(CodegenError::Message("expected a C function type".into()));
+                };
+                let signature = c_function_type(params, ret);
+                let target = self.fresh("%callback");
+                writeln!(out, "  {target} = bitcast {signature}* @{name} to i8*").unwrap();
+                Ok(target)
+            }
             TypedExprKind::FunctionRef(name) => {
                 let f = self
                     .functions
@@ -4576,6 +4585,25 @@ impl Codegen {
                 }
             }
             TypedExprKind::CallValue { callee, args } => {
+                if let Type::CFunction(params, ret) = &callee.ty {
+                    let caller = self.emit_expr(callee, out)?;
+                    let target = self.fresh("%cfunc");
+                    let signature = c_function_type(params, ret);
+                    writeln!(out, "  {target} = bitcast i8* {caller} to {signature}*").unwrap();
+                    let mut operands = Vec::new();
+                    for argument in args {
+                        let value = self.emit_expr(&argument.value, out)?;
+                        operands.push(format!("{} {value}", llvm_type(&argument.value.ty)));
+                    }
+                    let operands = operands.join(", ");
+                    if **ret == Type::Void {
+                        writeln!(out, "  call void {target}({operands})").unwrap();
+                        return Ok(String::new());
+                    }
+                    let result = self.fresh("%callback_result");
+                    writeln!(out, "  {result} = call {} {target}({operands})", llvm_type(ret)).unwrap();
+                    return Ok(result);
+                }
                 let closure = self.emit_expr(callee, out)?;
                 let fnptr = self.fresh("%fnptr");
                 writeln!(
@@ -7743,7 +7771,7 @@ fn llvm_type(t: &Type) -> String {
         Type::Enum(name) => format!("%enum.{name}"),
         Type::ClassRef(name) => format!("%class.{name}*"),
         Type::Protocol(_) => "%velo_proto".into(),
-        Type::Ptr | Type::Pointer(_) => "i8*".into(),
+        Type::Ptr | Type::Pointer(_) | Type::CFunction(..) => "i8*".into(),
         Type::Never => "void".into(),
         other => format!("; unsupported type: {other}"),
     }
@@ -7818,7 +7846,8 @@ fn static_size(
         | Type::Double
         | Type::ClassRef(_)
         | Type::Ptr
-        | Type::Pointer(_) => 8,
+        | Type::Pointer(_)
+        | Type::CFunction(..) => 8,
         Type::String => 16,
         Type::Protocol(_) => 16,
         Type::Range(_) => 16,
@@ -7866,6 +7895,11 @@ fn static_size(
 
 /// LLVM signature used by every closure value. The environment pointer is
 /// always passed first, even when the closure captures nothing.
+fn c_function_type(params: &[Type], ret: &Type) -> String {
+    let params = params.iter().map(llvm_type).collect::<Vec<_>>().join(", ");
+    format!("{} ({params})", llvm_type(ret))
+}
+
 fn closure_fn_type(params: &[Type], ret: &Type) -> String {
     let mut parts = vec!["i8*".to_string()];
     parts.extend(params.iter().map(llvm_type));

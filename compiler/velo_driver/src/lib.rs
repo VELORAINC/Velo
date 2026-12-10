@@ -385,6 +385,7 @@ pub fn compile_test(entry: &Path, test: &str) -> Result<Compilation, Vec<Diagnos
         },
         c_export: false,
         is_test: false,
+        c_convention: false,
         span,
     });
     compile_loaded(entry, &options, loaded)
