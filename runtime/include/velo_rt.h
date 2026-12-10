@@ -10,7 +10,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define VELO_RT_ABI_VERSION 1
+#define VELO_RT_ABI_VERSION 2
+void velo_rt_abi_v2(void);
 
 typedef struct {
     const char* data;
@@ -25,6 +26,21 @@ typedef struct {
 } velo_list;
 
 typedef velo_list velo_map;
+
+typedef struct VeloString VeloString;
+typedef struct VeloList VeloList;
+typedef void VeloObject;
+
+/* Constructors copy bytes. A borrowed view is valid while a handle is retained.
+ * List views are read-only and contain elements that can be copied as bytes. */
+VeloString* velo_string_handle_new(const char* data, int64_t len);
+VeloString* velo_string_handle_retain(VeloString* handle);
+void velo_string_handle_release(VeloString* handle);
+velo_string velo_string_handle_view(const VeloString* handle);
+VeloList* velo_list_handle_new(const void* data, int64_t len, int64_t stride);
+VeloList* velo_list_handle_retain(VeloList* handle);
+void velo_list_handle_release(VeloList* handle);
+velo_list velo_list_handle_view(const VeloList* handle);
 
 typedef struct {
     int64_t class_id;
@@ -195,8 +211,8 @@ velo_string velo_json_key(void* node, int64_t index);
 void velo_json_free(void* node);
 
 /* Reference counting (ARC) */
-void velo_retain(void* obj);
-void velo_release(void* obj);
+void velo_retain(VeloObject* obj);
+void velo_release(VeloObject* obj);
 void* velo_weak_load(void* obj);
 void* velo_weak_init(void* obj);
 void velo_weak_release(void* obj);

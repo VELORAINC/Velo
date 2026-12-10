@@ -841,7 +841,8 @@ pub fn find_runtime() -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
 /// relies on, so a stale installed runtime fails with a clear message instead
 /// of an undefined-symbol linker error.
 fn validate_runtime(sources: &[PathBuf]) -> Result<(), String> {
-    const REQUIRED: [&str; 6] = [
+    const REQUIRED: [&str; 7] = [
+        "velo_rt_abi_v2",
         "velo_string_next_char",
         "velo_retain",
         "velo_release",

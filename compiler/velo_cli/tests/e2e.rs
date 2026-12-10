@@ -2400,6 +2400,76 @@ fn main() {
 }
 
 #[test]
+fn links_separate_velo_libraries_and_passes_c_owned_handles() {
+    let dir = tmp_dir("library-abi");
+    let first = write_vl(&dir, "First.vl", r#"
+fn shared() => Int { return (7); }
+@c_export fn text_size(text: String) => Int { return (count(text)); }
+@c_export fn list_size(values: List[Int]) => Int { return (count(values)); }
+@c_export fn first_number() => Int { return (shared()); }
+"#);
+    let second = write_vl(&dir, "Second.vl", r#"
+fn shared() => Int { return (11); }
+@c_export fn second_number() => Int { return (shared()); }
+"#);
+    let archives = [dir.join("libfirst.a"), dir.join("libsecond.a")];
+    for (source, archive) in [first, second].iter().zip(&archives) {
+        let output = Command::new(velo()).arg("build").arg("--lib").arg(source)
+            .arg("-o").arg(archive).env("VELO_RUNTIME", runtime_path()).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let symbols = Command::new("nm").arg("-u").arg(&archives[0]).output().unwrap();
+    assert!(String::from_utf8_lossy(&symbols.stdout).contains(" U velo_rt_abi_v2"));
+
+    let host = write_vl(&dir, "host.c", r#"
+#include "velo_rt.h"
+#include <assert.h>
+
+extern int64_t text_size(velo_string);
+extern int64_t list_size(velo_list);
+extern int64_t first_number(void);
+extern int64_t second_number(void);
+
+int main(void) {
+    int64_t values[] = {1, 2, 3};
+    VeloString* text = velo_string_handle_new("a\0b", 3);
+    VeloList* list = velo_list_handle_new(values, 3, sizeof(values[0]));
+    assert(text && list);
+    assert(velo_string_handle_retain(text) == text);
+    assert(velo_list_handle_retain(list) == list);
+    velo_string_handle_release(text);
+    velo_list_handle_release(list);
+    assert(text_size(velo_string_handle_view(text)) == 3);
+    assert(list_size(velo_list_handle_view(list)) == 3);
+    assert(first_number() == 7 && second_number() == 11);
+    velo_string_handle_release(text);
+    velo_list_handle_release(list);
+    return 0;
+}
+"#);
+    let host_binary = dir.join("host");
+    let output = Command::new("clang").arg("-I").arg(runtime_path().join("include"))
+        .arg(host).args(&archives).arg("-o").arg(&host_binary).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(Command::new(host_binary).status().unwrap().success());
+
+    write_vl(&dir, "Package.vl", r#"
+fn package_entry() => String { return ("Main.vl"); }
+fn package_pkg_config() => List[String] { return (["libfirst", "libsecond"]); }
+"#);
+    write_vl(&dir, "Main.vl", r#"
+extern fn first_number() => Int;
+extern fn second_number() => Int;
+fn main() { show(first_number() + second_number()); }
+"#);
+    let output = Command::new(velo()).arg("run").arg(&dir).env("PKG_CONFIG_PATH", &dir)
+        .env("VELO_RUNTIME", runtime_path()).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"18\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn builds_c_export_library() {
     let dir = tmp_dir("ffi-lib");
     let file = write_vl(

@@ -275,6 +275,7 @@ impl Codegen {
             )
             .unwrap();
         }
+        writeln!(pre, "declare void @velo_rt_abi_v2()").unwrap();
         writeln!(pre, "declare i8* @malloc(i64)").unwrap();
         writeln!(pre, "declare void @free(i8*)").unwrap();
         writeln!(pre, "declare void @velo_retain(i8*)").unwrap();
@@ -523,7 +524,7 @@ impl Codegen {
         );
         writeln!(
             out,
-            "@__velo_meta_{} = global {{ i64, i8*, i8*, [{} x i8*] }} {{ i64 {}, {}, {}, [{} x i8*] [{}] }}",
+            "@__velo_meta_{} = internal global {{ i64, i8*, i8*, [{} x i8*] }} {{ i64 {}, {}, {}, [{} x i8*] [{}] }}",
             c.name,
             slots.len(),
             c.class_id,
@@ -551,6 +552,8 @@ impl Codegen {
             .map(|p| {
                 if p.inout {
                     format!("{}* %{}", llvm_type(&p.ty), p.name)
+                } else if f.c_export && extern_byval(&p.ty) {
+                    format!("ptr byval({}) align 8 %{}", llvm_type(&p.ty), p.name)
                 } else {
                     format!("{} %{}", llvm_type(&p.ty), p.name)
                 }
@@ -567,16 +570,20 @@ impl Codegen {
         };
         writeln!(
             out,
-            "define {} @{}({}) {{",
+            "define {}{} @{}({}) {{",
+            if is_main || f.c_export { "" } else { "internal " },
             sig_ret,
             fn_name,
             params.join(", ")
         )
         .unwrap();
         writeln!(out, "entry:").unwrap();
+        if is_main || f.c_export {
+            writeln!(out, "  call void @velo_rt_abi_v2()").unwrap();
+        }
 
         for p in &f.params {
-            if p.inout {
+            if p.inout || (f.c_export && extern_byval(&p.ty)) {
                 self.declare(
                     p.name.clone(),
                     VarInfo {
@@ -632,6 +639,7 @@ impl Codegen {
     fn emit_thunk(&mut self, f: &TypedFunction, out: &mut String) {
         let mut params = vec!["i8* %__env".to_string()];
         let mut args = Vec::new();
+        let mut temporaries = String::new();
         for (i, p) in f.params.iter().enumerate() {
             let lty = llvm_type(&p.ty);
             if p.inout {
@@ -639,18 +647,25 @@ impl Codegen {
                 args.push(format!("{}* %a{i}", lty));
             } else {
                 params.push(format!("{} %a{i}", lty));
-                args.push(format!("{} %a{i}", lty));
+                if f.c_export && extern_byval(&p.ty) {
+                    writeln!(temporaries, "  %slot{i} = alloca {lty}").unwrap();
+                    writeln!(temporaries, "  store {lty} %a{i}, {lty}* %slot{i}").unwrap();
+                    args.push(format!("ptr byval({lty}) align 8 %slot{i}"));
+                } else {
+                    args.push(format!("{} %a{i}", lty));
+                }
             }
         }
         writeln!(
             out,
-            "define {} @__velo_thunk_{}({}) {{",
+            "define internal {} @__velo_thunk_{}({}) {{",
             llvm_type(&f.return_type),
             f.name,
             params.join(", ")
         )
         .unwrap();
         writeln!(out, "entry:").unwrap();
+        out.push_str(&temporaries);
         if f.return_type == Type::Void {
             writeln!(out, "  call void @{}({})", f.name, args.join(", ")).unwrap();
             writeln!(out, "  ret void").unwrap();
@@ -688,7 +703,7 @@ impl Codegen {
         }
         writeln!(
             out,
-            "define {} @__velo_closure_{}({}) {{",
+            "define internal {} @__velo_closure_{}({}) {{",
             llvm_type(&closure.return_type),
             closure.id,
             params.join(", ")
@@ -992,7 +1007,7 @@ impl Codegen {
         }
         writeln!(
             out,
-            "define {} @{}_{}({}) {{",
+            "define internal {} @{}_{}({}) {{",
             llvm_type(&m.return_type),
             s.name,
             m.name,
@@ -1064,7 +1079,7 @@ impl Codegen {
         }
         writeln!(
             out,
-            "define void @__velo_init_{}({}) {{",
+            "define internal void @__velo_init_{}({}) {{",
             s.name,
             params.join(", ")
         )
@@ -1124,7 +1139,7 @@ impl Codegen {
         }
         writeln!(
             out,
-            "define {} @{}_{}({}) {{",
+            "define internal {} @{}_{}({}) {{",
             llvm_type(&m.return_type),
             e.name,
             m.name,
@@ -1197,7 +1212,7 @@ impl Codegen {
         }
         writeln!(
             out,
-            "define {} @{}_{}({}) {{",
+            "define internal {} @{}_{}({}) {{",
             llvm_type(&m.return_type),
             c.name,
             m.name,
@@ -1275,7 +1290,7 @@ impl Codegen {
         }
         writeln!(
             out,
-            "define void @__velo_init_{}({}) {{",
+            "define internal void @__velo_init_{}({}) {{",
             c.name,
             params.join(", ")
         )
@@ -1331,7 +1346,7 @@ impl Codegen {
         let lty = format!("%class.{}", c.name);
         writeln!(
             out,
-            "define void @__velo_deinit_{}({}* %self) {{",
+            "define internal void @__velo_deinit_{}({}* %self) {{",
             c.name, lty
         )
         .unwrap();
@@ -1361,7 +1376,7 @@ impl Codegen {
     /// references. Subclasses chain to their parent destructor.
     fn emit_class_destroy(&mut self, c: &TypedClass, out: &mut String) -> Result<(), CodegenError> {
         let lty = format!("%class.{}", c.name);
-        writeln!(out, "define void @__velo_destroy_{}(i8* %obj) {{", c.name).unwrap();
+        writeln!(out, "define internal void @__velo_destroy_{}(i8* %obj) {{", c.name).unwrap();
         writeln!(out, "entry:").unwrap();
         let selfp = self.fresh("%self");
         writeln!(out, "  {} = bitcast i8* %obj to {}*", selfp, lty).unwrap();
@@ -1512,7 +1527,7 @@ impl Codegen {
                     }
                     writeln!(
                         out,
-                        "define {} @{}({}) {{",
+                        "define internal {} @{}({}) {{",
                         llvm_type(&ret),
                         thunk,
                         thunk_params.join(", ")
@@ -1585,7 +1600,7 @@ impl Codegen {
                 ProtocolSlot::PropertyGet { name, ty } => {
                     let ty = substitute_self_type(&substitute_type(ty, &assoc), &concrete_self);
                     let thunk = format!("__velo_wit_{}_{}_g{}", type_ident, proto_ident, index);
-                    writeln!(out, "define {} @{}(i8* %self) {{", llvm_type(&ty), thunk).unwrap();
+                    writeln!(out, "define internal {} @{}(i8* %self) {{", llvm_type(&ty), thunk).unwrap();
                     writeln!(out, "entry:").unwrap();
                     let (lty, index_in_type, offset) = if conf.is_class {
                         let c = self.classes.get(&conf.type_name).ok_or_else(|| {
@@ -1655,7 +1670,7 @@ impl Codegen {
                     let thunk = format!("__velo_wit_{}_{}_s{}", type_ident, proto_ident, index);
                     writeln!(
                         out,
-                        "define void @{}(i8* %self, {} %value) {{",
+                        "define internal void @{}(i8* %self, {} %value) {{",
                         thunk,
                         llvm_type(&ty)
                     )
@@ -1727,7 +1742,7 @@ impl Codegen {
 
         writeln!(
             out,
-            "@__velo_witness_{}_{} = global [{} x i8*] [{}]",
+            "@__velo_witness_{}_{} = internal global [{} x i8*] [{}]",
             type_ident,
             proto_ident,
             entries.len(),
@@ -1760,7 +1775,7 @@ impl Codegen {
         self.reset_function_state();
         writeln!(
             out,
-            "define {} @{}_subscript_get({}* %self, {} %__index) {{",
+            "define internal {} @{}_subscript_get({}* %self, {} %__index) {{",
             llvm_type(&sub.return_type),
             owner_name,
             self_ty,
@@ -1799,7 +1814,7 @@ impl Codegen {
             self.reset_function_state();
             writeln!(
                 out,
-                "define void @{}_subscript_set({}* %self, {} %__index, {} %__new) {{",
+                "define internal void @{}_subscript_set({}* %self, {} %__index, {} %__new) {{",
                 owner_name,
                 self_ty,
                 llvm_type(&sub.param.ty),
@@ -4589,7 +4604,8 @@ impl Codegen {
                 self.emit_binary(*op, left, right, &expr.ty, out)
             }
             TypedExprKind::Call { callee, args } => {
-                let is_extern = self.extern_fns.contains_key(callee);
+                let c_abi = self.extern_fns.contains_key(callee)
+                    || self.functions.get(callee).is_some_and(|function| function.c_export);
                 let (params, ret) = if let Some(f) = self.functions.get(callee) {
                     (f.params.clone(), f.return_type.clone())
                 } else if let Some(e) = self.extern_fns.get(callee) {
@@ -4606,7 +4622,7 @@ impl Codegen {
                     if p.inout {
                         let ptr = self.emit_lvalue(&a.value, out)?;
                         arg_strs.push(format!("{}* {}", llvm_type(&p.ty), ptr));
-                    } else if is_extern && extern_byval(&p.ty) {
+                    } else if c_abi && extern_byval(&p.ty) {
                         let owns = self.expr_owned(&a.value);
                         let value = self.emit_expr(&a.value, out)?;
                         if owns && is_managed(&a.value.ty) {
@@ -6507,7 +6523,7 @@ impl Codegen {
         self.helpers.insert(name.clone(), String::new());
         let lty = llvm_type(ty);
         let mut body = String::new();
-        writeln!(body, "define i1 @{}(i8* %a, i8* %b) {{", name).unwrap();
+        writeln!(body, "define internal i1 @{}(i8* %a, i8* %b) {{", name).unwrap();
         writeln!(body, "entry:").unwrap();
         let pa = self.fresh("%eqa");
         writeln!(body, "  {} = bitcast i8* %a to {}*", pa, lty).unwrap();
@@ -6533,7 +6549,7 @@ impl Codegen {
         self.helpers.insert(name.clone(), String::new());
         let lty = llvm_type(ty);
         let mut body = String::new();
-        writeln!(body, "define i32 @{}(i8* %a, i8* %b) {{", name).unwrap();
+        writeln!(body, "define internal i32 @{}(i8* %a, i8* %b) {{", name).unwrap();
         writeln!(body, "entry:").unwrap();
         let pa = self.fresh("%cmpa");
         writeln!(body, "  {} = bitcast i8* %a to {}*", pa, lty).unwrap();
