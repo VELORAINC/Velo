@@ -2587,6 +2587,42 @@ fn main() {
 }
 
 #[test]
+fn builds_declared_package_targets_with_profiles() {
+    let dir = tmp_dir("package-targets");
+    write_vl(&dir, "Package.vl", r#"
+fn package_name() => String { return ("Demo"); }
+fn package_version() => String { return ("0.2.3"); }
+fn package_entry() => String { return ("Main.vl"); }
+fn package_targets() => List[String] { return (["executable", "library"]); }
+fn package_modules() => List[String] { return (["Helper"]); }
+"#);
+    write_vl(&dir, "Helper.vl", "fn answer() => Int { return (42); }");
+    write_vl(&dir, "Main.vl", r#"
+import "Helper.vl";
+@c_export fn native_answer() => Int { return (answer()); }
+fn main() { show(native_answer()); }
+"#);
+    let build = |args: &[&str]| {
+        Command::new(velo()).arg("build").arg(&dir).args(args)
+            .env("VELO_RUNTIME", runtime_path()).output().unwrap()
+    };
+    let output = build(&["--profile", "debug"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let program = Command::new(dir.join("Main")).output().unwrap();
+    assert_eq!(program.stdout, b"42\n");
+
+    let output = build(&["--target", "library", "--release", "--json"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(dir.join("libDemo.a").is_file());
+    assert!(fs::read_to_string(dir.join("libDemo.pc")).unwrap().contains("Version: 0.2.3"));
+
+    let output = build(&["--target", "library", "--profile", "release"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn package_manifest_declares_modules_and_dependencies() {
     let dir = tmp_dir("package-metadata");
     write_vl(

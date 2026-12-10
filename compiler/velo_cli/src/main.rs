@@ -5,7 +5,7 @@ use std::process::Command;
 
 use clap::{Parser, Subcommand};
 use velo_diag::{diagnostics_json, Diagnostic};
-use velo_driver::{CompileOptions, Package};
+use velo_driver::{BuildProfile, BuildTarget, CompileOptions, Package};
 
 mod tools;
 
@@ -42,8 +42,14 @@ enum Commands {
         emit_ir: bool,
         #[arg(long)]
         json: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "target")]
         lib: bool,
+        #[arg(long, value_parser = ["executable", "library"])]
+        target: Option<String>,
+        #[arg(long, value_parser = ["debug", "release"], default_value = "debug", conflicts_with = "release")]
+        profile: String,
+        #[arg(long)]
+        release: bool,
     },
     /// Type-check a project or a .vl file
     Check {
@@ -116,9 +122,28 @@ fn run_cli() -> Result<(), CliError> {
             emit_ir,
             json,
             lib,
+            target,
+            profile,
+            release,
         } => {
             let package = resolve(input.as_deref())?;
-            if json {
+            let target = if lib {
+                BuildTarget::Library
+            } else if let Some(target) = target {
+                BuildTarget::parse(&target).map_err(cli_err)?
+            } else {
+                package.targets.first().copied().unwrap_or(BuildTarget::Executable)
+            };
+            if !package.targets.is_empty() && !package.targets.contains(&target) {
+                return Err(cli_err(format!("target {target:?} is not declared in package_targets()")));
+            }
+            let lib = target == BuildTarget::Library;
+            let profile = if release || profile == "release" {
+                BuildProfile::Release
+            } else {
+                BuildProfile::Debug
+            };
+            if json && !lib {
                 let diagnostics = velo_driver::check(&package.entry);
                 if diagnostics.iter().any(Diagnostic::is_error) {
                     println!("{}", diagnostics_json(&diagnostics));
@@ -129,8 +154,14 @@ fn run_cli() -> Result<(), CliError> {
                 require_main: !lib,
                 with_prelude: true,
             };
-            let compilation = velo_driver::compile(&package.entry, &options)
-                .map_err(|d| cli_err(format_diagnostics(&d)))?;
+            let compilation = match velo_driver::compile(&package.entry, &options) {
+                Ok(compilation) => compilation,
+                Err(diagnostics) if json => {
+                    println!("{}", diagnostics_json(&diagnostics));
+                    std::process::exit(1);
+                }
+                Err(diagnostics) => return Err(cli_err(format_diagnostics(&diagnostics))),
+            };
             let out = out.unwrap_or_else(|| default_output(&package, lib));
             if emit_ir {
                 let ir_path = out.with_extension("ll");
@@ -138,10 +169,11 @@ fn run_cli() -> Result<(), CliError> {
                     cli_err(format!("failed to write IR '{}': {e}", ir_path.display()))
                 })?;
             }
-            let flags = package.native_link.resolve(&package.root).map_err(cli_err)?;
+            let flags = package.native_link.resolve(&package.root).map_err(cli_err)?
+                .with_profile(profile);
             if lib {
                 velo_driver::build_library_with_flags(&compilation.ir, &out, &flags).map_err(cli_err)?;
-                flags.write_metadata(&out).map_err(cli_err)?;
+                flags.write_metadata(&out, package.version.as_deref()).map_err(cli_err)?;
             } else {
                 velo_driver::build_binary_with_flags(&compilation.ir, &out, &flags).map_err(cli_err)?;
             }

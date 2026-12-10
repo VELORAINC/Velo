@@ -97,6 +97,38 @@ fn parse_value(value: &str, line: usize) -> Result<String, String> {
     Ok(value.trim_matches('\'').to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildTarget {
+    Executable,
+    Library,
+}
+
+impl BuildTarget {
+    pub fn parse(target: &str) -> Result<Self, String> {
+        match target {
+            "executable" => Ok(Self::Executable),
+            "library" => Ok(Self::Library),
+            _ => Err(format!("unknown build target '{target}'; expected executable or library")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub enum BuildProfile {
+    #[default]
+    Debug,
+    Release,
+}
+
+impl BuildProfile {
+    fn clang_flags(self) -> &'static [&'static str] {
+        match self {
+            Self::Debug => &["-O0", "-g"],
+            Self::Release => &["-O2"],
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Package {
     pub root: PathBuf,
@@ -108,6 +140,8 @@ pub struct Package {
     /// Internal dependencies declared by `package_dependencies()`.
     pub dependencies: Vec<String>,
     pub native_link: NativeLink,
+    pub version: Option<String>,
+    pub targets: Vec<BuildTarget>,
 }
 
 /// Resolve the entry file. With no input, read `velo.toml` (preferred) or the
@@ -130,7 +164,9 @@ pub fn resolve_package(input: Option<&Path>) -> Result<Package, String> {
             entry: input.to_path_buf(),
             name,
             manifest: None,
+            version: None,
             native_link: NativeLink::default(),
+            targets: Vec::new(),
             modules: Vec::new(),
             dependencies: Vec::new(),
         });
@@ -156,8 +192,10 @@ fn package_from_dir(dir: &Path) -> Result<Package, String> {
             entry: path,
             name,
             dependencies: manifest.dependencies.clone(),
+            version: manifest.version.clone(),
             manifest: Some(manifest),
             native_link: NativeLink::default(),
+            targets: Vec::new(),
             modules: Vec::new(),
         });
     }
@@ -180,6 +218,14 @@ fn package_from_dir(dir: &Path) -> Result<Package, String> {
         .and_then(string_return)
         .ok_or_else(|| "Package.vl must define package_entry() returning a String".to_string())?;
     let path = dir.join(entry);
+    if !path.is_file() {
+        return Err(format!("entry '{}' from Package.vl was not found", path.display()));
+    }
+    let version = program.functions.iter().find(|f| f.name == "package_version")
+        .map(|function| string_return(function).ok_or_else(|| {
+            "Package.vl: package_version() must return a literal String".to_string()
+        }))
+        .transpose()?;
     let name = program
         .functions
         .iter()
@@ -206,6 +252,9 @@ fn package_from_dir(dir: &Path) -> Result<Package, String> {
             }),
         )
     };
+    let targets = manifest_list("package_targets")?.iter()
+        .map(|target| BuildTarget::parse(target))
+        .collect::<Result<Vec<_>, _>>()?;
     let native_link = NativeLink {
         libraries: manifest_list("package_link_libraries")?,
         library_paths: manifest_list("package_link_paths")?,
@@ -222,6 +271,8 @@ fn package_from_dir(dir: &Path) -> Result<Package, String> {
         modules,
         dependencies,
         native_link,
+        version,
+        targets,
     })
 }
 
@@ -441,6 +492,7 @@ pub struct NativeLink {
 
 #[derive(Default)]
 pub struct NativeFlags {
+    profile: BuildProfile,
     compile: Vec<String>,
     link: Vec<String>,
 }
@@ -535,8 +587,13 @@ fn split_pkg_config_flags(flags: &str) -> Result<Vec<String>, String> {
 }
 
 impl NativeFlags {
+    pub fn with_profile(mut self, profile: BuildProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
     /// A pkg-config file lets consumers retrieve the archive's native flags.
-    pub fn write_metadata(&self, archive: &Path) -> Result<(), String> {
+    pub fn write_metadata(&self, archive: &Path, version: Option<&str>) -> Result<(), String> {
         let archive = archive.canonicalize()
             .map_err(|e| format!("cannot resolve archive '{}': {e}", archive.display()))?;
         let path = archive.with_extension("pc");
@@ -548,7 +605,8 @@ impl NativeFlags {
             .chain(self.link.iter().cloned())
             .map(|arg| escape(&arg)).collect::<Vec<_>>().join(" ");
         let cflags = self.compile.iter().map(|arg| escape(arg)).collect::<Vec<_>>().join(" ");
-        fs::write(&path, format!("Name: {name}\nDescription: Velo static library\nVersion: 0\nLibs: {libs}\nCflags: {cflags}\n"))
+        let version = version.unwrap_or("0");
+        fs::write(&path, format!("Name: {name}\nDescription: Velo static library\nVersion: {version}\nLibs: {libs}\nCflags: {cflags}\n"))
             .map_err(|e| format!("cannot write '{}': {e}", path.display()))
     }
 }
@@ -565,7 +623,7 @@ pub fn build_binary_with_flags(ir: &str, out: &Path, flags: &NativeFlags) -> Res
 
     let (sources, includes) = find_runtime()?;
     let mut cmd = Command::new("clang");
-    cmd.arg("-O0").arg("-Wno-override-module").arg(&ir_path);
+    cmd.args(flags.profile.clang_flags()).arg("-Wno-override-module").arg(&ir_path);
     for source in &sources {
         cmd.arg(source);
     }
@@ -606,7 +664,7 @@ pub fn build_library_with_flags(ir: &str, out: &Path, flags: &NativeFlags) -> Re
     let mut objects = Vec::new();
 
     let mut cmd = Command::new("clang");
-    cmd.arg("-O0").arg("-Wno-override-module").arg("-c").arg(&ir_path);
+    cmd.args(flags.profile.clang_flags()).arg("-Wno-override-module").arg("-c").arg(&ir_path);
     for include in &includes {
         cmd.arg("-I").arg(include);
     }
@@ -621,7 +679,7 @@ pub fn build_library_with_flags(ir: &str, out: &Path, flags: &NativeFlags) -> Re
     for (idx, source) in sources.iter().enumerate() {
         let rt_obj = tmp_dir.join(format!("velo-rt-{}-{idx}.o", std::process::id()));
         let mut cmd = Command::new("clang");
-        cmd.arg("-O0").arg("-c").arg(source).arg("-o").arg(&rt_obj);
+        cmd.args(flags.profile.clang_flags()).arg("-c").arg(source).arg("-o").arg(&rt_obj);
         for include in &includes {
             cmd.arg("-I").arg(include);
         }
