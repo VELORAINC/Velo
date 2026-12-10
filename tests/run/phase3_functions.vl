@@ -1,17 +1,17 @@
 fn saludar(a nombre: String) => String {
-    return "Hola, " + nombre;
+    return ("Hola, " + nombre);
 }
 
 fn sumar(_ a: Int, _ b: Int) => Int {
-    return a + b;
+    return (a + b);
 }
 
 fn sumar_etiquetado(a: Int, b: Int) => Int {
-    return a + b;
+    return (a + b);
 }
 
 fn con_default(a: Int, b: Int = 10) => Int {
-    return a + b;
+    return (a + b);
 }
 
 fn promedio(xs: Int...) => Double {
@@ -19,7 +19,7 @@ fn promedio(xs: Int...) => Double {
     for x in xs {
         total = total + x;
     }
-    return Double(total) / Double(count(xs));
+    return (Double(total) / Double(count(xs)));
 }
 
 fn incrementar(x: inout Int) {
@@ -27,23 +27,23 @@ fn incrementar(x: inout Int) {
 }
 
 fn doble(x: Int) => Int {
-    return x * 2;
+    return (x * 2);
 }
 
 fn aplicar(x: Int, f: (Int) => Int) => Int {
-    return f(x);
+    return (f(x));
 }
 
 fn make_adder(n: Int) => (Int) => Int {
-    return { (x: Int) => x + n };
+    return ({ (x: Int) => x + n });
 }
 
 fn make_counter() => () => Int {
     var n = 0;
-    return {
+    return ({
         () => n = n + 1;
-        return n;
-    };
+        return (n);
+    });
 }
 
 fn main() {
@@ -79,7 +79,7 @@ fn main() {
     show(contador);
 
     fn triple(x: Int) => Int {
-        return x * 3;
+        return (x * 3);
     }
     show(triple(4));
     show(aplicar(x: 2, f: triple));

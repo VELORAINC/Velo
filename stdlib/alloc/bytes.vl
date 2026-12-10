@@ -25,11 +25,11 @@ class Bytes {
     }
 
     fn len() => Int {
-        return velo_bytes_len(self.handle);
+        return (velo_bytes_len(self.handle));
     }
 
     fn get(index: Int) => Int {
-        return velo_bytes_get(self.handle, index);
+        return (velo_bytes_get(self.handle, index));
     }
 
     fn set(index: Int, value: Int) {
@@ -45,34 +45,34 @@ class Bytes {
     }
 
     fn is_valid_utf8() => Bool {
-        return velo_bytes_is_valid_utf8(self.handle) != 0;
+        return (velo_bytes_is_valid_utf8(self.handle) != 0);
     }
 
     fn to_string_lossy() => String {
-        return velo_bytes_to_string_lossy(self.handle);
+        return (velo_bytes_to_string_lossy(self.handle));
     }
 
     fn to_hex() => String {
-        return velo_bytes_to_hex(self.handle);
+        return (velo_bytes_to_hex(self.handle));
     }
 }
 
 fn bytes_empty() => Bytes {
-    return Bytes(handle: velo_bytes_new(0));
+    return (Bytes(handle: velo_bytes_new(0)));
 }
 
 fn bytes_with_capacity(capacity: Int) => Bytes {
-    return Bytes(handle: velo_bytes_new(capacity));
+    return (Bytes(handle: velo_bytes_new(capacity)));
 }
 
 fn bytes_from_string(text: String) => Bytes {
-    return Bytes(handle: velo_bytes_from_string(text));
+    return (Bytes(handle: velo_bytes_from_string(text)));
 }
 
 fn read_file_bytes(path: String) => Bytes? {
     const handle = velo_fs_read_bytes(path);
-    if velo_ptr_is_null(handle) != 0 {
-        return nil;
+    if (velo_ptr_is_null(handle) != 0) {
+        return (nil);
     }
-    return Bytes(handle: handle);
+    return (Bytes(handle: handle));
 }

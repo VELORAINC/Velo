@@ -8,11 +8,11 @@ class Deque<T> {
     }
 
     fn len() => Int {
-        return count(self.items);
+        return (count(self.items));
     }
 
     fn is_empty() => Bool {
-        return count(self.items) == 0;
+        return (count(self.items) == 0);
     }
 
     fn push_back(value: T) {
@@ -24,32 +24,32 @@ class Deque<T> {
     }
 
     fn pop_back() => T? {
-        if count(self.items) == 0 {
-            return nil;
+        if (count(self.items) == 0) {
+            return (nil);
         }
         const last = count(self.items) - 1;
-        return remove_at(self.items, last);
+        return (remove_at(self.items, last));
     }
 
     fn pop_front() => T? {
-        if count(self.items) == 0 {
-            return nil;
+        if (count(self.items) == 0) {
+            return (nil);
         }
-        return remove_at(self.items, 0);
+        return (remove_at(self.items, 0));
     }
 
     fn first() => T? {
-        if count(self.items) == 0 {
-            return nil;
+        if (count(self.items) == 0) {
+            return (nil);
         }
-        return self.items[0];
+        return (self.items[0]);
     }
 
     fn last() => T? {
-        if count(self.items) == 0 {
-            return nil;
+        if (count(self.items) == 0) {
+            return (nil);
         }
-        return self.items[count(self.items) - 1];
+        return (self.items[count(self.items) - 1]);
     }
 
     fn clear() {

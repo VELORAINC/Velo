@@ -9,44 +9,44 @@ class Set<T> {
     }
 
     fn len() => Int {
-        return count(self.items);
+        return (count(self.items));
     }
 
     fn is_empty() => Bool {
-        return count(self.items) == 0;
+        return (count(self.items) == 0);
     }
 
     fn contains(value: T) => Bool {
         for item in self.items {
-            if item == value {
-                return true;
+            if (item == value) {
+                return (true);
             }
         }
-        return false;
+        return (false);
     }
 
     fn add(value: T) => Bool {
-        if self.contains(value) {
-            return false;
+        if (self.contains(value)) {
+            return (false);
         }
         append(self.items, value);
-        return true;
+        return (true);
     }
 
     fn remove(value: T) => Bool {
         var i: Int = 0;
         while i < count(self.items) {
-            if self.items[i] == value {
+            if (self.items[i] == value) {
                 remove_at(self.items, i);
-                return true;
+                return (true);
             }
             i = i + 1;
         }
-        return false;
+        return (false);
     }
 
     fn to_list() => List[T] {
-        return self.items;
+        return (self.items);
     }
 
     fn clear() {

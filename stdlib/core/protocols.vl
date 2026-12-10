@@ -10,5 +10,5 @@ protocol Debug { }
 protocol Display { }
 
 fn clone<T>(value: T) => T {
-    return value;
+    return (value);
 }

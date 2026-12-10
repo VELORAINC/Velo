@@ -5,19 +5,19 @@ fn velo_sum_ints(items: List[Int]) => Int {
     for item in items {
         total = total + item;
     }
-    return total;
+    return (total);
 }
 
 fn velo_max_int_list(items: List[Int]) => Int {
     var best: Int = items[0];
     var i: Int = 1;
     while i < count(items) {
-        if items[i] > best {
+        if (items[i] > best) {
             best = items[i];
         }
         i = i + 1;
     }
-    return best;
+    return (best);
 }
 
 // Generic collection helpers. Closures stay in Velo, so these need no runtime
@@ -28,44 +28,44 @@ fn list_map<T, U>(items: List[T], transform: (T) => U) => List[U] {
     for item in items {
         append(out, transform(item));
     }
-    return out;
+    return (out);
 }
 
 fn list_filter<T>(items: List[T], keep: (T) => Bool) => List[T] {
     var out: List[T] = [];
     for item in items {
-        if keep(item) {
+        if (keep(item)) {
             append(out, item);
         }
     }
-    return out;
+    return (out);
 }
 
 fn list_find<T>(items: List[T], matches: (T) => Bool) => T? {
     for item in items {
-        if matches(item) {
-            return item;
+        if (matches(item)) {
+            return (item);
         }
     }
-    return nil;
+    return (nil);
 }
 
 fn list_any<T>(items: List[T], matches: (T) => Bool) => Bool {
     for item in items {
-        if matches(item) {
-            return true;
+        if (matches(item)) {
+            return (true);
         }
     }
-    return false;
+    return (false);
 }
 
 fn list_all<T>(items: List[T], matches: (T) => Bool) => Bool {
     for item in items {
-        if !matches(item) {
-            return false;
+        if (!matches(item)) {
+            return (false);
         }
     }
-    return true;
+    return (true);
 }
 
 fn list_fold<T, U>(items: List[T], initial: U, combine: (U, T) => U) => U {
@@ -73,7 +73,7 @@ fn list_fold<T, U>(items: List[T], initial: U, combine: (U, T) => U) => U {
     for item in items {
         acc = combine(acc, item);
     }
-    return acc;
+    return (acc);
 }
 
 fn list_take<T>(items: List[T], amount: Int) => List[T] {
@@ -83,7 +83,7 @@ fn list_take<T>(items: List[T], amount: Int) => List[T] {
         append(out, items[i]);
         i = i + 1;
     }
-    return out;
+    return (out);
 }
 
 fn list_skip<T>(items: List[T], amount: Int) => List[T] {
@@ -93,7 +93,7 @@ fn list_skip<T>(items: List[T], amount: Int) => List[T] {
         append(out, items[i]);
         i = i + 1;
     }
-    return out;
+    return (out);
 }
 
 fn list_reversed<T>(items: List[T]) => List[T] {
@@ -103,5 +103,5 @@ fn list_reversed<T>(items: List[T]) => List[T] {
         append(out, items[i]);
         i = i - 1;
     }
-    return out;
+    return (out);
 }

@@ -22,88 +22,88 @@ extern fn velo_fs_list_dir(path: String) => List[String];
 extern fn velo_fs_temp_dir() => String;
 
 fn path_join(a: String, b: String) => String {
-    return velo_path_join(a, b);
+    return (velo_path_join(a, b));
 }
 
 fn path_parent(path: String) => String? {
     const parent = velo_path_parent(path);
-    if count(parent) > 0 {
-        return parent;
+    if (count(parent) > 0) {
+        return (parent);
     }
-    return nil;
+    return (nil);
 }
 
 fn path_name(path: String) => String {
-    return velo_path_name(path);
+    return (velo_path_name(path));
 }
 
 fn path_extension(path: String) => String? {
     const ext = velo_path_extension(path);
-    if count(ext) > 0 {
-        return ext;
+    if (count(ext) > 0) {
+        return (ext);
     }
-    return nil;
+    return (nil);
 }
 
 fn path_exists(path: String) => Bool {
-    return velo_fs_exists(path) != 0;
+    return (velo_fs_exists(path) != 0);
 }
 
 fn path_is_dir(path: String) => Bool {
-    return velo_fs_is_dir(path) != 0;
+    return (velo_fs_is_dir(path) != 0);
 }
 
 fn path_is_file(path: String) => Bool {
-    return velo_fs_is_file(path) != 0;
+    return (velo_fs_is_file(path) != 0);
 }
 
 fn file_size(path: String) => Int? {
     const size = velo_fs_file_size(path);
-    if size >= 0 {
-        return size;
+    if (size >= 0) {
+        return (size);
     }
-    return nil;
+    return (nil);
 }
 
 fn read_file(path: String) => String? {
-    if velo_fs_read_string(path) == 0 {
-        return velo_fs_result();
+    if (velo_fs_read_string(path) == 0) {
+        return (velo_fs_result());
     }
-    return nil;
+    return (nil);
 }
 
 fn write_file(path: String, text: String) => Bool {
-    return velo_fs_write_string(path, text) == 0;
+    return (velo_fs_write_string(path, text) == 0);
 }
 
 fn append_file(path: String, text: String) => Bool {
-    return velo_fs_append_string(path, text) == 0;
+    return (velo_fs_append_string(path, text) == 0);
 }
 
 fn create_dir(path: String) => Bool {
-    return velo_fs_create_dir(path) == 0;
+    return (velo_fs_create_dir(path) == 0);
 }
 
 fn create_dir_all(path: String) => Bool {
-    return velo_fs_create_dir_all(path) == 0;
+    return (velo_fs_create_dir_all(path) == 0);
 }
 
 fn remove_file(path: String) => Bool {
-    return velo_fs_remove_file(path) == 0;
+    return (velo_fs_remove_file(path) == 0);
 }
 
 fn remove_dir_all(path: String) => Bool {
-    return velo_fs_remove_dir_all(path) == 0;
+    return (velo_fs_remove_dir_all(path) == 0);
 }
 
 fn rename_path(from: String, to: String) => Bool {
-    return velo_fs_rename(from, to) == 0;
+    return (velo_fs_rename(from, to) == 0);
 }
 
 fn list_dir(path: String) => List[String] {
-    return velo_fs_list_dir(path);
+    return (velo_fs_list_dir(path));
 }
 
 fn temp_dir() => String {
-    return velo_fs_temp_dir();
+    return (velo_fs_temp_dir());
 }

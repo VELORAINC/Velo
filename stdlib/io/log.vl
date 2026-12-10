@@ -24,13 +24,13 @@ fn panic_message(message: String) {
 }
 
 fn assert(condition: Bool, message: String) {
-    if !condition {
+    if (!condition) {
         velo_panic_message(message);
     }
 }
 
 fn precondition(condition: Bool, message: String) {
-    if !condition {
+    if (!condition) {
         velo_panic_message(message);
     }
 }

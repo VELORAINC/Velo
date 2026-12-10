@@ -5,7 +5,7 @@ fn main() {
 
     show(greeting);
 
-    if x < y {
+    if (x < y) {
         y = y + x;
         show(y);
     } else {

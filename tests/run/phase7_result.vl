@@ -1,13 +1,13 @@
 fn parse(value: Int) => Result<Int, String> {
-    if value < 0 {
-        return Result.err("negativo");
+    if (value < 0) {
+        return (Result.err("negativo"));
     }
-    return Result.ok(value * 2);
+    return (Result.ok(value * 2));
 }
 
 fn double(value: Int) => Result<Int, String> {
     const n = parse(value)?;
-    return Result.ok(n + 1);
+    return (Result.ok(n + 1));
 }
 
 fn main() {

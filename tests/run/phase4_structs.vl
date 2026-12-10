@@ -3,11 +3,11 @@ struct Point {
     var y: Int;
 
     fn sum(a other: Point) => Point {
-        return Point(x: x + other.x, y: y + other.y);
+        return (Point(x: x + other.x, y: y + other.y));
     }
 
     fn norm2() => Int {
-        return x * x + y * y;
+        return (x * x + y * y);
     }
 
     mutating fn move(dx: Int, dy: Int) {
@@ -24,7 +24,7 @@ struct Counter {
     }
 
     fn get() => Int {
-        return value;
+        return (value);
     }
 
     mutating fn add(n: Int) {
@@ -32,7 +32,7 @@ struct Counter {
     }
 
     mutating fn bumper() => () => Void {
-        return { () => value = value + 1; };
+        return ({ () => value = value + 1; });
     }
 }
 
@@ -42,7 +42,7 @@ struct Pair {
 }
 
 fn add_points(a: Point, b: Point) => Point {
-    return a.sum(a: b);
+    return (a.sum(a: b));
 }
 
 fn main() {

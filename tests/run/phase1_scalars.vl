@@ -1,7 +1,7 @@
 alias Edad = Int;
 
 fn doble(n: Int) => Int {
-    return n * 2;
+    return (n * 2);
 }
 
 fn main() {

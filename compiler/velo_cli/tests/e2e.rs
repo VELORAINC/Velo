@@ -68,7 +68,7 @@ fn main() {
 
     show(greeting);
 
-    if x < y {
+    if (x < y) {
         y = y + x;
         show(y);
     }
@@ -104,7 +104,7 @@ fn main() {
     var ok: Bool = true;
     var n: Int = 3;
 
-    if ok {
+    if (ok) {
         show(n == 3);
         show(n != 4);
         show(n < 4);
@@ -125,6 +125,89 @@ fn main() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "true\ntrue\ntrue\ntrue\nfalse\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn supports_compound_assignment() {
+    let dir = tmp_dir("compound");
+    let file = write_vl(
+        &dir,
+        "compound.vl",
+        r#"
+struct Punto {
+    var x: Int;
+    var y: Int;
+}
+
+fn main() {
+    var total = 1;
+    total += 4;
+    total -= 2;
+    total *= 5;
+    total /= 3;
+    total %= 4;
+    show(total);
+
+    var texto = "a";
+    texto += "b";
+    show(texto);
+
+    var xs: List[Int] = [10, 20];
+    xs[0] += 5;
+    show(xs[0]);
+
+    var p = Punto(x: 1, y: 2);
+    p.x += 9;
+    show(p.x);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1\nab\n15\n10\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn requires_parentheses_in_if_and_return() {
+    let dir = tmp_dir("parens");
+    let if_file = write_vl(
+        &dir,
+        "if.vl",
+        r#"
+fn main() {
+    if true {
+        show(1);
+    }
+}
+"#,
+    );
+    let stderr = compile_error(&if_file);
+    assert!(stderr.contains("expected '(' after 'if'"), "stderr: {stderr}");
+
+    let return_file = write_vl(
+        &dir,
+        "return.vl",
+        r#"
+fn value() => Int {
+    return 1;
+}
+
+fn main() {
+    show(value());
+}
+"#,
+    );
+    let stderr = compile_error(&return_file);
+    assert!(
+        stderr.contains("return values must be wrapped in parentheses"),
+        "stderr: {stderr}"
     );
     let _ = fs::remove_dir_all(dir);
 }
@@ -177,7 +260,7 @@ fn main_can_return_exit_code() {
         "exit.vl",
         r#"
 fn main() => Int {
-    return 7;
+    return (7);
 }
 "#,
     );
@@ -264,7 +347,7 @@ fn supports_function_return_in_expression() {
         "fnret.vl",
         r#"
 fn add(a: Int, b: Int) => Int {
-    return a + b;
+    return (a + b);
 }
 
 fn main() {
@@ -291,10 +374,10 @@ fn supports_returns_in_all_branches() {
         "branches.vl",
         r#"
 fn sign(n: Int) => Int {
-    if n < 0 {
-        return -1;
+    if (n < 0) {
+        return (-1);
     } else {
-        return 1;
+        return (1);
     }
 }
 
@@ -324,9 +407,9 @@ fn supports_else_if() {
 fn main() {
     var n: Int = 2;
 
-    if n == 1 {
+    if (n == 1) {
         show(1);
-    } else if n == 2 {
+    } else if (n == 2) {
         show(2);
     } else {
         show(3);
@@ -352,7 +435,7 @@ fn rejects_out_of_scope_variable() {
         "scope.vl",
         r#"
 fn main() {
-    if true {
+    if (true) {
         var hidden: Int = 1;
         show(hidden);
     }
@@ -378,7 +461,7 @@ fn rejects_shadowing() {
         r#"
 fn main() {
     var x: Int = 1;
-    if true {
+    if (true) {
         var x: Int = 2;
         show(x);
     }
@@ -460,7 +543,7 @@ fn rejects_old_arrow_syntax() {
         "arrow.vl",
         r#"
 fn value() -> Int {
-    return 1;
+    return (1);
 }
 "#,
     );
@@ -485,7 +568,7 @@ fn main() {
     var x: Int = 2 + 3 * 4;
     show(x);
     show((2 + 3) * 4);
-    if 1 + 1 == 2 {
+    if (1 + 1 == 2) {
         show("ok");
     }
 }
@@ -509,10 +592,10 @@ fn supports_optionals_end_to_end() {
         "optionals.vl",
         r#"
 fn find(ok: Bool) => Int? {
-    if ok {
-        return 42;
+    if (ok) {
+        return (42);
     }
-    return nil;
+    return (nil);
 }
 
 fn main() {
@@ -549,23 +632,23 @@ fn supports_optional_binding_and_string_optionals() {
         "iflet.vl",
         r#"
 fn maybe(ok: Bool) => String? {
-    if ok {
-        return "value";
+    if (ok) {
+        return ("value");
     }
-    return nil;
+    return (nil);
 }
 
 fn main() {
     const a: String? = maybe(true);
     const b: String? = maybe(false);
 
-    if const x = a {
+    if (const x = a) {
         show(x);
     } else {
         show("none");
     }
 
-    if const y = b {
+    if (const y = b) {
         show(y);
     } else {
         show("none");
@@ -621,7 +704,7 @@ fn supports_local_type_inference() {
         "inference.vl",
         r#"
 fn add(a: Int, b: Int) => Int {
-    return a + b;
+    return (a + b);
 }
 
 fn main() {
@@ -680,7 +763,7 @@ fn supports_double_and_float() {
         "floats.vl",
         r#"
 fn half(x: Double) => Double {
-    return x / 2.0;
+    return (x / 2.0);
 }
 
 fn main() {
@@ -757,10 +840,10 @@ fn main() {
     }
 
     for i in 0..<10 {
-        if i == 2 {
+        if (i == 2) {
             continue;
         }
-        if i == 5 {
+        if (i == 5) {
             break;
         }
         show(i);
@@ -839,10 +922,10 @@ fn supports_match_and_repeat_while() {
         r#"
 fn classify(n: Int) => String {
     match n {
-        when 0: return "cero";
-        when 1...5: return "bajo";
-        when 6..<10: return "medio";
-        when _: return "alto";
+        when 0: return ("cero");
+        when 1...5: return ("bajo");
+        when 6..<10: return ("medio");
+        when _: return ("alto");
     }
 }
 
@@ -897,10 +980,10 @@ fn main() {
     var visited = 0;
     outer: for i in 0..<4 {
         for j in 0..<4 {
-            if j == 2 {
+            if (j == 2) {
                 continue outer;
             }
-            if i == 3 {
+            if (i == 3) {
                 break outer;
             }
             visited = visited + 1;
@@ -1136,11 +1219,11 @@ fn supports_function_parameters() {
         "functions.vl",
         r#"
 fn saludar(a nombre: String) => String {
-    return "Hola, " + nombre;
+    return ("Hola, " + nombre);
 }
 
 fn con_default(a: Int, b: Int = 10) => Int {
-    return a + b;
+    return (a + b);
 }
 
 fn promedio(xs: Int...) => Double {
@@ -1148,7 +1231,7 @@ fn promedio(xs: Int...) => Double {
     for x in xs {
         total = total + x;
     }
-    return Double(total) / Double(count(xs));
+    return (Double(total) / Double(count(xs)));
 }
 
 fn incrementar(x: inout Int) {
@@ -1187,15 +1270,15 @@ fn supports_function_values_and_closures() {
         "closures.vl",
         r#"
 fn doble(x: Int) => Int {
-    return x * 2;
+    return (x * 2);
 }
 
 fn aplicar(x: Int, f: (Int) => Int) => Int {
-    return f(x);
+    return (f(x));
 }
 
 fn make_adder(n: Int) => (Int) => Int {
-    return { (x: Int) => x + n };
+    return ({ (x: Int) => x + n });
 }
 
 fn main() {
@@ -1216,7 +1299,7 @@ fn main() {
     show(contador);
 
     fn triple(x: Int) => Int {
-        return x * 3;
+        return (x * 3);
     }
     show(triple(4));
 
@@ -1246,7 +1329,7 @@ fn rejects_missing_argument_label() {
         "labels.vl",
         r#"
 fn saludar(a nombre: String) => String {
-    return nombre;
+    return (nombre);
 }
 
 fn main() {
@@ -1319,7 +1402,7 @@ fn supports_local_imports() {
         "util.vl",
         r#"
 fn doble(x: Int) => Int {
-    return x * 2;
+    return (x * 2);
 }
 "#,
     );
@@ -1352,7 +1435,7 @@ fn rejects_circular_imports() {
         "a.vl",
         r#"
 import "b.vl";
-fn a() => Int { return 1; }
+fn a() => Int { return (1); }
 "#,
     );
     write_vl(
@@ -1360,7 +1443,7 @@ fn a() => Int { return 1; }
         "b.vl",
         r#"
 import "a.vl";
-fn b() => Int { return 2; }
+fn b() => Int { return (2); }
 "#,
     );
     let file = write_vl(
@@ -1384,7 +1467,7 @@ fn supports_logical_operators_and_short_circuit() {
         "logical.vl",
         r#"
 fn has(m: Map[String, Int], k: String) => Bool {
-    return m[k] != nil;
+    return (m[k] != nil);
 }
 
 fn main() {
@@ -1393,7 +1476,7 @@ fn main() {
     show(1 < 2 && 3 < 4);
 
     var x: Int? = nil;
-    if x != nil && x! > 0 {
+    if (x != nil && x! > 0) {
         show("positivo");
     } else {
         show("sin valor");
@@ -1448,10 +1531,10 @@ fn supports_arithmetic_precedence_conversions_and_recursion() {
         "basics.vl",
         r#"
 fn fact(n: Int) => Int {
-    if n <= 1 {
-        return 1;
+    if (n <= 1) {
+        return (1);
     }
-    return n * fact(n - 1);
+    return (n * fact(n - 1));
 }
 
 fn main() {
@@ -1499,7 +1582,7 @@ struct Point {
     var y: Int;
 
     fn sum(a other: Point) => Point {
-        return Point(x: x + other.x, y: y + other.y);
+        return (Point(x: x + other.x, y: y + other.y));
     }
 
     mutating fn move(dx: Int) {
@@ -1545,7 +1628,7 @@ struct Counter {
     }
 
     fn get() => Int {
-        return value;
+        return (value);
     }
 
     mutating fn add(n: Int) {
@@ -1553,7 +1636,7 @@ struct Counter {
     }
 
     mutating fn bumper() => () => Void {
-        return { () => value = value + 1; };
+        return ({ () => value = value + 1; });
     }
 }
 
@@ -1591,7 +1674,7 @@ struct P {
     var x: Int;
     fn bad() => Int {
         x = 3;
-        return x;
+        return (x);
     }
 }
 
@@ -1677,9 +1760,9 @@ fn supports_tuple_patterns_and_nested_closures() {
         r#"
 fn classify(pair: (Int, Int)) => String {
     match pair {
-        when (0, _): return "eje-y";
-        when (_, 0): return "eje-x";
-        when _: return "otro";
+        when (0, _): return ("eje-y");
+        when (_, 0): return ("eje-x");
+        when _: return ("otro");
     }
 }
 
@@ -1721,7 +1804,7 @@ struct Point {
     var x: Int;
     var y: Int;
     fn sum(a other: Point) => Point {
-        return Point(x: x + other.x, y: y + other.y);
+        return (Point(x: x + other.x, y: y + other.y));
     }
 }
 "#,
@@ -1764,7 +1847,7 @@ struct Math {
         for x in xs {
             total = total + x;
         }
-        return total;
+        return (total);
     }
 }
 
@@ -1792,8 +1875,8 @@ fn rejects_duplicate_function() {
         &dir,
         "duplicate.vl",
         r#"
-fn f() => Int { return 1; }
-fn f() => Int { return 2; }
+fn f() => Int { return (1); }
+fn f() => Int { return (2); }
 
 fn main() {
     show(f());
@@ -1822,9 +1905,9 @@ enum Token {
 
     fn label() => String {
         match self {
-            when Token.number(n): return "num {n}";
-            when Token.word(w): return "word {w}";
-            when Token.end: return "end";
+            when Token.number(n): return ("num {n}");
+            when Token.word(w): return ("word {w}");
+            when Token.end: return ("end");
         }
     }
 }
@@ -1861,8 +1944,8 @@ fn supports_class_inheritance_and_dynamic_dispatch() {
 class A {
     var x: Int;
     init(x: Int) { self.x = x; }
-    fn value() => Int { return x; }
-    fn label() => String { return "A"; }
+    fn value() => Int { return (x); }
+    fn label() => String { return ("A"); }
 }
 
 class B: A {
@@ -1871,8 +1954,8 @@ class B: A {
         super.init(x: x);
         self.y = y;
     }
-    override fn value() => Int { return x + y; }
-    override fn label() => String { return super.label() + "B"; }
+    override fn value() => Int { return (x + y); }
+    override fn label() => String { return (super.label() + "B"); }
 }
 
 fn main() {
@@ -1905,7 +1988,7 @@ fn supports_casting_and_optional_chaining() {
 class A {
     var name: String;
     init(name: String) { self.name = name; }
-    fn hello() => String { return "hola " + name; }
+    fn hello() => String { return ("hola " + name); }
 }
 
 class B: A {
@@ -1950,10 +2033,10 @@ fn rejects_missing_override() {
         "override.vl",
         r#"
 class A {
-    fn value() => Int { return 1; }
+    fn value() => Int { return (1); }
 }
 class B: A {
-    fn value() => Int { return 2; }
+    fn value() => Int { return (2); }
 }
 fn main() {
     show(B().value());
@@ -2001,7 +2084,7 @@ fn supports_generic_functions_and_types() {
 struct Box<T> {
     var value: T;
     init(value: T) { self.value = value; }
-    fn get() => T { return value; }
+    fn get() => T { return (value); }
 }
 
 enum Maybe<T> {
@@ -2009,8 +2092,8 @@ enum Maybe<T> {
     case some(T);
     fn is_some() => Bool {
         match self {
-            when Maybe.some(_): return true;
-            when Maybe.none: return false;
+            when Maybe.some(_): return (true);
+            when Maybe.none: return (false);
         }
     }
 }
@@ -2018,10 +2101,10 @@ enum Maybe<T> {
 class Holder<T> {
     var value: T;
     init(value: T) { self.value = value; }
-    fn get() => T { return value; }
+    fn get() => T { return (value); }
 }
 
-fn identity<T>(x: T) => T { return x; }
+fn identity<T>(x: T) => T { return (x); }
 
 fn main() {
     var b = Box<Int>(value: 5);
@@ -2067,14 +2150,14 @@ struct Circle: Shape {
     var name: String;
     var r: Double;
     init(name: String, r: Double) { self.name = name; self.r = r; }
-    fn area() => Double { return 3.0 * r * r; }
+    fn area() => Double { return (3.0 * r * r); }
 }
 
 struct Square: Shape {
     var name: String;
     var side: Double;
     init(name: String, side: Double) { self.name = name; self.side = side; }
-    fn area() => Double { return side * side; }
+    fn area() => Double { return (side * side); }
 }
 
 fn main() {
@@ -2114,7 +2197,7 @@ protocol Container {
 struct Box: Container {
     var value: Int;
     init(value: Int) { self.value = value; }
-    fn first() => Int { return value; }
+    fn first() => Int { return (value); }
 }
 
 fn show_first<C: Container>(c: C) {
@@ -2153,11 +2236,11 @@ struct Number {
 }
 
 extension Number: Doubler {
-    fn doubled() => Int { return value * 2; }
+    fn doubled() => Int { return (value * 2); }
 }
 
 extension Number {
-    fn tripled() => Int { return value * 3; }
+    fn tripled() => Int { return (value * 3); }
 }
 
 fn main() {
@@ -2220,7 +2303,7 @@ struct S {
     var x: Int;
     init(x: Int) { self.x = x; }
 }
-fn use_p<T: P>(x: T) => Int { return x.value(); }
+fn use_p<T: P>(x: T) => Int { return (x.value()); }
 fn main() {
     show(use_p(S(x: 1)));
 }
@@ -2254,7 +2337,7 @@ struct Box<T>: P {
         self.name = name;
         self.v = v;
     }
-    fn value() => Int { return 1; }
+    fn value() => Int { return (1); }
 }
 
 fn main() {
@@ -2310,7 +2393,7 @@ fn builds_c_export_library() {
         r#"
 @c_export
 fn velo_sum(a: Int, b: Int) => Int {
-    return a + b;
+    return (a + b);
 }
 "#,
     );
@@ -2392,11 +2475,11 @@ fn builds_package_manifest() {
         &dir,
         "Package.vl",
         r#"
-fn package_name() => String { return "Demo"; }
-fn package_entry() => String { return "Main.vl"; }
-fn package_version() => String { return "0.1.0"; }
-fn package_modules() => List[String] { return ["EditorCore"]; }
-fn package_dependencies() => List[String] { return ["SyntaxEngine"]; }
+fn package_name() => String { return ("Demo"); }
+fn package_entry() => String { return ("Main.vl"); }
+fn package_version() => String { return ("0.1.0"); }
+fn package_modules() => List[String] { return (["EditorCore"]); }
+fn package_dependencies() => List[String] { return (["SyntaxEngine"]); }
 "#,
     );
     write_vl(
@@ -2405,7 +2488,7 @@ fn package_dependencies() => List[String] { return ["SyntaxEngine"]; }
         r#"
 module EditorCore {
     public fn greeting() => String {
-        return "hola proyecto";
+        return ("hola proyecto");
     }
 }
 
@@ -2441,10 +2524,10 @@ fn package_manifest_declares_modules_and_dependencies() {
         &dir,
         "Package.vl",
         r#"
-fn package_name() => String { return "Demo"; }
-fn package_entry() => String { return "Main.vl"; }
-fn package_modules() => List[String] { return ["EditorCore", "SyntaxEngine"]; }
-fn package_dependencies() => List[String] { return ["core"]; }
+fn package_name() => String { return ("Demo"); }
+fn package_entry() => String { return ("Main.vl"); }
+fn package_modules() => List[String] { return (["EditorCore", "SyntaxEngine"]); }
+fn package_dependencies() => List[String] { return (["core"]); }
 "#,
     );
     write_vl(&dir, "Main.vl", "fn main() {}\n");
@@ -2489,7 +2572,7 @@ fn lists_symbols_json() {
         r#"
 // Saluda.
 fn hello(name: String) => String {
-    return name;
+    return (name);
 }
 
 struct Point {
@@ -2720,7 +2803,7 @@ fn main() {
     a.next = b;
 
     var holder = Node(name: "h");
-    if true {
+    if (true) {
         var child = Child(name: "c", parent: holder);
         show(child.parent.name);
     }
@@ -2760,7 +2843,7 @@ fn borrow(v: Value) {
 }
 
 fn identity(v: Value) => Value {
-    return v;
+    return (v);
 }
 
 fn main() {
@@ -2966,7 +3049,7 @@ fn repl_persists_declarations_and_evaluates_expressions() {
         let stdin = child.stdin.as_mut().expect("repl stdin");
         stdin
             .write_all(
-                b"var x = 2;\nx = x + 3;\nshow(x);\nfn double(n: Int) => Int { return n * 2; }\nshow(double(7));\n1 + 2\n:quit\n",
+                b"var x = 2;\nx = x + 3;\nshow(x);\nfn double(n: Int) => Int { return (n * 2); }\nshow(double(7));\n1 + 2\n:quit\n",
             )
             .expect("write repl input");
     }
@@ -3071,15 +3154,15 @@ fn result_propagation_and_collection_helpers() {
         "result.vl",
         r#"
 fn parse(value: Int) => Result<Int, String> {
-    if value < 0 {
-        return Result.err("negativo");
+    if (value < 0) {
+        return (Result.err("negativo"));
     }
-    return Result.ok(value * 2);
+    return (Result.ok(value * 2));
 }
 
 fn double(value: Int) => Result<Int, String> {
     const n = parse(value)?;
-    return Result.ok(n + 1);
+    return (Result.ok(n + 1));
 }
 
 fn main() {
@@ -3246,15 +3329,15 @@ module Math {
     }
 
     public fn make(x: Int) => Point {
-        return Point(x: x, y: 0);
+        return (Point(x: x, y: 0));
     }
 
     private fn hidden() => Int {
-        return 99;
+        return (99);
     }
 
     public fn reveal() => Int {
-        return hidden();
+        return (hidden());
     }
 }
 
@@ -3281,7 +3364,7 @@ fn main() {
         r#"
 module Math {
     private fn hidden() => Int {
-        return 99;
+        return (99);
     }
 }
 
@@ -3311,15 +3394,15 @@ module Math {
     }
 
     public fn make(x: Int) => Point {
-        return Point(x: x, y: 0);
+        return (Point(x: x, y: 0));
     }
 
     private fn hidden() => Int {
-        return 99;
+        return (99);
     }
 
     public fn reveal() => Int {
-        return hidden();
+        return (hidden());
     }
 }
 
@@ -3347,8 +3430,8 @@ fn main() {
         "symbol.vl",
         r#"
 module Math {
-    public fn make(x: Int) => Int { return x + 1; }
-    public fn other(x: Int) => Int { return x + 2; }
+    public fn make(x: Int) => Int { return (x + 1); }
+    public fn other(x: Int) => Int { return (x + 2); }
 }
 
 import Math.make;
@@ -3371,8 +3454,8 @@ fn main() {
         "symbol-missing.vl",
         r#"
 module Math {
-    public fn make(x: Int) => Int { return x + 1; }
-    public fn other(x: Int) => Int { return x + 2; }
+    public fn make(x: Int) => Int { return (x + 1); }
+    public fn other(x: Int) => Int { return (x + 2); }
 }
 
 import Math.make;
@@ -3390,7 +3473,7 @@ fn main() {
         "private-import.vl",
         r#"
 module Math {
-    private fn hidden() => Int { return 99; }
+    private fn hidden() => Int { return (99); }
 }
 
 import Math.hidden;
@@ -3409,12 +3492,12 @@ fn main() {
         r#"
 module A {
     import B;
-    public fn a() => Int { return 1; }
+    public fn a() => Int { return (1); }
 }
 
 module B {
     import A;
-    public fn b() => Int { return 2; }
+    public fn b() => Int { return (2); }
 }
 
 fn main() {
@@ -3430,12 +3513,12 @@ fn main() {
         "scoped.vl",
         r#"
 module EditorCore {
-    public fn title() => String { return "doc"; }
+    public fn title() => String { return ("doc"); }
 }
 
 module App {
     import EditorCore;
-    public fn run() => String { return title(); }
+    public fn run() => String { return (title()); }
 }
 
 fn main() {
@@ -3497,11 +3580,11 @@ fn multi_file_modules_import_public_symbols() {
         r#"
 module EditorCore {
     public fn document_name() => String {
-        return "doc";
+        return ("doc");
     }
 
     private fn secret() => Int {
-        return 1;
+        return (1);
     }
 }
 "#,
@@ -3512,7 +3595,7 @@ module EditorCore {
         r#"
 module SyntaxEngine {
     public fn highlight(text: String) => String {
-        return "[" + text + "]";
+        return ("[" + text + "]");
     }
 }
 "#,

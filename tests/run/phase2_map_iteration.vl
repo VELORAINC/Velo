@@ -21,7 +21,7 @@ fn main() {
 
     var first = "";
     for (name, age) in ages {
-        if age < 30 {
+        if (age < 30) {
             continue;
         }
         first = name;

@@ -8,11 +8,11 @@ fn main() {
 
     var acc = "";
     for c in "abc" {
-        if c == 'b' {
+        if (c == 'b') {
             continue;
         }
         acc = acc + String(c);
-        if c == 'c' {
+        if (c == 'c') {
             break;
         }
     }

@@ -57,7 +57,7 @@ struct Pair {
 
 fn main() {
     var holder = Box();
-    if true {
+    if (true) {
         var temp = Probe(name: "temp");
         holder.ref = temp;
         show(holder.ref?.name ?? "nil");
@@ -71,7 +71,7 @@ fn main() {
     show(a.name);
 
     var p = Parent(name: "pop");
-    if true {
+    if (true) {
         var c = Child(name: "kid", parent: p);
         p.child = c;
         show(c.parent.name);

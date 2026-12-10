@@ -17,11 +17,11 @@ struct Circle: Shape {
     }
 
     fn describe() => String {
-        return name;
+        return (name);
     }
 
     fn area() => Double {
-        return 3.0 * r * r;
+        return (3.0 * r * r);
     }
 }
 
@@ -35,17 +35,17 @@ struct Square: Shape {
     }
 
     fn describe() => String {
-        return name;
+        return (name);
     }
 
     fn area() => Double {
-        return side * side;
+        return (side * side);
     }
 }
 
 extension Square {
     fn perimeter() => Double {
-        return side * 4.0;
+        return (side * 4.0);
     }
 }
 
@@ -57,19 +57,19 @@ class Animal {
     }
 
     fn speak() => String {
-        return "...";
+        return ("...");
     }
 }
 
 class Dog: Animal {
     override fn speak() => String {
-        return "guau";
+        return ("guau");
     }
 }
 
 extension Dog: Named {
     fn describe() => String {
-        return name + " dice " + speak();
+        return (name + " dice " + speak());
     }
 }
 
@@ -77,7 +77,7 @@ struct Box<T> {
     var value: T;
 
     fn get() => T {
-        return value;
+        return (value);
     }
 }
 
@@ -87,8 +87,8 @@ enum Maybe<T> {
 
     fn is_some() => Bool {
         match self {
-            when Maybe.some(_): return true;
-            when Maybe.none: return false;
+            when Maybe.some(_): return (true);
+            when Maybe.none: return (false);
         }
     }
 }
@@ -106,12 +106,12 @@ struct IntContainer: Container {
     }
 
     fn first() => Int {
-        return value;
+        return (value);
     }
 }
 
 fn identity<T>(x: T) => T {
-    return x;
+    return (x);
 }
 
 fn show_first<C: Container>(c: C) {

@@ -7,11 +7,11 @@ fn velo_repeat(text: String, times: Int) => String {
         out = out + text;
         i = i + 1;
     }
-    return out;
+    return (out);
 }
 
 fn velo_join_2(a: String, b: String, separator: String) => String {
-    return a + separator + b;
+    return (a + separator + b);
 }
 
 // Byte/character/width helpers and slicing.
@@ -26,35 +26,35 @@ extern fn velo_string_replace(s: String, from: String, to: String) => String;
 extern fn velo_string_split(s: String, sep: String) => List[String];
 
 fn byte_len(text: String) => Int {
-    return velo_string_byte_len(text);
+    return (velo_string_byte_len(text));
 }
 
 fn char_count(text: String) => Int {
-    return velo_string_char_count(text);
+    return (velo_string_char_count(text));
 }
 
 fn display_width(text: String) => Int {
-    return velo_string_display_width(text);
+    return (velo_string_display_width(text));
 }
 
 fn grapheme_count(text: String) => Int {
-    return velo_string_grapheme_count(text);
+    return (velo_string_grapheme_count(text));
 }
 
 fn is_valid_utf8(text: String) => Bool {
-    return velo_string_is_valid_utf8(text) != 0;
+    return (velo_string_is_valid_utf8(text) != 0);
 }
 
 fn substring(text: String, start: Int, len: Int) => String {
-    return velo_string_substring(text, start, len);
+    return (velo_string_substring(text, start, len));
 }
 
 fn replace_string(text: String, from: String, to: String) => String {
-    return velo_string_replace(text, from, to);
+    return (velo_string_replace(text, from, to));
 }
 
 fn split_string(text: String, separator: String) => List[String] {
-    return velo_string_split(text, separator);
+    return (velo_string_split(text, separator));
 }
 
 // Growable text builder. The buffer lives in the C runtime.
@@ -84,7 +84,7 @@ class StringBuilder {
     }
 
     fn len() => Int {
-        return velo_builder_len(self.handle);
+        return (velo_builder_len(self.handle));
     }
 
     fn clear() {
@@ -93,7 +93,7 @@ class StringBuilder {
     }
 
     fn build() => String {
-        return velo_builder_build(self.handle);
+        return (velo_builder_build(self.handle));
     }
 }
 
@@ -113,54 +113,54 @@ extern fn velo_string_intern_lookup(id: Int) => String;
 extern fn velo_string_intern_count() => Int;
 
 fn char_to_byte(text: String, char_index: Int) => Int {
-    return velo_string_char_to_byte(text, char_index);
+    return (velo_string_char_to_byte(text, char_index));
 }
 
 fn byte_to_char(text: String, byte_index: Int) => Int {
-    return velo_string_byte_to_char(text, byte_index);
+    return (velo_string_byte_to_char(text, byte_index));
 }
 
 fn line_count(text: String) => Int {
-    return velo_string_line_count(text);
+    return (velo_string_line_count(text));
 }
 
 fn line_at(text: String, line: Int) => String {
-    return velo_string_line_at(text, line);
+    return (velo_string_line_at(text, line));
 }
 
 fn is_ascii(text: String) => Bool {
-    return velo_string_is_ascii(text) != 0;
+    return (velo_string_is_ascii(text) != 0);
 }
 
 fn is_rtl(text: String) => Bool {
-    return velo_string_is_rtl(text) != 0;
+    return (velo_string_is_rtl(text) != 0);
 }
 
 fn has_bom(text: String) => Bool {
-    return velo_string_has_bom(text) != 0;
+    return (velo_string_has_bom(text) != 0);
 }
 
 fn strip_bom(text: String) => String {
-    return velo_string_strip_bom(text);
+    return (velo_string_strip_bom(text));
 }
 
 fn normalize_newlines(text: String) => String {
-    return velo_string_normalize_newlines(text);
+    return (velo_string_normalize_newlines(text));
 }
 
 // Copying slice (kept for API symmetry; zero-copy slices are pending).
 fn slice(text: String, start: Int, len: Int) => String {
-    return velo_string_substring(text, start, len);
+    return (velo_string_substring(text, start, len));
 }
 
 fn intern(text: String) => Int {
-    return velo_string_intern(text);
+    return (velo_string_intern(text));
 }
 
 fn intern_string(id: Int) => String {
-    return velo_string_intern_lookup(id);
+    return (velo_string_intern_lookup(id));
 }
 
 fn intern_count() => Int {
-    return velo_string_intern_count();
+    return (velo_string_intern_count());
 }

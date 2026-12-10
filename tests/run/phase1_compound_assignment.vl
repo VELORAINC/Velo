@@ -1,0 +1,30 @@
+struct Punto {
+    var x: Int;
+    var y: Int;
+}
+
+fn main() {
+    var total = 1;
+    total += 4;
+    show(total);
+    total -= 2;
+    show(total);
+    total *= 5;
+    show(total);
+    total /= 3;
+    show(total);
+    total %= 4;
+    show(total);
+
+    var texto = "a";
+    texto += "b";
+    show(texto);
+
+    var xs: List[Int] = [10, 20];
+    xs[0] += 5;
+    show(xs[0]);
+
+    var p = Punto(x: 1, y: 2);
+    p.x += 9;
+    show(p.x);
+}

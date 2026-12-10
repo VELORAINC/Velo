@@ -1369,46 +1369,8 @@ impl Parser {
             }
 
             let expr = self.parse_expression()?;
-            if self.match_kind(&TokenKind::Eq) {
-                let value = self.parse_expression()?;
-                self.consume(&TokenKind::Semicolon, "expected ';' after assignment")?;
-                let span = expr.span();
-                match expr {
-                    Expr::Ident(name, _) => statements.push(Stmt::Assign { name, value, span }),
-                    Expr::Subscript { base, index, span } => match *base {
-                        Expr::Ident(name, _) => statements.push(Stmt::IndexAssign {
-                            base: name,
-                            index: *index,
-                            value,
-                            span,
-                        }),
-                        _ => {
-                            return Err(self.err_at(
-                                &self.previous().clone(),
-                                "subscript assignment target must be a variable",
-                            ));
-                        }
-                    },
-                    Expr::FieldAccess { base, field, span } => match *base {
-                        Expr::Ident(name, _) => statements.push(Stmt::FieldAssign {
-                            base: name,
-                            field,
-                            value,
-                            span,
-                        }),
-                        _ => {
-                            return Err(self.err_at(
-                                &self.previous().clone(),
-                                "field assignment target must be a variable",
-                            ));
-                        }
-                    },
-                    _ => {
-                        return Err(
-                            self.err_at(&self.previous().clone(), "invalid assignment target")
-                        );
-                    }
-                }
+            if let Some(stmt) = self.assignment_stmt(expr.clone())? {
+                statements.push(stmt);
             } else if self.match_kind(&TokenKind::Semicolon) {
                 if matches!(
                     expr,
@@ -1559,6 +1521,83 @@ impl Parser {
         })
     }
 
+    /// Parses `=`, `+=`, `-=`, `*=`, `/=`, or `%=` after an expression that
+    /// may be an assignment target. Compound operators are desugared to the
+    /// corresponding binary expression over the target.
+    fn assignment_stmt(&mut self, expr: Expr) -> Result<Option<Stmt>, ParseError> {
+        let compound = if self.match_kind(&TokenKind::Eq) {
+            Some(None)
+        } else if self.match_kind(&TokenKind::PlusEq) {
+            Some(Some(BinaryOp::Add))
+        } else if self.match_kind(&TokenKind::MinusEq) {
+            Some(Some(BinaryOp::Sub))
+        } else if self.match_kind(&TokenKind::StarEq) {
+            Some(Some(BinaryOp::Mul))
+        } else if self.match_kind(&TokenKind::SlashEq) {
+            Some(Some(BinaryOp::Div))
+        } else if self.match_kind(&TokenKind::PercentEq) {
+            Some(Some(BinaryOp::Mod))
+        } else {
+            None
+        };
+        let Some(compound) = compound else {
+            return Ok(None);
+        };
+        let rhs = self.parse_expression()?;
+        self.consume(&TokenKind::Semicolon, "expected ';' after assignment")?;
+        let span = expr.span();
+        let value = match compound {
+            Some(op) => Expr::Binary {
+                op,
+                left: Box::new(expr.clone()),
+                right: Box::new(rhs),
+                span,
+            },
+            None => rhs,
+        };
+        let stmt = match expr {
+            Expr::Ident(name, _) => Stmt::Assign { name, value, span },
+            Expr::Subscript { base, index, span } => match *base {
+                Expr::Ident(name, _) => Stmt::IndexAssign {
+                    base: name,
+                    index: *index,
+                    value,
+                    span,
+                },
+                _ => {
+                    return Err(ParseError {
+                        message: "subscript assignment target must be a variable".into(),
+                        line: span.line,
+                        col: span.col,
+                    });
+                }
+            },
+            Expr::FieldAccess { base, field, span } => match *base {
+                Expr::Ident(name, _) => Stmt::FieldAssign {
+                    base: name,
+                    field,
+                    value,
+                    span,
+                },
+                _ => {
+                    return Err(ParseError {
+                        message: "field assignment target must be a variable".into(),
+                        line: span.line,
+                        col: span.col,
+                    });
+                }
+            },
+            other => {
+                return Err(ParseError {
+                    message: "invalid assignment target".into(),
+                    line: other.span().line,
+                    col: other.span().col,
+                });
+            }
+        };
+        Ok(Some(stmt))
+    }
+
     fn parse_statement(&mut self) -> Result<Stmt, ParseError> {
         // Labeled loop or match: `nombre: while ...`, `nombre: for ...`,
         // `nombre: repeat ...`, or `nombre: match ...`.
@@ -1631,43 +1670,8 @@ impl Parser {
             || self.check(&TokenKind::Super)
         {
             let expr = self.parse_expression()?;
-            if self.match_kind(&TokenKind::Eq) {
-                let value = self.parse_expression()?;
-                self.consume(&TokenKind::Semicolon, "expected ';' after assignment")?;
-                return match expr {
-                    Expr::Ident(name, span) => Ok(Stmt::Assign { name, value, span }),
-                    Expr::Subscript { base, index, span } => match *base {
-                        Expr::Ident(name, _) => Ok(Stmt::IndexAssign {
-                            base: name,
-                            index: *index,
-                            value,
-                            span,
-                        }),
-                        _ => Err(ParseError {
-                            message: "subscript assignment target must be a variable".into(),
-                            line: span.line,
-                            col: span.col,
-                        }),
-                    },
-                    Expr::FieldAccess { base, field, span } => match *base {
-                        Expr::Ident(name, _) => Ok(Stmt::FieldAssign {
-                            base: name,
-                            field,
-                            value,
-                            span,
-                        }),
-                        _ => Err(ParseError {
-                            message: "field assignment target must be a variable".into(),
-                            line: span.line,
-                            col: span.col,
-                        }),
-                    },
-                    other => Err(ParseError {
-                        message: "invalid assignment target".into(),
-                        line: other.span().line,
-                        col: other.span().col,
-                    }),
-                };
+            if let Some(stmt) = self.assignment_stmt(expr.clone())? {
+                return Ok(stmt);
             }
             if matches!(
                 expr,
@@ -1794,15 +1798,20 @@ impl Parser {
 
     fn parse_if(&mut self) -> Result<Stmt, ParseError> {
         let kw = self.consume(&TokenKind::If, "expected 'if'")?;
+        self.consume(&TokenKind::LParen, "expected '(' after 'if'")?;
 
         if self.check(&TokenKind::Const) || self.check(&TokenKind::Var) {
             let mutable = self.match_kind(&TokenKind::Var);
             if !mutable {
-                self.consume(&TokenKind::Const, "expected 'const' or 'var' after 'if'")?;
+                self.consume(&TokenKind::Const, "expected 'const' or 'var' after 'if ('")?;
             }
             let name = self.consume_ident("expected optional binding name")?;
             self.consume(&TokenKind::Eq, "expected '=' in optional binding")?;
             let value = self.parse_expression()?;
+            self.consume(
+                &TokenKind::RParen,
+                "expected ')' after optional binding",
+            )?;
             let then_block = self.parse_block()?;
             let else_block = self.parse_else_block(&kw)?;
             return Ok(Stmt::IfLet {
@@ -1816,6 +1825,7 @@ impl Parser {
         }
 
         let cond = self.parse_expression()?;
+        self.consume(&TokenKind::RParen, "expected ')' after if condition")?;
         let then_block = self.parse_block()?;
         let else_block = self.parse_else_block(&kw)?;
         Ok(Stmt::If {
@@ -2102,10 +2112,21 @@ impl Parser {
             || self.check(&TokenKind::Eof)
         {
             None
-        } else if self.can_start_expr() {
-            Some(self.parse_expression()?)
         } else {
-            None
+            let expr = self.parse_expression()?;
+            match expr {
+                Expr::Group(inner, _) => Some(*inner),
+                // `(a, b)` is a tuple, not a wrapping group.
+                Expr::Tuple(..) => Some(expr),
+                other => {
+                    return Err(ParseError {
+                        message: "return values must be wrapped in parentheses: 'return (value);'"
+                            .into(),
+                        line: other.span().line,
+                        col: other.span().col,
+                    });
+                }
+            }
         };
         self.consume(&TokenKind::Semicolon, "expected ';' after return statement")?;
         Ok(Stmt::Return {

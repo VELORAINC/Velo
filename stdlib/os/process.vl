@@ -13,20 +13,20 @@ struct ProcessResult {
 }
 
 fn run_process(program: String, args: List[String]) => ProcessResult {
-    return run_process_in(program, args, "");
+    return (run_process_in(program, args, ""));
 }
 
 fn run_process_in(program: String, args: List[String], cwd: String) => ProcessResult {
     const handle = velo_process_start(program, args, cwd);
-    if velo_ptr_is_null(handle) != 0 {
-        return ProcessResult(exitCode: -1, output: "");
+    if (velo_ptr_is_null(handle) != 0) {
+        return (ProcessResult(exitCode: -1, output: ""));
     }
     const code = velo_process_wait(handle);
     const output = velo_process_output(handle);
     velo_process_free(handle);
-    return ProcessResult(exitCode: code, output: output);
+    return (ProcessResult(exitCode: code, output: output));
 }
 
 fn kill_process(handle: Ptr) => Bool {
-    return velo_process_kill(handle) == 0;
+    return (velo_process_kill(handle) == 0);
 }

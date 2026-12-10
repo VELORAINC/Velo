@@ -5,8 +5,8 @@ enum Shape {
 
 fn area(shape: Shape) => Double {
     match shape {
-        when Shape.circle(r): return 3.0 * r * r;
-        when Shape.rect(w, h): return w * h;
+        when Shape.circle(r): return (3.0 * r * r);
+        when Shape.rect(w, h): return (w * h);
     }
 }
 

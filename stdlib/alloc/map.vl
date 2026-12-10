@@ -5,7 +5,7 @@ fn map_keys<K, V>(items: Map[K, V]) => List[K] {
     for (key, ignored) in items {
         append(out, key);
     }
-    return out;
+    return (out);
 }
 
 fn map_values<K, V>(items: Map[K, V]) => List[V] {
@@ -13,7 +13,7 @@ fn map_values<K, V>(items: Map[K, V]) => List[V] {
     for (ignored, value) in items {
         append(out, value);
     }
-    return out;
+    return (out);
 }
 
 fn map_entries<K, V>(items: Map[K, V]) => List[(K, V)] {
@@ -21,9 +21,9 @@ fn map_entries<K, V>(items: Map[K, V]) => List[(K, V)] {
     for entry in items {
         append(out, entry);
     }
-    return out;
+    return (out);
 }
 
 fn map_is_empty<K, V>(items: Map[K, V]) => Bool {
-    return count(items) == 0;
+    return (count(items) == 0);
 }

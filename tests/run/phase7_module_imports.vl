@@ -4,15 +4,15 @@ module EditorCore {
     }
 
     public fn new_document(title: String) => Document {
-        return Document(title: title);
+        return (Document(title: title));
     }
 
     private fn internal_id() => Int {
-        return 7;
+        return (7);
     }
 
     public fn version() => Int {
-        return internal_id();
+        return (internal_id());
     }
 }
 

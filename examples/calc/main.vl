@@ -1,5 +1,5 @@
 fn digit_value(ch: Char) => Int {
-    return Int(ch) - Int('0');
+    return (Int(ch) - Int('0'));
 }
 
 fn skip_spaces(chars: List[Char], pos: inout Int) {
@@ -14,31 +14,31 @@ fn parse_number(chars: List[Char], pos: inout Int) => Int {
         value = value * 10 + digit_value(chars[pos]);
         pos = pos + 1;
     }
-    return value;
+    return (value);
 }
 
 fn parse_factor(chars: List[Char], pos: inout Int) => Int {
     skip_spaces(chars, &pos);
-    if pos < count(chars) && chars[pos] == '(' {
+    if (pos < count(chars) && chars[pos] == '(') {
         pos = pos + 1;
         var value: Int = parse_expr(chars, &pos);
         skip_spaces(chars, &pos);
-        if pos < count(chars) && chars[pos] == ')' {
+        if (pos < count(chars) && chars[pos] == ')') {
             pos = pos + 1;
         }
-        return value;
+        return (value);
     }
-    return parse_number(chars, &pos);
+    return (parse_number(chars, &pos));
 }
 
 fn parse_term(chars: List[Char], pos: inout Int) => Int {
     var value: Int = parse_factor(chars, &pos);
     skip_spaces(chars, &pos);
     while pos < count(chars) {
-        if chars[pos] == '*' {
+        if (chars[pos] == '*') {
             pos = pos + 1;
             value = value * parse_factor(chars, &pos);
-        } else if chars[pos] == '/' {
+        } else if (chars[pos] == '/') {
             pos = pos + 1;
             value = value / parse_factor(chars, &pos);
         } else {
@@ -46,17 +46,17 @@ fn parse_term(chars: List[Char], pos: inout Int) => Int {
         }
         skip_spaces(chars, &pos);
     }
-    return value;
+    return (value);
 }
 
 fn parse_expr(chars: List[Char], pos: inout Int) => Int {
     var value: Int = parse_term(chars, &pos);
     skip_spaces(chars, &pos);
     while pos < count(chars) {
-        if chars[pos] == '+' {
+        if (chars[pos] == '+') {
             pos = pos + 1;
             value = value + parse_term(chars, &pos);
-        } else if chars[pos] == '-' {
+        } else if (chars[pos] == '-') {
             pos = pos + 1;
             value = value - parse_term(chars, &pos);
         } else {
@@ -64,7 +64,7 @@ fn parse_expr(chars: List[Char], pos: inout Int) => Int {
         }
         skip_spaces(chars, &pos);
     }
-    return value;
+    return (value);
 }
 
 fn evaluate(text: String) => Int {
@@ -73,7 +73,7 @@ fn evaluate(text: String) => Int {
         append(chars, ch);
     }
     var pos: Int = 0;
-    return parse_expr(chars, &pos);
+    return (parse_expr(chars, &pos));
 }
 
 fn main() {

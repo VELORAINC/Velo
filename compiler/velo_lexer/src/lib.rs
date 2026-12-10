@@ -135,6 +135,11 @@ pub enum TokenKind {
     PlusPercent,
     MinusPercent,
     StarPercent,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
     Bang,
     Question,
     QuestionQuestion,
@@ -266,6 +271,8 @@ impl<'a> Lexer<'a> {
             b'+' => {
                 if self.match_byte(b'%') {
                     TokenKind::PlusPercent
+                } else if self.match_byte(b'=') {
+                    TokenKind::PlusEq
                 } else {
                     TokenKind::Plus
                 }
@@ -273,11 +280,19 @@ impl<'a> Lexer<'a> {
             b'*' => {
                 if self.match_byte(b'%') {
                     TokenKind::StarPercent
+                } else if self.match_byte(b'=') {
+                    TokenKind::StarEq
                 } else {
                     TokenKind::Star
                 }
             }
-            b'%' => TokenKind::Percent,
+            b'%' => {
+                if self.match_byte(b'=') {
+                    TokenKind::PercentEq
+                } else {
+                    TokenKind::Percent
+                }
+            }
             b'@' => TokenKind::At,
             b'&' => {
                 if self.match_byte(b'&') {
@@ -300,6 +315,8 @@ impl<'a> Lexer<'a> {
             b'-' => {
                 if self.match_byte(b'%') {
                     TokenKind::MinusPercent
+                } else if self.match_byte(b'=') {
+                    TokenKind::MinusEq
                 } else if self.match_byte(b'>') {
                     return Err(LexError {
                         message: "use '=>' instead of '->' for return types".into(),
@@ -366,7 +383,13 @@ impl<'a> Lexer<'a> {
                     TokenKind::Gt
                 }
             }
-            b'/' => TokenKind::Slash,
+            b'/' => {
+                if self.match_byte(b'=') {
+                    TokenKind::SlashEq
+                } else {
+                    TokenKind::Slash
+                }
+            }
             b'"' => return self.string(line, col, start),
             b'\'' => return self.char_literal(line, col, start),
             c if c.is_ascii_digit() => return self.number(line, col, start),

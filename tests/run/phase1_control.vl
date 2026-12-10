@@ -13,10 +13,10 @@ fn main() {
     // break / continue.
     var suma = 0;
     for i in 1..<10 {
-        if i == 4 {
+        if (i == 4) {
             continue;
         }
-        if i == 7 {
+        if (i == 7) {
             break;
         }
         suma = suma + i;
@@ -31,13 +31,13 @@ fn main() {
     show(opt ?? 0);
 
     var nombre: String? = "Velo";
-    if const n = nombre {
+    if (const n = nombre) {
         show("hola {n}");
     } else {
         show("sin nombre");
     }
 
-    if var n = nombre {
+    if (var n = nombre) {
         n = n + "!";
         show(n);
     }
@@ -46,7 +46,7 @@ fn main() {
     var i = 0;
     while true {
         i = i + 1;
-        if i == 3 {
+        if (i == 3) {
             break;
         }
     }

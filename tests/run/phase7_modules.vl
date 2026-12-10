@@ -7,23 +7,23 @@ module Math {
     }
 
     public fn make(x: Int) => Point {
-        return Point(x: x, y: 0);
+        return (Point(x: x, y: 0));
     }
 
     fn offset(value: Int) => Int {
-        return value + 10;
+        return (value + 10);
     }
 
     public fn shifted(x: Int) => Int {
-        return offset(x);
+        return (offset(x));
     }
 
     private fn hidden() => Int {
-        return 99;
+        return (99);
     }
 
     public fn reveal() => Int {
-        return hidden();
+        return (hidden());
     }
 }
 

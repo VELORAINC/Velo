@@ -1,4 +1,4 @@
 fn main() {
     var x: Int = 3;
-    if x > 0 { show(x); }
+    if (x > 0) { show(x); }
 }

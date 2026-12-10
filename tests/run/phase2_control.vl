@@ -1,9 +1,9 @@
 fn describe(n: Int) => String {
     match n {
-        when 0: return "cero";
-        when 1...5: return "pequeno";
-        when 6..<10: return "mediano";
-        when _: return "grande";
+        when 0: return ("cero");
+        when 1...5: return ("pequeno");
+        when 6..<10: return ("mediano");
+        when _: return ("grande");
     }
 }
 
@@ -62,7 +62,7 @@ fn main() {
     var found = false;
     search: for a in 0..<5 {
         for b in 0..<5 {
-            if a * b == 6 {
+            if (a * b == 6) {
                 found = true;
                 break search;
             }
@@ -76,7 +76,7 @@ fn main() {
         var inner = 0;
         while inner < 3 {
             inner = inner + 1;
-            if inner == 2 { continue outer; }
+            if (inner == 2) { continue outer; }
             show("par {count}:{inner}");
         }
     }

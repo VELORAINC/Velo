@@ -5,9 +5,9 @@ enum Token {
 
     fn describe() => String {
         match self {
-            when Token.number(n): return "numero {n}";
-            when Token.word(w): return "palabra " + w;
-            when Token.end: return "fin";
+            when Token.number(n): return ("numero {n}");
+            when Token.word(w): return ("palabra " + w);
+            when Token.end: return ("fin");
         }
     }
 }
@@ -18,11 +18,11 @@ struct Vec2 {
 
     subscript(index: Int) => Int {
         get {
-            if index == 0 { return x; }
-            return y;
+            if (index == 0) { return (x); }
+            return (y);
         }
         set {
-            if index == 0 { x = newValue; } else { y = newValue; }
+            if (index == 0) { x = newValue; } else { y = newValue; }
         }
     }
 }
@@ -43,11 +43,11 @@ class Animal {
     }
 
     fn speak() => String {
-        return "...";
+        return ("...");
     }
 
     fn describe() => String {
-        return name + " dice " + speak();
+        return (name + " dice " + speak());
     }
 
     deinit {
@@ -65,7 +65,7 @@ class Dog: Animal {
     }
 
     override fn speak() => String {
-        return "guau";
+        return ("guau");
     }
 }
 
@@ -75,7 +75,7 @@ class Cat: Animal {
     }
 
     override fn speak() => String {
-        return "miau";
+        return ("miau");
     }
 }
 
@@ -101,7 +101,7 @@ fn main() {
     ];
     for animal in animals {
         show(animal.describe());
-        if animal is Dog {
+        if (animal is Dog) {
             var dog = animal as! Dog;
             show(dog.tricks);
         }
