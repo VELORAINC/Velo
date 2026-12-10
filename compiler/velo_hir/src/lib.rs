@@ -104,6 +104,7 @@ pub struct TypedDeinit {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedStruct {
     pub name: String,
+    pub c_layout: bool,
     pub fields: Vec<TypedField>,
     pub methods: Vec<TypedMethod>,
     pub init: Option<TypedInit>,

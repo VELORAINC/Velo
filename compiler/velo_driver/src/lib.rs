@@ -21,6 +21,7 @@ pub struct CompileOptions {
 pub struct Compilation {
     pub entry: PathBuf,
     pub ir: String,
+    pub c_bridge: String,
     pub files: Vec<velo_resolve::LoadedFile>,
 }
 
@@ -412,7 +413,7 @@ fn compile_loaded(
     })?;
 
     let mir = velo_mir::MirProgram::lower(&typed);
-    let ir = velo_codegen_llvm::Codegen::new()
+    let generated = velo_codegen_llvm::Codegen::new()
         .generate(&mir)
         .map_err(|e| {
             vec![Diagnostic::error(
@@ -425,7 +426,8 @@ fn compile_loaded(
 
     Ok(Compilation {
         entry: entry.to_path_buf(),
-        ir,
+        ir: generated.ir,
+        c_bridge: generated.c_bridge,
         files: loaded.files,
     })
 }
@@ -514,10 +516,30 @@ pub struct BuildOutput {
     pub ir: Option<String>,
 }
 
+impl Compilation {
+    pub fn write_ir(&self, out: &Path) -> Result<(), String> {
+        fs::write(out, &self.ir)
+            .map_err(|e| format!("failed to write IR '{}': {e}", out.display()))?;
+        if !self.c_bridge.is_empty() {
+            let bridge = out.with_extension("ffi.c");
+            fs::write(&bridge, &self.c_bridge)
+                .map_err(|e| format!("failed to write C bridge '{}': {e}", bridge.display()))?;
+        }
+        Ok(())
+    }
+
+    pub fn build_binary(&self, out: &Path, flags: &NativeFlags) -> Result<(), String> {
+        build_binary_with_bridge(&self.ir, &self.c_bridge, out, flags)
+    }
+
+    pub fn build_library(&self, out: &Path, flags: &NativeFlags) -> Result<(), String> {
+        build_library_with_bridge(&self.ir, &self.c_bridge, out, flags)
+    }
+}
+
 pub fn emit_ir(entry: &Path, out: &Path, options: &CompileOptions) -> Result<(), Vec<Diagnostic>> {
-    let compilation = compile(entry, options)?;
-    fs::write(out, &compilation.ir)
-        .map_err(|e| vec![Diagnostic::error(out.display().to_string(), "E0004", format!("failed to write IR: {e}"), Span::default())])
+    compile(entry, options)?.write_ir(out)
+        .map_err(|e| vec![Diagnostic::error(out.display().to_string(), "E0004", e, Span::default())])
 }
 
 #[derive(Debug, Clone, Default)]
@@ -656,6 +678,10 @@ pub fn build_binary(ir: &str, out: &Path) -> Result<(), String> {
 }
 
 pub fn build_binary_with_flags(ir: &str, out: &Path, flags: &NativeFlags) -> Result<(), String> {
+    build_binary_with_bridge(ir, "", out, flags)
+}
+
+fn build_binary_with_bridge(ir: &str, bridge: &str, out: &Path, flags: &NativeFlags) -> Result<(), String> {
     let tmp_dir = temp_dir();
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create temp dir: {e}"))?;
     let ir_path = tmp_dir.join(format!("velo-{}.ll", std::process::id()));
@@ -664,6 +690,11 @@ pub fn build_binary_with_flags(ir: &str, out: &Path, flags: &NativeFlags) -> Res
     let (sources, includes) = find_runtime()?;
     let mut cmd = Command::new("clang");
     cmd.args(flags.profile.clang_flags()).arg("-Wno-override-module").arg(&ir_path);
+    let bridge_path = ir_path.with_extension("ffi.c");
+    if !bridge.is_empty() {
+        fs::write(&bridge_path, bridge).map_err(|e| format!("failed to write C bridge: {e}"))?;
+        cmd.arg(&bridge_path);
+    }
     for source in &sources {
         cmd.arg(source);
     }
@@ -680,6 +711,9 @@ pub fn build_binary_with_flags(ir: &str, out: &Path, flags: &NativeFlags) -> Res
     })?;
 
     let _ = fs::remove_file(&ir_path);
+    if !bridge.is_empty() {
+        let _ = fs::remove_file(&bridge_path);
+    }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -696,11 +730,20 @@ pub fn build_library(ir: &str, out: &Path) -> Result<(), String> {
 }
 
 pub fn build_library_with_flags(ir: &str, out: &Path, flags: &NativeFlags) -> Result<(), String> {
+    build_library_with_bridge(ir, "", out, flags)
+}
+
+fn build_library_with_bridge(ir: &str, bridge: &str, out: &Path, flags: &NativeFlags) -> Result<(), String> {
     let tmp_dir = temp_dir();
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create temp dir: {e}"))?;
     let ir_path = tmp_dir.join(format!("velo-lib-{}.ll", std::process::id()));
     fs::write(&ir_path, ir).map_err(|e| format!("failed to write temp IR: {e}"))?;
-    let (sources, includes) = find_runtime()?;
+    let (mut sources, includes) = find_runtime()?;
+    let bridge_path = ir_path.with_extension("ffi.c");
+    if !bridge.is_empty() {
+        fs::write(&bridge_path, bridge).map_err(|e| format!("failed to write C bridge: {e}"))?;
+        sources.push(bridge_path.clone());
+    }
     let mut objects = Vec::new();
 
     let mut cmd = Command::new("clang");
@@ -739,6 +782,9 @@ pub fn build_library_with_flags(ir: &str, out: &Path, flags: &NativeFlags) -> Re
         cmd.arg(object);
     }
     let status = cmd.status().map_err(|e| format!("failed to invoke ar: {e}"))?;
+    if !bridge.is_empty() {
+        let _ = fs::remove_file(&bridge_path);
+    }
     for path in std::iter::once(&ir_path).chain(objects.iter()) {
         let _ = fs::remove_file(path);
     }

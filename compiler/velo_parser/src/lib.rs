@@ -76,7 +76,7 @@ impl Parser {
                 imports.push(self.parse_import()?);
             } else if self.check(&TokenKind::Alias) {
                 aliases.push(self.parse_alias()?);
-            } else if self.check(&TokenKind::Struct) {
+            } else if self.check(&TokenKind::Struct) || self.check_c_struct() {
                 structs.push(self.parse_struct_with_prefix(None)?);
             } else if self.check(&TokenKind::Enum) {
                 enums.push(self.parse_enum_with_prefix(None)?);
@@ -165,7 +165,7 @@ impl Parser {
                 qualified = format!("{}.{}", module, alias.name);
                 alias.name = qualified.clone();
                 parts.aliases.push(alias);
-            } else if self.check(&TokenKind::Struct) {
+            } else if self.check(&TokenKind::Struct) || self.check_c_struct() {
                 let mut item = self.parse_struct_with_prefix(Some(module.clone()))?;
                 qualified = item.name.clone();
                 item.name = qualified.clone();
@@ -251,7 +251,7 @@ impl Parser {
                 self.parse_alias().map(|v| aliases.push(v))
             } else if self.check(&TokenKind::TypeAlias) {
                 self.parse_typealias().map(|v| aliases.push(v))
-            } else if self.check(&TokenKind::Struct) {
+            } else if self.check(&TokenKind::Struct) || self.check_c_struct() {
                 self.parse_struct_with_prefix(None).map(|v| structs.push(v))
             } else if self.check(&TokenKind::Enum) {
                 self.parse_enum_with_prefix(None).map(|v| enums.push(v))
@@ -592,10 +592,20 @@ impl Parser {
         self.parse_struct_with_prefix(None)
     }
 
+    fn check_c_struct(&self) -> bool {
+        self.check(&TokenKind::At)
+            && self.tokens.get(self.pos + 1).is_some_and(|token| token.lexeme == "c_struct")
+    }
+
     fn parse_struct_with_prefix(
         &mut self,
         prefix: Option<String>,
     ) -> Result<StructDecl, ParseError> {
+        let c_layout = self.check_c_struct();
+        if c_layout {
+            self.advance();
+            self.advance();
+        }
         let kw = self.consume(&TokenKind::Struct, "expected 'struct'")?;
         let name_tok = self.consume_ident("expected struct name")?;
         let name = match prefix {
@@ -603,6 +613,9 @@ impl Parser {
             None => name_tok.lexeme.clone(),
         };
         let generic_params = self.parse_generic_params()?;
+        if c_layout && !generic_params.is_empty() {
+            return Err(self.err_at(&name_tok, "'@c_struct' cannot have generic parameters"));
+        }
         let conformances = self.parse_type_names()?;
         self.consume(&TokenKind::LBrace, "expected '{' after struct name")?;
 
@@ -626,7 +639,7 @@ impl Parser {
                     ty,
                     span: span_of(&alias_kw),
                 });
-            } else if self.check(&TokenKind::Struct) {
+            } else if self.check(&TokenKind::Struct) || self.check_c_struct() {
                 let nested = self.parse_struct_with_prefix(Some(name.clone()))?;
                 self.extra_structs.push(nested);
             } else if self.check(&TokenKind::Enum) {
@@ -688,8 +701,12 @@ impl Parser {
             }
         }
         self.consume(&TokenKind::RBrace, "expected '}' after struct body")?;
+        if c_layout && fields.is_empty() {
+            return Err(self.err_at(&name_tok, "'@c_struct' requires at least one field"));
+        }
         Ok(StructDecl {
             name,
+            c_layout,
             generic_params,
             conformances,
             type_aliases,
@@ -774,7 +791,7 @@ impl Parser {
                     ty,
                     span: span_of(&alias_kw),
                 });
-            } else if self.check(&TokenKind::Struct) {
+            } else if self.check(&TokenKind::Struct) || self.check_c_struct() {
                 let nested = self.parse_struct_with_prefix(Some(name.clone()))?;
                 self.extra_structs.push(nested);
             } else if self.check(&TokenKind::Enum) {
@@ -863,7 +880,7 @@ impl Parser {
                     ty,
                     span: span_of(&alias_kw),
                 });
-            } else if self.check(&TokenKind::Struct) {
+            } else if self.check(&TokenKind::Struct) || self.check_c_struct() {
                 let nested = self.parse_struct_with_prefix(Some(name.clone()))?;
                 self.extra_structs.push(nested);
             } else if self.check(&TokenKind::Enum) {

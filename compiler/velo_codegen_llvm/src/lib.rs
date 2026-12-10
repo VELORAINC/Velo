@@ -4,13 +4,22 @@ use thiserror::Error;
 use velo_ast::*;
 use velo_hir::*;
 
+mod c_bridge;
+use c_bridge::CBridge;
+
 #[derive(Debug, Error)]
 pub enum CodegenError {
     #[error("{0}")]
     Message(String),
 }
 
+pub struct Generated {
+    pub ir: String,
+    pub c_bridge: String,
+}
+
 pub struct Codegen {
+    c_bridge: Option<CBridge>,
     tmp: usize,
     str_consts: Vec<(String, String)>, // name, value
     str_count: usize,
@@ -67,6 +76,7 @@ struct VarInfo {
 impl Codegen {
     pub fn new() -> Self {
         Self {
+            c_bridge: None,
             tmp: 0,
             str_consts: Vec::new(),
             str_count: 0,
@@ -95,8 +105,9 @@ impl Codegen {
         }
     }
 
-    pub fn generate(mut self, program: &velo_mir::MirProgram) -> Result<String, CodegenError> {
+    pub fn generate(mut self, program: &velo_mir::MirProgram) -> Result<Generated, CodegenError> {
         let program = program.hir();
+        self.c_bridge = Some(CBridge::new(&program.structs, &program.extern_functions)?);
         for f in &program.functions {
             self.functions.insert(f.name.clone(), f.clone());
         }
@@ -223,6 +234,12 @@ impl Codegen {
         }
         writeln!(pre).unwrap();
         for e in &program.extern_functions {
+            if let Some(name) = self.c_bridge.as_ref().and_then(|bridge| bridge.name_for(&e.name)) {
+                let arity = e.params.len() + usize::from(e.return_type != Type::Void);
+                let params = vec!["i8*"; arity].join(", ");
+                writeln!(pre, "declare void @{name}({params})").unwrap();
+                continue;
+            }
             if matches!(e.name.as_str(), "malloc" | "free") {
                 let valid = match (e.name.as_str(), e.params.as_slice()) {
                     ("malloc", [size]) => !size.inout && llvm_type(&size.ty) == "i64"
@@ -432,7 +449,7 @@ impl Codegen {
         }
 
         pre.push_str(&body);
-        Ok(pre)
+        Ok(Generated { ir: pre, c_bridge: self.c_bridge.unwrap().source })
     }
 
     fn build_class_slots(&mut self, program: &TypedProgram) {
@@ -3482,6 +3499,48 @@ impl Codegen {
         result
     }
 
+    fn emit_c_bridge_call(
+        &mut self,
+        bridge: &str,
+        args: &[TypedCallArg],
+        ret: &Type,
+        out: &mut String,
+    ) -> Result<String, CodegenError> {
+        let mut operands = Vec::new();
+        let result = if *ret == Type::Void {
+            None
+        } else {
+            let slot = self.fresh("%c_result");
+            let ty = llvm_type(ret);
+            writeln!(out, "  {slot} = alloca {ty}").unwrap();
+            let raw = self.fresh("%c_result_raw");
+            writeln!(out, "  {raw} = bitcast {ty}* {slot} to i8*").unwrap();
+            operands.push(format!("i8* {raw}"));
+            Some((slot, ty))
+        };
+        for arg in args {
+            let pointer = if arg.inout {
+                let ptr = self.emit_lvalue(&arg.value, out)?;
+                let ty = llvm_type(&arg.value.ty);
+                let raw = self.fresh("%c_arg_raw");
+                writeln!(out, "  {raw} = bitcast {ty}* {ptr} to i8*").unwrap();
+                raw
+            } else {
+                let value = self.emit_expr(&arg.value, out)?;
+                self.store_temp_value(&arg.value.ty, &value, out)
+            };
+            operands.push(format!("i8* {pointer}"));
+        }
+        writeln!(out, "  call void @{bridge}({})", operands.join(", ")).unwrap();
+        if let Some((slot, ty)) = result {
+            let value = self.fresh("%c_value");
+            writeln!(out, "  {value} = load {ty}, {ty}* {slot}").unwrap();
+            Ok(value)
+        } else {
+            Ok(String::new())
+        }
+    }
+
     fn emit_typed_pointer(
         &mut self,
         pointer: &TypedExpr,
@@ -4538,6 +4597,9 @@ impl Codegen {
                 } else {
                     return Err(CodegenError::Message(format!("unknown function {callee}")));
                 };
+                if let Some(bridge) = self.c_bridge.as_ref().and_then(|bridge| bridge.name_for(callee)) {
+                    return self.emit_c_bridge_call(&bridge.to_owned(), args, &ret, out);
+                }
                 let mut arg_strs = Vec::new();
                 let mut owned_args: Vec<(Type, String)> = Vec::new();
                 for (a, p) in args.iter().zip(params.iter()) {

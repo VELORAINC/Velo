@@ -106,7 +106,7 @@ fn run_one(file: &Path, name: &str, flags: &velo_driver::NativeFlags) -> Result<
     fs::create_dir(&root).map_err(|e| format!("cannot create test directory: {e}"))?;
     let temp = TestDirectory(root);
     let binary = temp.0.join("test");
-    velo_driver::build_binary_with_flags(&compilation.ir, &binary, flags)?;
+    compilation.build_binary(&binary, flags)?;
     let source = file.canonicalize().map_err(|e| e.to_string())?;
     let output = Command::new(&binary).current_dir(&temp.0)
         .env("VELO_TEST_SOURCE_DIR", source.parent().unwrap_or_else(|| Path::new(".")))

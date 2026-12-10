@@ -125,6 +125,7 @@ struct SubscriptSig {
 #[derive(Clone)]
 struct StructSig {
     name: String,
+    c_layout: bool,
     fields: Vec<FieldSig>,
     methods: HashMap<String, MethodSig>,
     init: Option<FuncSig>,
@@ -321,6 +322,7 @@ impl Analyzer {
                 s.name.clone(),
                 StructSig {
                     name: s.name.clone(),
+                    c_layout: s.c_layout,
                     fields: Vec::new(),
                     methods: HashMap::new(),
                     init: None,
@@ -506,6 +508,16 @@ impl Analyzer {
             self.type_scopes.push(s.name.clone());
             let mut fields: Vec<FieldSig> = Vec::new();
             for f in &s.fields {
+                if s.c_layout {
+                    let ty = self.resolve_type(&f.ty, f.span)?;
+                    let compatible = ty.is_numeric() || ty.is_pointer()
+                        || matches!(ty, Type::Bool | Type::Character | Type::CFunction(..))
+                        || matches!(&ty, Type::Named(name, _) if self.structs.get(name)
+                            .is_some_and(|record| record.c_layout));
+                    if !compatible {
+                        return Err(err_code(f.span, format!("field '{}' has non-C type '{ty}'", f.name), "E3045"));
+                    }
+                }
                 if fields.iter().any(|existing| existing.name == f.name) {
                     return Err(err_code(
                         f.span,
@@ -1033,6 +1045,7 @@ impl Analyzer {
             let sig = self.structs.get(&s.name).expect("struct signature").clone();
             typed_structs.push(TypedStruct {
                 name: s.name.clone(),
+                c_layout: s.c_layout,
                 fields: sig
                     .fields
                     .iter()
@@ -1167,6 +1180,7 @@ impl Analyzer {
                 let sig = self.structs[&mangled].clone();
                 typed_structs.push(TypedStruct {
                     name: mangled,
+                    c_layout: false,
                     fields: sig
                         .fields
                         .iter()
@@ -2200,6 +2214,7 @@ impl Analyzer {
                 mangled.clone(),
                 StructSig {
                     name: mangled.clone(),
+                    c_layout: false,
                     fields: Vec::new(),
                     methods: HashMap::new(),
                     init: None,

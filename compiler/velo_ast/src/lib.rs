@@ -123,6 +123,7 @@ pub struct DeinitDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDecl {
     pub name: String,
+    pub c_layout: bool,
     pub generic_params: Vec<GenericParam>,
     pub conformances: Vec<String>,
     pub type_aliases: Vec<AssociatedTypeAlias>,

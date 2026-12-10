@@ -1,0 +1,22 @@
+@c_struct
+struct Division {
+    var quotient: Int32;
+    var remainder: Int32;
+}
+
+@c_struct
+struct Address {
+    var bits: UInt32;
+}
+
+extern fn div(numerator: Int32, denominator: Int32) => Division;
+extern fn inet_ntoa(address: Address) => Ptr[UInt8];
+
+fn main() {
+    const result = div(17, 5);
+    show(result.quotient);
+    show(result.remainder);
+    const address = inet_ntoa(Address(bits: 0));
+    expect(address != NULL);
+    show(address.load());
+}
