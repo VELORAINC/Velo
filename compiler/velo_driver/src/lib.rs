@@ -103,6 +103,10 @@ pub struct Package {
     pub entry: PathBuf,
     pub name: String,
     pub manifest: Option<Manifest>,
+    /// Modules declared by `package_modules()` in `Package.vl`.
+    pub modules: Vec<String>,
+    /// Internal dependencies declared by `package_dependencies()`.
+    pub dependencies: Vec<String>,
 }
 
 /// Resolve the entry file. With no input, read `velo.toml` (preferred) or the
@@ -125,6 +129,8 @@ pub fn resolve_package(input: Option<&Path>) -> Result<Package, String> {
             entry: input.to_path_buf(),
             name,
             manifest: None,
+            modules: Vec::new(),
+            dependencies: Vec::new(),
         });
     }
     package_from_dir(Path::new("."))
@@ -147,7 +153,9 @@ fn package_from_dir(dir: &Path) -> Result<Package, String> {
             root: dir.to_path_buf(),
             entry: path,
             name,
+            dependencies: manifest.dependencies.clone(),
             manifest: Some(manifest),
+            modules: Vec::new(),
         });
     }
 
@@ -175,12 +183,47 @@ fn package_from_dir(dir: &Path) -> Result<Package, String> {
         .find(|f| f.name == "package_name")
         .and_then(string_return)
         .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().to_string());
+    let modules = program
+        .functions
+        .iter()
+        .find(|f| f.name == "package_modules")
+        .and_then(string_list_return)
+        .unwrap_or_default();
+    let dependencies = program
+        .functions
+        .iter()
+        .find(|f| f.name == "package_dependencies")
+        .and_then(string_list_return)
+        .unwrap_or_default();
     Ok(Package {
         root: dir.to_path_buf(),
         entry: path,
         name,
         manifest: None,
+        modules,
+        dependencies,
     })
+}
+
+fn string_list_return(function: &velo_ast::Function) -> Option<Vec<String>> {
+    for stmt in function.body.statements.iter().rev() {
+        if let velo_ast::Stmt::Return {
+            value: Some(velo_ast::Expr::ArrayLiteral(items, _)),
+            ..
+        } = stmt
+        {
+            let mut values = Vec::new();
+            for item in items {
+                if let velo_ast::Expr::String(value, _) = item {
+                    values.push(value.clone());
+                } else {
+                    return None;
+                }
+            }
+            return Some(values);
+        }
+    }
+    None
 }
 
 fn string_return(function: &velo_ast::Function) -> Option<String> {

@@ -2435,6 +2435,27 @@ fn main() {
 }
 
 #[test]
+fn package_manifest_declares_modules_and_dependencies() {
+    let dir = tmp_dir("package-metadata");
+    write_vl(
+        &dir,
+        "Package.vl",
+        r#"
+fn package_name() => String { return "Demo"; }
+fn package_entry() => String { return "Main.vl"; }
+fn package_modules() => List[String] { return ["EditorCore", "SyntaxEngine"]; }
+fn package_dependencies() => List[String] { return ["core"]; }
+"#,
+    );
+    write_vl(&dir, "Main.vl", "fn main() {}\n");
+    let package = velo_driver::resolve_package(Some(&dir)).expect("package");
+    assert_eq!(package.name, "Demo");
+    assert_eq!(package.modules, vec!["EditorCore", "SyntaxEngine"]);
+    assert_eq!(package.dependencies, vec!["core"]);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn formats_source() {
     let dir = tmp_dir("fmt");
     let file = write_vl(
