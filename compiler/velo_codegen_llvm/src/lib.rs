@@ -223,6 +223,19 @@ impl Codegen {
         }
         writeln!(pre).unwrap();
         for e in &program.extern_functions {
+            if matches!(e.name.as_str(), "malloc" | "free") {
+                let valid = match (e.name.as_str(), e.params.as_slice()) {
+                    ("malloc", [size]) => !size.inout && llvm_type(&size.ty) == "i64"
+                        && e.return_type.is_pointer(),
+                    ("free", [ptr]) => !ptr.inout && ptr.ty.is_pointer()
+                        && e.return_type == Type::Void,
+                    _ => false,
+                };
+                if !valid {
+                    return Err(CodegenError::Message(format!("incompatible C declaration for '{}'", e.name)));
+                }
+                continue;
+            }
             let params: Vec<String> = e
                 .params
                 .iter()
@@ -3469,8 +3482,51 @@ impl Codegen {
         result
     }
 
+    fn emit_typed_pointer(
+        &mut self,
+        pointer: &TypedExpr,
+        out: &mut String,
+    ) -> Result<(String, String), CodegenError> {
+        let Type::Pointer(element) = &pointer.ty else {
+            return Err(CodegenError::Message("expected a typed pointer".into()));
+        };
+        let value = self.emit_expr(pointer, out)?;
+        let ty = llvm_type(element);
+        let ptr = self.fresh("%typed_pointer");
+        writeln!(out, "  {ptr} = bitcast i8* {value} to {ty}*").unwrap();
+        Ok((ptr, ty))
+    }
+
     fn emit_expr(&mut self, expr: &TypedExpr, out: &mut String) -> Result<String, CodegenError> {
         match &expr.kind {
+            TypedExprKind::NullPointer => Ok("null".into()),
+            TypedExprKind::PointerCast(value) => self.emit_expr(value, out),
+            TypedExprKind::PointerLoad(pointer) => {
+                let (ptr, ty) = self.emit_typed_pointer(pointer, out)?;
+                let result = self.fresh("%loaded");
+                writeln!(out, "  {result} = load {ty}, {ty}* {ptr}").unwrap();
+                Ok(result)
+            }
+            TypedExprKind::PointerStore { pointer, value } => {
+                let (ptr, ty) = self.emit_typed_pointer(pointer, out)?;
+                let value = self.emit_expr(value, out)?;
+                writeln!(out, "  store {ty} {value}, {ty}* {ptr}").unwrap();
+                Ok(String::new())
+            }
+            TypedExprKind::PointerOffset { pointer, offset, subtract } => {
+                let (ptr, ty) = self.emit_typed_pointer(pointer, out)?;
+                let mut offset = self.emit_expr(offset, out)?;
+                if *subtract {
+                    let negated = self.fresh("%negative_offset");
+                    writeln!(out, "  {negated} = sub i64 0, {offset}").unwrap();
+                    offset = negated;
+                }
+                let shifted = self.fresh("%shifted");
+                writeln!(out, "  {shifted} = getelementptr {ty}, {ty}* {ptr}, i64 {offset}").unwrap();
+                let result = self.fresh("%pointer");
+                writeln!(out, "  {result} = bitcast {ty}* {shifted} to i8*").unwrap();
+                Ok(result)
+            }
             TypedExprKind::AssignmentIndex => self.assignment_index.clone().ok_or_else(|| {
                 CodegenError::Message("missing index for compound assignment".into())
             }),
@@ -6778,6 +6834,11 @@ impl Codegen {
         out: &mut String,
     ) -> Result<String, CodegenError> {
         match ty {
+            Type::Ptr | Type::Pointer(_) => {
+                let result = self.fresh("%ptr_eq");
+                writeln!(out, "  {result} = icmp eq i8* {l}, {r}").unwrap();
+                Ok(result)
+            }
             t if t.is_integer() => {
                 let dst = self.fresh("%eq");
                 writeln!(out, "  {} = icmp eq {} {}, {}", dst, llvm_type(t), l, r).unwrap();
@@ -7682,7 +7743,7 @@ fn llvm_type(t: &Type) -> String {
         Type::Enum(name) => format!("%enum.{name}"),
         Type::ClassRef(name) => format!("%class.{name}*"),
         Type::Protocol(_) => "%velo_proto".into(),
-        Type::Ptr => "i8*".into(),
+        Type::Ptr | Type::Pointer(_) => "i8*".into(),
         Type::Never => "void".into(),
         other => format!("; unsupported type: {other}"),
     }
@@ -7756,7 +7817,8 @@ fn static_size(
         | Type::UInt64
         | Type::Double
         | Type::ClassRef(_)
-        | Type::Ptr => 8,
+        | Type::Ptr
+        | Type::Pointer(_) => 8,
         Type::String => 16,
         Type::Protocol(_) => 16,
         Type::Range(_) => 16,

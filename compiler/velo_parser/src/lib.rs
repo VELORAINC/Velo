@@ -1446,7 +1446,15 @@ impl Parser {
             TokenKind::BoolType => Type::Bool,
             TokenKind::StringType => Type::String,
             TokenKind::VoidType => Type::Void,
-            TokenKind::PtrType => Type::Ptr,
+            TokenKind::PtrType => {
+                if self.match_kind(&TokenKind::LBracket) {
+                    let inner = self.parse_type()?;
+                    self.consume(&TokenKind::RBracket, "expected ']' after pointer element type")?;
+                    Type::Pointer(Box::new(inner))
+                } else {
+                    Type::Ptr
+                }
+            }
             TokenKind::ListType => {
                 self.consume(&TokenKind::LBracket, "expected '[' after 'List'")?;
                 let inner = self.parse_type()?;

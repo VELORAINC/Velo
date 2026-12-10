@@ -265,10 +265,15 @@ pub enum Type {
     ClassRef(String),
     Protocol(String),
     Ptr,
+    Pointer(Box<Type>),
     TypeParam(String),
 }
 
 impl Type {
+    pub fn is_pointer(&self) -> bool {
+        matches!(self, Type::Ptr | Type::Pointer(_))
+    }
+
     pub fn optional(inner: Type) -> Self {
         Type::Optional(Box::new(inner))
     }
@@ -368,6 +373,7 @@ impl fmt::Display for Type {
                 write!(f, "{}", name)
             }
             Type::Ptr => write!(f, "Ptr"),
+            Type::Pointer(inner) => write!(f, "Ptr[{inner}]"),
             Type::Named(name, args) => {
                 write!(f, "{}", name)?;
                 if !args.is_empty() {

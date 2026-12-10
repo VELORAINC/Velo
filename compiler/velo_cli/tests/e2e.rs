@@ -2742,6 +2742,14 @@ fn discovers_filters_and_isolates_attributed_tests() {
 }
 
 #[test]
+fn typed_pointers_share_memory_with_c() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/run/ffi_pointers.vl");
+    let output = run_vl(&file);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, include_bytes!("../../../tests/run/expected/ffi_pointers.out"));
+}
+
+#[test]
 fn runs_file_based_examples() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/run")

@@ -1458,6 +1458,7 @@ impl Analyzer {
             Type::Named(name, args) if args.is_empty() => {
                 map.get(name).cloned().unwrap_or_else(|| ty.clone())
             }
+            Type::Pointer(inner) => Type::Pointer(Box::new(Self::substitute_assoc(inner, map))),
             Type::Optional(inner) => Type::Optional(Box::new(Self::substitute_assoc(inner, map))),
             Type::Array(inner) => Type::Array(Box::new(Self::substitute_assoc(inner, map))),
             Type::Dictionary(k, v) => Type::Dictionary(
@@ -1484,6 +1485,7 @@ impl Analyzer {
     fn substitute_self(ty: &Type, concrete: &Type) -> Type {
         match ty {
             Type::Named(name, args) if name == "Self" && args.is_empty() => concrete.clone(),
+            Type::Pointer(inner) => Type::Pointer(Box::new(Self::substitute_self(inner, concrete))),
             Type::Optional(inner) => Type::Optional(Box::new(Self::substitute_self(inner, concrete))),
             Type::Array(inner) => Type::Array(Box::new(Self::substitute_self(inner, concrete))),
             Type::Dictionary(k, v) => Type::Dictionary(
@@ -1964,6 +1966,7 @@ impl Analyzer {
             Type::Character => "Char".into(),
             Type::String => "String".into(),
             Type::Ptr => "Ptr".into(),
+            Type::Pointer(inner) => format!("Ptr_{}", self.mangle_type_name(inner)),
             Type::Optional(inner) => format!("Opt_{}", self.mangle_type_name(inner)),
             Type::Range(inner) => format!("Range_{}", self.mangle_type_name(inner)),
             Type::Tuple(items) => format!(
@@ -2078,7 +2081,9 @@ impl Analyzer {
                 Ok(())
             }
             (Type::Optional(a), Type::Optional(b)) => self.unify_generic(a, b, names, map),
-            (Type::Array(a), Type::Array(b)) => self.unify_generic(a, b, names, map),
+            (Type::Array(a), Type::Array(b)) | (Type::Pointer(a), Type::Pointer(b)) => {
+                self.unify_generic(a, b, names, map)
+            }
             (Type::Dictionary(ak, av), Type::Dictionary(bk, bv)) => {
                 self.unify_generic(ak, bk, names, map)?;
                 self.unify_generic(av, bv, names, map)
@@ -4925,6 +4930,10 @@ impl Analyzer {
         expected: Option<&Type>,
     ) -> Result<TypedExpr, SemaError> {
         match expr {
+            Expr::Ident(name, span) if name == "NULL" && self.lookup(name).is_none() => {
+                let ty = expected.filter(|ty| ty.is_pointer()).cloned().unwrap_or(Type::Ptr);
+                Ok(typed(TypedExprKind::NullPointer, ty, *span))
+            }
             Expr::AssignmentIndex(span) => Ok(typed(
                 TypedExprKind::AssignmentIndex,
                 expected.cloned().expect("assignment index must have a subscript type"),
@@ -6208,6 +6217,12 @@ impl Analyzer {
                 span,
             } => {
                 let value = self.check_expr(value)?;
+                if value.ty.is_pointer() && *mode == CastMode::Static {
+                    let target = self.resolve_type(ty, *span)?;
+                    if target.is_pointer() {
+                        return Ok(typed(TypedExprKind::PointerCast(Box::new(value)), target, *span));
+                    }
+                }
                 let source_name = match &value.ty {
                     Type::ClassRef(name) => name.clone(),
                     Type::Optional(inner) => match inner.as_ref() {
@@ -6619,6 +6634,25 @@ impl Analyzer {
                 }
 
                 let base = self.check_expr(base)?;
+                if let Type::Pointer(element) = &base.ty {
+                    let element = element.as_ref().clone();
+                    if element != Type::Void {
+                        match (method.as_str(), args.as_slice()) {
+                            ("load", []) => return Ok(typed(
+                                TypedExprKind::PointerLoad(Box::new(base)), element, *span,
+                            )),
+                            ("store", [arg]) if arg.label.is_none() => {
+                                let value = self.check_expr_expected(&arg.value, Some(&element))?;
+                                let value = self.coerce_expr(value, &element)?;
+                                return Ok(typed(TypedExprKind::PointerStore {
+                                    pointer: Box::new(base),
+                                    value: Box::new(value),
+                                }, Type::Void, *span));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 match base.ty.clone() {
                     Type::Named(struct_name, type_args) if type_args.is_empty() => {
                         let method_sig = self
@@ -7303,19 +7337,31 @@ impl Analyzer {
             | BinaryOp::AddWrap
             | BinaryOp::SubWrap
             | BinaryOp::MulWrap => {
-                if matches!(op, BinaryOp::Add) {
+                if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
                     let l = self.check_expr(left)?;
-                    let r = self.check_expr(right)?;
-                    if l.ty == Type::String && r.ty == Type::String {
-                        return Ok(TypedExpr {
-                            kind: TypedExprKind::Binary {
-                                op,
-                                left: Box::new(l),
-                                right: Box::new(r),
-                            },
-                            ty: Type::String,
-                            span,
-                        });
+                    if matches!(&l.ty, Type::Pointer(element) if element.as_ref() != &Type::Void) {
+                        let ty = l.ty.clone();
+                        let offset = self.check_expr_expected(right, Some(&Type::Int))?;
+                        let offset = self.coerce_expr(offset, &Type::Int)?;
+                        return Ok(typed(TypedExprKind::PointerOffset {
+                            pointer: Box::new(l),
+                            offset: Box::new(offset),
+                            subtract: matches!(op, BinaryOp::Sub),
+                        }, ty, span));
+                    }
+                    if matches!(op, BinaryOp::Add) {
+                        let r = self.check_expr(right)?;
+                        if l.ty == Type::String && r.ty == Type::String {
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::Binary {
+                                    op,
+                                    left: Box::new(l),
+                                    right: Box::new(r),
+                                },
+                                ty: Type::String,
+                                span,
+                            });
+                        }
                     }
                 }
                 let (l, r, ty) = self.check_numeric_operands(left, right, span)?;
@@ -7423,13 +7469,19 @@ impl Analyzer {
             let l = self.check_expr_expected(left, Some(&expected))?;
             return Ok((l, r));
         }
-        let l = self.check_expr(left)?;
+        let mut l = self.check_expr(left)?;
         if matches!(right, Expr::Nil(_)) {
             let expected = l.ty.clone();
             let r = self.check_expr_expected(right, Some(&expected))?;
             return Ok((l, r));
         }
-        let r = self.check_expr(right)?;
+        let mut r = self.check_expr(right)?;
+        if matches!(l.kind, TypedExprKind::NullPointer) && r.ty.is_pointer() {
+            l.ty = r.ty.clone();
+        }
+        if matches!(r.kind, TypedExprKind::NullPointer) && l.ty.is_pointer() {
+            r.ty = l.ty.clone();
+        }
         Ok((l, r))
     }
 
@@ -7726,6 +7778,9 @@ impl Analyzer {
                 }
                 Err(err_code(span, format!("unknown type '{}'", name), "E3019"))
             }
+            Type::Pointer(inner) => Ok(Type::Pointer(Box::new(
+                self.resolve_type_depth(inner, span, depth)?,
+            ))),
             Type::Optional(inner) => Ok(Type::Optional(Box::new(
                 self.resolve_type_depth(inner, span, depth)?,
             ))),
@@ -7839,7 +7894,7 @@ fn common_numeric_type(a: &Type, b: &Type) -> Option<Type> {
 
 fn is_comparable(ty: &Type) -> bool {
     match ty {
-        Type::Bool | Type::String | Type::Character => true,
+        Type::Bool | Type::String | Type::Character | Type::Ptr | Type::Pointer(_) => true,
         Type::Optional(inner) => is_comparable(inner),
         Type::Named(_, _) | Type::Enum(_) | Type::Tuple(_) => true,
         other => other.is_numeric(),

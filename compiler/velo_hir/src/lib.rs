@@ -346,6 +346,18 @@ pub enum TypedInterpPart {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypedExprKind {
     AssignmentIndex,
+    NullPointer,
+    PointerCast(Box<TypedExpr>),
+    PointerLoad(Box<TypedExpr>),
+    PointerStore {
+        pointer: Box<TypedExpr>,
+        value: Box<TypedExpr>,
+    },
+    PointerOffset {
+        pointer: Box<TypedExpr>,
+        offset: Box<TypedExpr>,
+        subtract: bool,
+    },
     Int(i64),
     Float(f64),
     Char(char),

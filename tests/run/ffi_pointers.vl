@@ -1,0 +1,21 @@
+extern fn malloc(size: UInt) => Ptr[Void];
+extern fn free(pointer: Ptr[Void]);
+extern fn memset(pointer: Ptr[Void], byte: Int32, size: UInt) => Ptr[Void];
+
+fn read<T>(ptr: Ptr[T]) => T {
+    return (ptr.load());
+}
+
+fn main() {
+    const raw = malloc(2);
+    expect(raw != NULL);
+    const bytes = raw as Ptr[UInt8];
+    memset(raw, 65, 2);
+    (bytes + 1).store(66);
+    show(read(bytes));
+    show((bytes + 1).load());
+    show((bytes + 1) - 1 == bytes);
+    const empty: Ptr[UInt8] = NULL;
+    show(NULL == empty);
+    free(raw);
+}
