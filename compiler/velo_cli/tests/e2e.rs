@@ -2704,6 +2704,44 @@ struct Point {
 }
 
 #[test]
+fn discovers_filters_and_isolates_attributed_tests() {
+    let dir = tmp_dir("test-runner");
+    let nested = dir.join("Tests").join("Nested");
+    fs::create_dir_all(&nested).unwrap();
+    write_vl(&nested, "Cases.vl", r#"
+@test fn first() {
+    expect(!path_exists("state.txt"));
+    write_file("state.txt", "first");
+    assert_eq(21 + 21, 42);
+}
+@test fn second() {
+    assert(!path_exists("state.txt"), "each test gets its own working directory");
+    assert_ne("first", "second");
+    write_file("state.txt", "second");
+}
+@test fn failure() {
+    expect(false, "intentional failure");
+}
+"#);
+    let run = |args: &[&str]| {
+        Command::new(velo()).arg("test").args(args).current_dir(&dir)
+            .env("VELO_RUNTIME", runtime_path())
+            .env("VELO_STDLIB", runtime_path().join("../stdlib"))
+            .output().unwrap()
+    };
+    let output = run(&["--filter", "first"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed, 0 failed"));
+    let output = run(&["--json"]);
+    assert!(!output.status.success());
+    let json = String::from_utf8_lossy(&output.stdout);
+    assert!(json.contains("\"passed\":2,\"failed\":1"), "{json}");
+    assert!(json.contains("intentional failure"), "{json}");
+    assert!(!dir.join("state.txt").exists());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn runs_file_based_examples() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/run")

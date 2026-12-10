@@ -89,7 +89,7 @@ impl Parser {
             } else if self.check(&TokenKind::Extern) {
                 extern_functions.push(self.parse_extern_fn()?);
             } else if self.check(&TokenKind::At) {
-                functions.push(self.parse_exported_function()?);
+                functions.push(self.parse_attributed_function()?);
             } else if self.check(&TokenKind::TypeAlias) {
                 let kw = self.consume(&TokenKind::TypeAlias, "expected 'typealias'")?;
                 let name = self.consume_ident("expected typealias name")?;
@@ -193,7 +193,7 @@ impl Parser {
                 item.name = qualified.clone();
                 parts.extern_functions.push(item);
             } else if self.check(&TokenKind::At) {
-                let item = self.parse_exported_function()?;
+                let item = self.parse_attributed_function()?;
                 qualified = item.name.clone();
                 parts.functions.push(item);
             } else {
@@ -264,7 +264,7 @@ impl Parser {
             } else if self.check(&TokenKind::Extern) {
                 self.parse_extern_fn().map(|v| extern_functions.push(v))
             } else if self.check(&TokenKind::At) {
-                self.parse_exported_function().map(|v| functions.push(v))
+                self.parse_attributed_function().map(|v| functions.push(v))
             } else {
                 self.parse_function().map(|v| functions.push(v))
             };
@@ -1035,13 +1035,23 @@ impl Parser {
         self.parse_function_with_export(false)
     }
 
-    fn parse_exported_function(&mut self) -> Result<Function, ParseError> {
+    fn parse_attributed_function(&mut self) -> Result<Function, ParseError> {
         self.consume(&TokenKind::At, "expected '@'")?;
         let attr = self.consume_ident("expected attribute name")?;
-        if attr.lexeme != "c_export" {
-            return Err(self.err_at(&attr, "unknown function attribute; expected '@c_export'"));
+        match attr.lexeme.as_str() {
+            "c_export" => self.parse_function_with_export(true),
+            "test" => {
+                let mut function = self.parse_function()?;
+                if !function.params.is_empty() || !function.generic_params.is_empty()
+                    || function.return_type != Type::Void
+                {
+                    return Err(self.err_at(&attr, "'@test' requires a parameterless function returning Void"));
+                }
+                function.is_test = true;
+                Ok(function)
+            }
+            _ => Err(self.err_at(&attr, "unknown function attribute; expected '@c_export' or '@test'")),
         }
-        self.parse_function_with_export(true)
     }
 
     fn parse_extern_fn(&mut self) -> Result<ExternFn, ParseError> {
@@ -1110,6 +1120,7 @@ impl Parser {
             return_type,
             body,
             c_export,
+            is_test: false,
             span: span_of(&fn_tok),
         })
     }

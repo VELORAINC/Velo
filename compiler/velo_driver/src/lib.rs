@@ -356,6 +356,45 @@ fn load_program(entry: &Path, with_prelude: bool) -> Result<velo_resolve::Loaded
 /// LLVM IR.
 pub fn compile(entry: &Path, options: &CompileOptions) -> Result<Compilation, Vec<Diagnostic>> {
     let loaded = load_program(entry, options.with_prelude)?;
+    compile_loaded(entry, options, loaded)
+}
+
+pub fn compile_test(entry: &Path, test: &str) -> Result<Compilation, Vec<Diagnostic>> {
+    use velo_ast::{Block, Expr, Function, Stmt, Type};
+
+    let options = CompileOptions { require_main: true, with_prelude: true };
+    let mut loaded = load_program(entry, options.with_prelude)?;
+    let span = loaded.program.functions.iter().find(|function| function.name == test && function.is_test)
+        .map(|function| function.span)
+        .ok_or_else(|| vec![Diagnostic::error(entry.display().to_string(), "E0005",
+            format!("unknown test '{test}'"), Span::default())])?;
+    loaded.program.functions.retain(|function| function.name != "main");
+    loaded.program.functions.push(Function {
+        name: "main".into(),
+        generic_params: Vec::new(),
+        params: Vec::new(),
+        return_type: Type::Void,
+        body: Block {
+            statements: vec![Stmt::Expr(Expr::Call {
+                callee: test.into(),
+                type_args: Vec::new(),
+                args: Vec::new(),
+                span,
+            })],
+            span,
+        },
+        c_export: false,
+        is_test: false,
+        span,
+    });
+    compile_loaded(entry, &options, loaded)
+}
+
+fn compile_loaded(
+    entry: &Path,
+    options: &CompileOptions,
+    loaded: velo_resolve::LoadedProgram,
+) -> Result<Compilation, Vec<Diagnostic>> {
     let mut analyzer = velo_sema::Analyzer::new();
     let analyzed = if options.require_main {
         analyzer.analyze(&loaded.program)

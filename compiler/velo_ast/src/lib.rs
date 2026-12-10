@@ -201,6 +201,7 @@ pub struct Function {
     pub return_type: Type,
     pub body: Block,
     pub c_export: bool,
+    pub is_test: bool,
     pub span: Span,
 }
 

@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use velo_diag::{diagnostics_json, Diagnostic};
 use velo_driver::{BuildProfile, BuildTarget, CompileOptions, Package};
 
+mod test_runner;
 mod tools;
 
 #[derive(Parser)]
@@ -80,8 +81,14 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Run the file-based test suite (expected stdout in expected/<name>.out)
-    Test { path: Option<PathBuf> },
+    /// Discover and run tests in Tests/ or in the given path
+    Test {
+        path: Option<PathBuf>,
+        #[arg(long)]
+        filter: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Start an interactive read-eval-print loop
     Repl,
 }
@@ -230,8 +237,17 @@ fn run_cli() -> Result<(), CliError> {
             let json = tools::tokens_json(&input).map_err(cli_err)?;
             println!("{json}");
         }
-        Commands::Test { path } => {
-            let code = run_tests(path.as_deref())?;
+        Commands::Test { path, filter, json } => {
+            let root = path.as_deref().unwrap_or_else(|| Path::new("Tests"));
+            let code = if path.is_none() && !root.exists() && filter.is_none() && !json {
+                run_tests(None)?
+            } else if let Some(code) = test_runner::run(root, filter.as_deref(), json)? {
+                code
+            } else if filter.is_none() && !json {
+                run_tests(path.as_deref())?
+            } else {
+                return Err(cli_err(format!("no @test functions found under '{}'", root.display())));
+            };
             std::process::exit(code);
         }
         Commands::Repl => {

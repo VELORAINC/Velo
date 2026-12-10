@@ -23,7 +23,7 @@ fn panic_message(message: String) {
     velo_panic_message(message);
 }
 
-fn assert(condition: Bool, message: String) {
+fn assert(condition: Bool, message: String = "assertion failed") {
     if (!condition) {
         velo_panic_message(message);
     }
@@ -33,4 +33,16 @@ fn precondition(condition: Bool, message: String) {
     if (!condition) {
         velo_panic_message(message);
     }
+}
+
+fn assert_eq<T>(actual: T, expected: T) {
+    assert(actual == expected, "expected equal values");
+}
+
+fn assert_ne<T>(actual: T, unexpected: T) {
+    assert(actual != unexpected, "expected different values");
+}
+
+fn expect(condition: Bool, message: String = "expectation failed") {
+    assert(condition, message);
 }
