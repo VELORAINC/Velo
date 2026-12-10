@@ -152,7 +152,9 @@ impl Parser {
             }
             let mut qualified = String::new();
             if self.check(&TokenKind::Import) {
-                parts.imports.push(self.parse_import()?);
+                let mut import = self.parse_import()?;
+                import.module = Some(module.clone());
+                parts.imports.push(import);
             } else if self.check(&TokenKind::Alias) {
                 let mut alias = self.parse_alias()?;
                 qualified = format!("{}.{}", module, alias.name);
@@ -329,6 +331,7 @@ impl Parser {
             return Ok(Import {
                 path: path.lexeme.clone(),
                 span: span_of(&kw),
+                module: None,
             });
         }
         let mut name = self.consume_ident("expected a file path or module name after 'import'")?.lexeme.clone();
@@ -341,6 +344,7 @@ impl Parser {
         Ok(Import {
             path: format!("module:{}", name),
             span: span_of(&kw),
+            module: None,
         })
     }
 

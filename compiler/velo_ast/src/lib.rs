@@ -182,6 +182,8 @@ pub struct InitDecl {
 pub struct Import {
     pub path: String,
     pub span: Span,
+    /// Module that contains this import, when it appears inside a module body.
+    pub module: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

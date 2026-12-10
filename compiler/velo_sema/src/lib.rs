@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 use velo_ast::*;
 use velo_hir::*;
@@ -170,6 +170,11 @@ pub struct Analyzer {
     current_module: Option<String>,
     modules: Vec<String>,
     private_items: Vec<String>,
+    /// Unqualified names brought in by top-level `import Modulo;` or
+    /// `import Modulo.Symbol;`, mapped to their fully qualified names.
+    top_imports: HashMap<String, String>,
+    /// Same mapping, but scoped to imports written inside a module body.
+    module_imports: HashMap<String, HashMap<String, String>>,
     type_scopes: Vec<String>,
     in_init: bool,
     next_class_id: usize,
@@ -220,6 +225,8 @@ impl Analyzer {
             current_module: None,
             modules: Vec::new(),
             private_items: Vec::new(),
+            top_imports: HashMap::new(),
+            module_imports: HashMap::new(),
             type_scopes: Vec::new(),
             in_init: false,
             next_class_id: 0,
@@ -245,6 +252,7 @@ impl Analyzer {
     pub fn analyze(&mut self, program: &Program) -> Result<TypedProgram, SemaError> {
         self.modules = program.modules.clone();
         self.private_items = program.private_items.clone();
+        self.register_imports(program)?;
         for p in &program.protocols {
             if builtin_type(&p.name).is_some() {
                 return Err(err_code(
@@ -2095,6 +2103,17 @@ impl Analyzer {
         args: &[Type],
         span: Span,
     ) -> Result<Type, SemaError> {
+        let imported;
+        let name = if self.generic_structs.contains_key(name)
+            || self.generic_enums.contains_key(name)
+            || self.generic_classes.contains_key(name)
+            || self.imported_name(name).is_none()
+        {
+            name
+        } else {
+            imported = self.imported_name(name).unwrap();
+            imported.as_str()
+        };
         let args: Vec<Type> = args
             .iter()
             .map(|t| self.resolve_type(t, span))
@@ -4557,6 +4576,233 @@ impl Analyzer {
         None
     }
 
+    /// Resolves `import Modulo;` and `import Modulo.Symbol;` declarations.
+    ///
+    /// Public members of an imported module become visible without a prefix.
+    /// Imports written inside a module body are scoped to that module.
+    fn register_imports(&mut self, program: &Program) -> Result<(), SemaError> {
+        self.check_module_import_cycles(program)?;
+
+        let mut public_members: HashMap<String, Vec<String>> = HashMap::new();
+        for module in &program.modules {
+            let prefix = format!("{}.", module);
+            let mut names = Vec::new();
+            let mut add = |name: &str| {
+                if let Some(rest) = name.strip_prefix(&prefix) {
+                    if !rest.is_empty()
+                        && !rest.contains('.')
+                        && !program.private_items.iter().any(|item| item == name)
+                    {
+                        names.push(rest.to_string());
+                    }
+                }
+            };
+            for item in &program.structs {
+                add(&item.name);
+            }
+            for item in &program.enums {
+                add(&item.name);
+            }
+            for item in &program.classes {
+                add(&item.name);
+            }
+            for item in &program.protocols {
+                add(&item.name);
+            }
+            for item in &program.aliases {
+                add(&item.name);
+            }
+            for item in &program.functions {
+                add(&item.name);
+            }
+            for item in &program.extern_functions {
+                add(&item.name);
+            }
+            names.sort();
+            names.dedup();
+            public_members.insert(module.clone(), names);
+        }
+
+        let mut known: HashSet<String> = HashSet::new();
+        for item in &program.structs {
+            known.insert(item.name.clone());
+        }
+        for item in &program.enums {
+            known.insert(item.name.clone());
+        }
+        for item in &program.classes {
+            known.insert(item.name.clone());
+        }
+        for item in &program.protocols {
+            known.insert(item.name.clone());
+        }
+        for item in &program.aliases {
+            known.insert(item.name.clone());
+        }
+        for item in &program.functions {
+            known.insert(item.name.clone());
+        }
+        for item in &program.extern_functions {
+            known.insert(item.name.clone());
+        }
+
+        for import in &program.imports {
+            let Some(spec) = import.path.strip_prefix("module:") else {
+                continue;
+            };
+            let (target_module, symbol) = match spec.split_once('.') {
+                Some((module, symbol)) => (module, Some(symbol)),
+                None => (spec, None),
+            };
+            if !program.modules.iter().any(|module| module == target_module) {
+                return Err(err_code(
+                    import.span,
+                    format!("unknown module '{}'", target_module),
+                    "E3043",
+                ));
+            }
+
+            let mut binding = Vec::new();
+            match symbol {
+                Some(symbol) => {
+                    let qualified = format!("{}.{}", target_module, symbol);
+                    if program.private_items.iter().any(|item| item == &qualified) {
+                        return Err(err_code(
+                            import.span,
+                            format!("'{}' is private to module '{}'", qualified, target_module),
+                            "E3041",
+                        ));
+                    }
+                    if !known.contains(&qualified) {
+                        return Err(err_code(
+                            import.span,
+                            format!(
+                                "module '{}' has no public symbol '{}'",
+                                target_module, symbol
+                            ),
+                            "E3043",
+                        ));
+                    }
+                    binding.push((symbol.to_string(), qualified));
+                }
+                None => {
+                    if let Some(names) = public_members.get(target_module) {
+                        for name in names {
+                            binding.push((name.clone(), format!("{}.{}", target_module, name)));
+                        }
+                    }
+                }
+            }
+
+            let map = match &import.module {
+                Some(module) => self.module_imports.entry(module.clone()).or_default(),
+                None => &mut self.top_imports,
+            };
+            for (local, qualified) in binding {
+                if let Some(previous) = map.get(&local) {
+                    if previous != &qualified {
+                        return Err(err_code(
+                            import.span,
+                            format!(
+                                "imported name '{}' is ambiguous: '{}' and '{}'",
+                                local, previous, qualified
+                            ),
+                            "E3044",
+                        ));
+                    }
+                } else {
+                    map.insert(local, qualified);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rejects `module A { import B; }` / `module B { import A; }` cycles.
+    fn check_module_import_cycles(&self, program: &Program) -> Result<(), SemaError> {
+        let mut edges: HashMap<&str, Vec<(&str, Span)>> = HashMap::new();
+        for import in &program.imports {
+            let (Some(owner), Some(spec)) = (import.module.as_deref(), import.path.strip_prefix("module:"))
+            else {
+                continue;
+            };
+            let target = spec.split('.').next().unwrap_or(spec);
+            edges.entry(owner).or_default().push((target, import.span));
+        }
+
+        fn visit<'a>(
+            node: &'a str,
+            edges: &HashMap<&'a str, Vec<(&'a str, Span)>>,
+            visiting: &mut Vec<&'a str>,
+            done: &mut HashSet<&'a str>,
+        ) -> Result<(), SemaError> {
+            if done.contains(node) {
+                return Ok(());
+            }
+            if let Some(pos) = visiting.iter().position(|item| *item == node) {
+                let mut cycle = visiting[pos..].join(" -> ");
+                cycle.push_str(" -> ");
+                cycle.push_str(node);
+                return Err(err_code(
+                    Span::dummy(),
+                    format!("circular module import: {}", cycle),
+                    "E3042",
+                ));
+            }
+            visiting.push(node);
+            if let Some(targets) = edges.get(node) {
+                for (target, span) in targets {
+                    if let Err(mut error) = visit(target, edges, visiting, done) {
+                        if error.message.starts_with("circular module import") {
+                            error.line = span.line;
+                            error.col = span.col;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            visiting.pop();
+            done.insert(node);
+            Ok(())
+        }
+
+        let mut done = HashSet::new();
+        for module in &program.modules {
+            let mut visiting = Vec::new();
+            visit(module, &edges, &mut visiting, &mut done)?;
+        }
+        Ok(())
+    }
+
+    fn imported_name(&self, name: &str) -> Option<String> {
+        if let Some(module) = &self.current_module {
+            if let Some(map) = self.module_imports.get(module) {
+                if let Some(qualified) = map.get(name) {
+                    return Some(qualified.clone());
+                }
+            }
+        }
+        self.top_imports.get(name).cloned()
+    }
+
+    fn imported_type_name(&self, name: &str) -> Option<String> {
+        if self.lookup_subst(name).is_some() {
+            return None;
+        }
+        if self.structs.contains_key(name)
+            || self.enums.contains_key(name)
+            || self.classes.contains_key(name)
+            || self.protocols.contains_key(name)
+            || self.aliases.contains_key(name)
+            || self.generic_structs.contains_key(name)
+            || self.generic_enums.contains_key(name)
+            || self.generic_classes.contains_key(name)
+        {
+            return None;
+        }
+        self.imported_name(name)
+    }
+
     fn check_access(&self, name: &str, span: Span) -> Result<(), SemaError> {
         if self.private_items.iter().any(|item| item == name) {
             let owner = name.split('.').next().unwrap_or("");
@@ -4584,15 +4830,23 @@ impl Analyzer {
                 return qualified;
             }
         }
+        if let Some(qualified) = self.imported_name(name) {
+            return qualified;
+        }
         name.to_string()
     }
 
     fn qualify_function(&self, name: &str) -> String {
         if let Some(module) = &self.current_module {
             let qualified = format!("{}.{}", module, name);
-            if self.functions.contains_key(&qualified) {
+            if self.functions.contains_key(&qualified)
+                || self.generic_functions.contains_key(&qualified)
+            {
                 return qualified;
             }
+        }
+        if let Some(qualified) = self.imported_name(name) {
+            return qualified;
         }
         name.to_string()
     }
@@ -5169,10 +5423,13 @@ impl Analyzer {
                 args,
                 span,
             } => {
+                let qualified_callee = self.qualify_function(callee);
                 let callee_name = if self.generic_functions.contains_key(callee) {
                     self.instantiate_generic_function(callee, args, type_args, *span)?
+                } else if self.generic_functions.contains_key(&qualified_callee) {
+                    self.instantiate_generic_function(&qualified_callee, args, type_args, *span)?
                 } else {
-                    self.qualify_function(callee)
+                    qualified_callee
                 };
                 let callee = &callee_name;
                 self.check_access(callee, *span)?;
@@ -6186,8 +6443,7 @@ impl Analyzer {
                         let qualified = format!("{}.{}", type_name, method);
                         self.check_access(&qualified, *span)?;
                         if let Some(sig) = self.functions.get(&qualified).cloned() {
-                            let typed_args =
-                                self.check_call_args(method, &sig, args, *span)?;
+                            let typed_args = self.check_call_args(method, &sig, args, *span)?;
                             return Ok(typed(
                                 TypedExprKind::Call {
                                     callee: qualified,
@@ -7079,8 +7335,8 @@ impl Analyzer {
                 // Comparing against `nil` only checks whether the optional has
                 // a value, so the payload does not need to be comparable.
                 let nil_check = matches!(left, Expr::Nil(_)) || matches!(right, Expr::Nil(_));
-                let equatable = is_comparable(&common)
-                    || matches!(common, Type::Named(_, _) | Type::Enum(_));
+                let equatable =
+                    is_comparable(&common) || matches!(common, Type::Named(_, _) | Type::Enum(_));
                 if !nil_check && !equatable {
                     return Err(err_code(
                         span,
@@ -7341,6 +7597,15 @@ impl Analyzer {
     ) -> Result<Type, SemaError> {
         if depth > 32 {
             return Err(err_code(span, "type alias cycle detected", "E3019"));
+        }
+        if let Type::Named(name, args) = ty {
+            if let Some(qualified) = self.imported_type_name(name) {
+                return self.resolve_type_depth(
+                    &Type::Named(qualified, args.clone()),
+                    span,
+                    depth + 1,
+                );
+            }
         }
         match ty {
             Type::Named(name, args) => {

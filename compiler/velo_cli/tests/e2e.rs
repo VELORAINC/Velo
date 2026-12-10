@@ -2395,14 +2395,24 @@ fn builds_package_manifest() {
 fn package_name() => String { return "Demo"; }
 fn package_entry() => String { return "Main.vl"; }
 fn package_version() => String { return "0.1.0"; }
+fn package_modules() => List[String] { return ["EditorCore"]; }
+fn package_dependencies() => List[String] { return ["SyntaxEngine"]; }
 "#,
     );
     write_vl(
         &dir,
         "Main.vl",
         r#"
+module EditorCore {
+    public fn greeting() => String {
+        return "hola proyecto";
+    }
+}
+
+import EditorCore;
+
 fn main() {
-    show("hola proyecto");
+    show(greeting());
 }
 "#,
     );
@@ -3263,6 +3273,196 @@ fn main() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("E3041"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn module_imports_bring_public_members_unqualified() {
+    let dir = tmp_dir("module-imports");
+    let file = write_vl(
+        &dir,
+        "imports.vl",
+        r#"
+module Math {
+    public struct Point {
+        var x: Int;
+        var y: Int;
+    }
+
+    public fn make(x: Int) => Point {
+        return Point(x: x, y: 0);
+    }
+
+    private fn hidden() => Int {
+        return 99;
+    }
+
+    public fn reveal() => Int {
+        return hidden();
+    }
+}
+
+import Math;
+
+fn main() {
+    show(make(3));
+    show(reveal());
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Math.Point(x: 3, y: 0)\n99\n"
+    );
+
+    let symbol = write_vl(
+        &dir,
+        "symbol.vl",
+        r#"
+module Math {
+    public fn make(x: Int) => Int { return x + 1; }
+    public fn other(x: Int) => Int { return x + 2; }
+}
+
+import Math.make;
+
+fn main() {
+    show(make(3));
+}
+"#,
+    );
+    let out = run_vl(&symbol);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "4\n");
+
+    let missing = write_vl(
+        &dir,
+        "symbol-missing.vl",
+        r#"
+module Math {
+    public fn make(x: Int) => Int { return x + 1; }
+    public fn other(x: Int) => Int { return x + 2; }
+}
+
+import Math.make;
+
+fn main() {
+    show(other(3));
+}
+"#,
+    );
+    let stderr = compile_error(&missing);
+    assert!(stderr.contains("E3006"), "stderr: {stderr}");
+
+    let private = write_vl(
+        &dir,
+        "private-import.vl",
+        r#"
+module Math {
+    private fn hidden() => Int { return 99; }
+}
+
+import Math.hidden;
+
+fn main() {
+    show(hidden());
+}
+"#,
+    );
+    let stderr = compile_error(&private);
+    assert!(stderr.contains("E3041"), "stderr: {stderr}");
+
+    let cycle = write_vl(
+        &dir,
+        "cycle.vl",
+        r#"
+module A {
+    import B;
+    public fn a() => Int { return 1; }
+}
+
+module B {
+    import A;
+    public fn b() => Int { return 2; }
+}
+
+fn main() {
+    show(A.a() + B.b());
+}
+"#,
+    );
+    let stderr = compile_error(&cycle);
+    assert!(stderr.contains("E3042"), "stderr: {stderr}");
+
+    let scoped = write_vl(
+        &dir,
+        "scoped.vl",
+        r#"
+module EditorCore {
+    public fn title() => String { return "doc"; }
+}
+
+module App {
+    import EditorCore;
+    public fn run() => String { return title(); }
+}
+
+fn main() {
+    show(App.run());
+}
+"#,
+    );
+    let out = run_vl(&scoped);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "doc\n");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn qualified_generic_types_resolve_through_imports() {
+    let dir = tmp_dir("module-generics");
+    let file = write_vl(
+        &dir,
+        "generics.vl",
+        r#"
+module Boxes {
+    public struct Box<T> {
+        var value: T;
+    }
+}
+
+import Boxes;
+
+fn main() {
+    var b: Boxes.Box<Int> = Box<Int>(value: 5);
+    show(b.value);
+    var c: Box<Int> = Box<Int>(value: 7);
+    show(c.value);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "5\n7\n");
     let _ = fs::remove_dir_all(dir);
 }
 

@@ -153,6 +153,7 @@ impl Loader {
 }
 
 fn merge(into: &mut Program, from: Program) {
+    into.imports.extend(from.imports);
     into.modules.extend(from.modules);
     into.private_items.extend(from.private_items);
     into.aliases.extend(from.aliases);

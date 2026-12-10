@@ -1,0 +1,24 @@
+module EditorCore {
+    public struct Document {
+        var title: String;
+    }
+
+    public fn new_document(title: String) => Document {
+        return Document(title: title);
+    }
+
+    private fn internal_id() => Int {
+        return 7;
+    }
+
+    public fn version() => Int {
+        return internal_id();
+    }
+}
+
+import EditorCore;
+
+fn main() {
+    show(new_document("borrador"));
+    show(version());
+}
