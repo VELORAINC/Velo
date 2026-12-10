@@ -3488,6 +3488,76 @@ fn main() {
 }
 
 #[test]
+fn multi_file_modules_import_public_symbols() {
+    let dir = tmp_dir("module-project");
+    fs::create_dir_all(dir.join("Modules")).expect("modules dir");
+    write_vl(
+        &dir,
+        "Modules/EditorCore.vl",
+        r#"
+module EditorCore {
+    public fn document_name() => String {
+        return "doc";
+    }
+
+    private fn secret() => Int {
+        return 1;
+    }
+}
+"#,
+    );
+    write_vl(
+        &dir,
+        "Modules/SyntaxEngine.vl",
+        r#"
+module SyntaxEngine {
+    public fn highlight(text: String) => String {
+        return "[" + text + "]";
+    }
+}
+"#,
+    );
+    let file = write_vl(
+        &dir,
+        "Main.vl",
+        r#"
+import "Modules/EditorCore.vl";
+import "Modules/SyntaxEngine.vl";
+import EditorCore;
+import SyntaxEngine;
+
+fn main() {
+    show(document_name());
+    show(highlight("hola"));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "doc\n[hola]\n");
+
+    let bad = write_vl(
+        &dir,
+        "Private.vl",
+        r#"
+import "Modules/EditorCore.vl";
+import EditorCore;
+
+fn main() {
+    show(EditorCore.secret());
+}
+"#,
+    );
+    let stderr = compile_error(&bad);
+    assert!(stderr.contains("E3041"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn structural_equality_for_structs_and_enums() {
     let dir = tmp_dir("equatable");
     let file = write_vl(
