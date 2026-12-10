@@ -536,6 +536,8 @@ pub enum InterpPart {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
+    /// The index already evaluated by the enclosing compound assignment.
+    AssignmentIndex(Span),
     Int(i64, Span),
     Float(f64, Span),
     Char(char, Span),
@@ -633,7 +635,8 @@ pub enum Expr {
 impl Expr {
     pub fn span(&self) -> Span {
         match self {
-            Expr::Int(_, s)
+            Expr::AssignmentIndex(s)
+            | Expr::Int(_, s)
             | Expr::Float(_, s)
             | Expr::Char(_, s)
             | Expr::Bool(_, s)

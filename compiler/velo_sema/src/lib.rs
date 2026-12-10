@@ -4925,6 +4925,11 @@ impl Analyzer {
         expected: Option<&Type>,
     ) -> Result<TypedExpr, SemaError> {
         match expr {
+            Expr::AssignmentIndex(span) => Ok(typed(
+                TypedExprKind::AssignmentIndex,
+                expected.cloned().expect("assignment index must have a subscript type"),
+                *span,
+            )),
             Expr::Int(v, span) => Ok(typed(TypedExprKind::Int(*v), Type::Int, *span)),
             Expr::Float(v, span) => Ok(typed(TypedExprKind::Float(*v), Type::Double, *span)),
             Expr::Char(v, span) => Ok(typed(TypedExprKind::Char(*v), Type::Character, *span)),

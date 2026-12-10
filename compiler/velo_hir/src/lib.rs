@@ -345,6 +345,7 @@ pub enum TypedInterpPart {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypedExprKind {
+    AssignmentIndex,
     Int(i64),
     Float(f64),
     Char(char),

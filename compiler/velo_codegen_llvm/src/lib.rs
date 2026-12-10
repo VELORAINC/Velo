@@ -48,6 +48,7 @@ pub struct Codegen {
     current_return: Option<Type>,
     /// Synthesized structural helpers (equality/comparison) keyed by symbol.
     helpers: HashMap<String, String>,
+    assignment_index: Option<String>,
 }
 
 #[derive(Clone)]
@@ -90,6 +91,7 @@ impl Codegen {
             unowned_cells: Vec::new(),
             current_return: None,
             helpers: HashMap::new(),
+            assignment_index: None,
         }
     }
 
@@ -2077,7 +2079,7 @@ impl Codegen {
                     .lookup(base)
                     .ok_or_else(|| CodegenError::Message(format!("unknown var {base}")))?;
                 let idx = self.emit_expr(index, out)?;
-                let val = self.emit_expr(value, out)?;
+                let val = self.emit_index_assignment_value(&idx, value, out)?;
                 match base_ty {
                     Type::Array(elem) => {
                         if is_managed(elem) {
@@ -2133,7 +2135,7 @@ impl Codegen {
                     .lookup(base)
                     .ok_or_else(|| CodegenError::Message(format!("unknown var {base}")))?;
                 let idx = self.emit_expr(index, out)?;
-                let val = self.emit_expr(value, out)?;
+                let val = self.emit_index_assignment_value(&idx, value, out)?;
                 let self_ptr = if *is_class {
                     let ptr_ty = format!("%class.{}*", container);
                     let obj = self.fresh("%obj");
@@ -3455,8 +3457,23 @@ impl Codegen {
         }
     }
 
+    fn emit_index_assignment_value(
+        &mut self,
+        index: &str,
+        value: &TypedExpr,
+        out: &mut String,
+    ) -> Result<String, CodegenError> {
+        let previous = self.assignment_index.replace(index.into());
+        let result = self.emit_expr(value, out);
+        self.assignment_index = previous;
+        result
+    }
+
     fn emit_expr(&mut self, expr: &TypedExpr, out: &mut String) -> Result<String, CodegenError> {
         match &expr.kind {
+            TypedExprKind::AssignmentIndex => self.assignment_index.clone().ok_or_else(|| {
+                CodegenError::Message("missing index for compound assignment".into())
+            }),
             TypedExprKind::Int(v) => Ok(v.to_string()),
             TypedExprKind::Float(v) => Ok(format_float_const(*v)),
             TypedExprKind::Char(v) => Ok((*v as u32).to_string()),

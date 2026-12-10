@@ -175,6 +175,21 @@ fn main() {
 }
 
 #[test]
+fn compound_assignment_evaluates_subscript_index_once() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/run/compound_index.vl");
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        include_str!("../../../tests/run/expected/compound_index.out")
+    );
+}
+
+#[test]
 fn requires_parentheses_in_if_and_return() {
     let dir = tmp_dir("parens");
     let if_file = write_vl(

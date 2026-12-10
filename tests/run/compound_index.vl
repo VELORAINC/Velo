@@ -1,0 +1,35 @@
+struct Pair {
+    var first: Int;
+    var second: Int;
+
+    subscript(index: Int) => Int {
+        get {
+            if (index == 0) { return (first); }
+            return (second);
+        }
+        set {
+            if (index == 0) { first = newValue; } else { second = newValue; }
+        }
+    }
+}
+
+fn next_index(counter: inout Int) => Int {
+    const index = counter;
+    counter += 1;
+    return (index);
+}
+
+fn main() {
+    var list_calls = 0;
+    var list = [10, 20];
+    list[next_index(&list_calls)] += 1;
+    show(list_calls);
+    show(list);
+
+    var pair_calls = 0;
+    var pair = Pair(first: 10, second: 20);
+    pair[next_index(&pair_calls)] *= 3;
+    show(pair_calls);
+    show(pair.first);
+    show(pair.second);
+}

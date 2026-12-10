@@ -1548,12 +1548,22 @@ impl Parser {
         self.consume(&TokenKind::Semicolon, "expected ';' after assignment")?;
         let span = expr.span();
         let value = match compound {
-            Some(op) => Expr::Binary {
-                op,
-                left: Box::new(expr.clone()),
-                right: Box::new(rhs),
-                span,
-            },
+            Some(op) => {
+                let left = match &expr {
+                    Expr::Subscript { base, index, span } => Expr::Subscript {
+                        base: base.clone(),
+                        index: Box::new(Expr::AssignmentIndex(index.span())),
+                        span: *span,
+                    },
+                    _ => expr.clone(),
+                };
+                Expr::Binary {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(rhs),
+                    span,
+                }
+            }
             None => rhs,
         };
         let stmt = match expr {
