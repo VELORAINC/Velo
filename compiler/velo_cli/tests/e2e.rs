@@ -2484,6 +2484,60 @@ fn other() {
 }
 
 #[test]
+fn package_build_links_native_dependencies_and_exports_metadata() {
+    let dir = tmp_dir("native-link");
+    fs::create_dir(dir.join("include dir")).unwrap();
+    fs::write(dir.join("include dir/native.h"), "double cos(double);\n").unwrap();
+    fs::write(
+        dir.join("native-test.pc"),
+        "Name: native-test\nDescription: Native test fixture\nVersion: 1\nLibs: -lm\n",
+    ).unwrap();
+    write_vl(&dir, "Package.vl", r#"
+fn package_entry() => String { return ("Main.vl"); }
+fn package_link_libraries() => List[String] { return (["m"]); }
+fn package_link_paths() => List[String] { return (["."]); }
+fn package_include_paths() => List[String] { return (["include dir"]); }
+fn package_headers() => List[String] { return (["native.h"]); }
+fn package_pkg_config() => List[String] { return (["native-test"]); }
+fn package_rpath() => List[String] { return (["$ORIGIN"]); }
+"#);
+    write_vl(&dir, "Main.vl", r#"
+extern fn cos(value: Double) => Double;
+@c_export fn native_cos(value: Double) => Double {
+    return (cos(value));
+}
+fn main() { show(native_cos(0.0)); }
+"#);
+    let build = |args: &[&str]| {
+        Command::new(velo()).arg("build").arg(&dir).args(args)
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .env("VELO_RUNTIME", runtime_path()).env("PKG_CONFIG_PATH", &dir)
+            .output().unwrap()
+    };
+    let output = build(&[]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(Command::new(dir.join("Main")).status().unwrap().success());
+
+    let library = dir.join("libnative.a");
+    let output = build(&["--lib", "-o", library.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let metadata = Command::new("pkg-config").arg("--libs").arg(library.with_extension("pc"))
+        .output().unwrap();
+    assert!(metadata.status.success(), "{}", String::from_utf8_lossy(&metadata.stderr));
+    let libs = String::from_utf8(metadata.stdout).unwrap();
+    assert!(libs.contains(library.to_str().unwrap()), "{libs}");
+    assert!(libs.contains("-lm"), "{libs}");
+    assert!(libs.contains("-Wl,-rpath=$ORIGIN"), "{libs}");
+
+    fs::remove_file(dir.join("include dir/native.h")).unwrap();
+    let output = build(&[]);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("native header check failed") && error.contains("native.h"), "{error}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn builds_package_manifest() {
     let dir = tmp_dir("package");
     write_vl(

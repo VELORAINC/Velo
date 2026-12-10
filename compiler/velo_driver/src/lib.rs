@@ -107,6 +107,7 @@ pub struct Package {
     pub modules: Vec<String>,
     /// Internal dependencies declared by `package_dependencies()`.
     pub dependencies: Vec<String>,
+    pub native_link: NativeLink,
 }
 
 /// Resolve the entry file. With no input, read `velo.toml` (preferred) or the
@@ -129,6 +130,7 @@ pub fn resolve_package(input: Option<&Path>) -> Result<Package, String> {
             entry: input.to_path_buf(),
             name,
             manifest: None,
+            native_link: NativeLink::default(),
             modules: Vec::new(),
             dependencies: Vec::new(),
         });
@@ -155,6 +157,7 @@ fn package_from_dir(dir: &Path) -> Result<Package, String> {
             name,
             dependencies: manifest.dependencies.clone(),
             manifest: Some(manifest),
+            native_link: NativeLink::default(),
             modules: Vec::new(),
         });
     }
@@ -195,6 +198,22 @@ fn package_from_dir(dir: &Path) -> Result<Package, String> {
         .find(|f| f.name == "package_dependencies")
         .and_then(string_list_return)
         .unwrap_or_default();
+    let manifest_list = |name: &str| {
+        program.functions.iter().find(|f| f.name == name).map_or_else(
+            || Ok(Vec::new()),
+            |function| string_list_return(function).ok_or_else(|| {
+                format!("Package.vl: {name}() must return a literal List[String]")
+            }),
+        )
+    };
+    let native_link = NativeLink {
+        libraries: manifest_list("package_link_libraries")?,
+        library_paths: manifest_list("package_link_paths")?,
+        include_paths: manifest_list("package_include_paths")?,
+        packages: manifest_list("package_pkg_config")?,
+        rpaths: manifest_list("package_rpath")?,
+        headers: manifest_list("package_headers")?,
+    };
     Ok(Package {
         root: dir.to_path_buf(),
         entry: path,
@@ -202,6 +221,7 @@ fn package_from_dir(dir: &Path) -> Result<Package, String> {
         manifest: None,
         modules,
         dependencies,
+        native_link,
     })
 }
 
@@ -409,7 +429,135 @@ pub fn emit_ir(entry: &Path, out: &Path, options: &CompileOptions) -> Result<(),
         .map_err(|e| vec![Diagnostic::error(out.display().to_string(), "E0004", format!("failed to write IR: {e}"), Span::default())])
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct NativeLink {
+    libraries: Vec<String>,
+    library_paths: Vec<String>,
+    include_paths: Vec<String>,
+    packages: Vec<String>,
+    rpaths: Vec<String>,
+    headers: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct NativeFlags {
+    compile: Vec<String>,
+    link: Vec<String>,
+}
+
+impl NativeLink {
+    pub fn resolve(&self, root: &Path) -> Result<NativeFlags, String> {
+        let root = root.canonicalize()
+            .map_err(|e| format!("cannot resolve package root '{}': {e}", root.display()))?;
+        let mut flags = NativeFlags::default();
+        for path in &self.include_paths {
+            let path = root.join(path);
+            if !path.is_dir() {
+                return Err(format!("native include directory '{}' does not exist", path.display()));
+            }
+            flags.compile.push(format!("-I{}", path.display()));
+        }
+        flags.link.extend(self.library_paths.iter().map(|path| {
+            format!("-L{}", root.join(path).display())
+        }));
+        for path in &self.rpaths {
+            let path = if path.starts_with("$ORIGIN") {
+                PathBuf::from(path)
+            } else {
+                root.join(path)
+            };
+            flags.link.push(format!("-Wl,-rpath={}", path.display()));
+        }
+        flags.link.extend(self.libraries.iter().map(|name| format!("-l{name}")));
+        if !self.packages.is_empty() {
+            flags.compile.extend(pkg_config("--cflags", &self.packages)?);
+            flags.link.extend(pkg_config("--libs", &self.packages)?);
+        }
+        if !self.headers.is_empty() {
+            let mut cmd = Command::new("clang");
+            cmd.args(&flags.compile).args(["-fsyntax-only", "-x", "c", "-"]);
+            for header in &self.headers {
+                cmd.arg("-include").arg(header);
+            }
+            let output = cmd.stdin(std::process::Stdio::null()).output()
+                .map_err(|e| format!("could not check native headers: {e}"))?;
+            if !output.status.success() {
+                return Err(format!("native header check failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()));
+            }
+        }
+        Ok(flags)
+    }
+}
+
+fn pkg_config(option: &str, packages: &[String]) -> Result<Vec<String>, String> {
+    if packages.iter().any(|package| package.starts_with('-')) {
+        return Err("Package.vl: pkg-config package names cannot start with '-'".into());
+    }
+    let output = Command::new("pkg-config").arg(option).args(packages).output()
+        .map_err(|e| format!("could not run pkg-config for {}: {e}", packages.join(", ")))?;
+    if !output.status.success() {
+        return Err(format!("pkg-config failed for {}: {}", packages.join(", "),
+            String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| "pkg-config returned non-UTF-8 flags".to_string())?;
+    split_pkg_config_flags(&stdout)
+}
+
+fn split_pkg_config_flags(flags: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut arg = String::new();
+    let mut quote = None;
+    let mut chars = flags.chars();
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (Some(delimiter), ch) if delimiter == ch => quote = None,
+            (None, '\'' | '"') => quote = Some(ch),
+            (None | Some('"'), '\\') => {
+                arg.push(chars.next().ok_or("unfinished escape in pkg-config flags")?);
+            }
+            (None, ch) if ch.is_whitespace() => {
+                if !arg.is_empty() {
+                    args.push(std::mem::take(&mut arg));
+                }
+            }
+            _ => arg.push(ch),
+        }
+    }
+    if quote.is_some() {
+        return Err("unclosed quote in pkg-config flags".into());
+    }
+    if !arg.is_empty() {
+        args.push(arg);
+    }
+    Ok(args)
+}
+
+impl NativeFlags {
+    /// A pkg-config file lets consumers retrieve the archive's native flags.
+    pub fn write_metadata(&self, archive: &Path) -> Result<(), String> {
+        let archive = archive.canonicalize()
+            .map_err(|e| format!("cannot resolve archive '{}': {e}", archive.display()))?;
+        let path = archive.with_extension("pc");
+        let name = archive.file_stem().unwrap_or_default().to_string_lossy();
+        let escape = |value: &str| {
+            value.replace('\\', "\\\\").replace(' ', "\\ ").replace('#', "\\#")
+        };
+        let libs = std::iter::once(archive.to_string_lossy().into_owned())
+            .chain(self.link.iter().cloned())
+            .map(|arg| escape(&arg)).collect::<Vec<_>>().join(" ");
+        let cflags = self.compile.iter().map(|arg| escape(arg)).collect::<Vec<_>>().join(" ");
+        fs::write(&path, format!("Name: {name}\nDescription: Velo static library\nVersion: 0\nLibs: {libs}\nCflags: {cflags}\n"))
+            .map_err(|e| format!("cannot write '{}': {e}", path.display()))
+    }
+}
+
 pub fn build_binary(ir: &str, out: &Path) -> Result<(), String> {
+    build_binary_with_flags(ir, out, &NativeFlags::default())
+}
+
+pub fn build_binary_with_flags(ir: &str, out: &Path, flags: &NativeFlags) -> Result<(), String> {
     let tmp_dir = temp_dir();
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create temp dir: {e}"))?;
     let ir_path = tmp_dir.join(format!("velo-{}.ll", std::process::id()));
@@ -424,7 +572,7 @@ pub fn build_binary(ir: &str, out: &Path) -> Result<(), String> {
     for include in &includes {
         cmd.arg("-I").arg(include);
     }
-    cmd.arg("-o").arg(out);
+    cmd.args(&flags.compile).args(&flags.link).arg("-o").arg(out);
     let output = cmd.output().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             "clang not found; install clang to build Velo programs".to_string()
@@ -446,6 +594,10 @@ pub fn build_binary(ir: &str, out: &Path) -> Result<(), String> {
 }
 
 pub fn build_library(ir: &str, out: &Path) -> Result<(), String> {
+    build_library_with_flags(ir, out, &NativeFlags::default())
+}
+
+pub fn build_library_with_flags(ir: &str, out: &Path, flags: &NativeFlags) -> Result<(), String> {
     let tmp_dir = temp_dir();
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create temp dir: {e}"))?;
     let ir_path = tmp_dir.join(format!("velo-lib-{}.ll", std::process::id()));
@@ -459,7 +611,7 @@ pub fn build_library(ir: &str, out: &Path) -> Result<(), String> {
         cmd.arg("-I").arg(include);
     }
     let obj = tmp_dir.join(format!("velo-lib-{}.o", std::process::id()));
-    cmd.arg("-o").arg(&obj);
+    cmd.args(&flags.compile).arg("-o").arg(&obj);
     let status = cmd.status().map_err(|e| format!("failed to invoke clang: {e}"))?;
     if !status.success() {
         return Err("clang failed while compiling library IR".into());
@@ -473,6 +625,7 @@ pub fn build_library(ir: &str, out: &Path) -> Result<(), String> {
         for include in &includes {
             cmd.arg("-I").arg(include);
         }
+        cmd.args(&flags.compile);
         let status = cmd.status().map_err(|e| format!("failed to invoke clang: {e}"))?;
         if !status.success() {
             return Err(format!("clang failed while compiling '{}'", source.display()));

@@ -138,10 +138,12 @@ fn run_cli() -> Result<(), CliError> {
                     cli_err(format!("failed to write IR '{}': {e}", ir_path.display()))
                 })?;
             }
+            let flags = package.native_link.resolve(&package.root).map_err(cli_err)?;
             if lib {
-                velo_driver::build_library(&compilation.ir, &out).map_err(cli_err)?;
+                velo_driver::build_library_with_flags(&compilation.ir, &out, &flags).map_err(cli_err)?;
+                flags.write_metadata(&out).map_err(cli_err)?;
             } else {
-                velo_driver::build_binary(&compilation.ir, &out).map_err(cli_err)?;
+                velo_driver::build_binary_with_flags(&compilation.ir, &out, &flags).map_err(cli_err)?;
             }
             println!("built {}", out.display());
         }
@@ -154,7 +156,8 @@ fn run_cli() -> Result<(), CliError> {
             let compilation = velo_driver::compile(&package.entry, &options)
                 .map_err(|d| cli_err(format_diagnostics(&d)))?;
             let tmp = velo_driver::temp_dir().join(format!("velo-run-{}", std::process::id()));
-            velo_driver::build_binary(&compilation.ir, &tmp).map_err(cli_err)?;
+            let flags = package.native_link.resolve(&package.root).map_err(cli_err)?;
+            velo_driver::build_binary_with_flags(&compilation.ir, &tmp, &flags).map_err(cli_err)?;
             let code = velo_driver::run_binary(&tmp).map_err(cli_err)?;
             let _ = fs::remove_file(&tmp);
             if code != 0 {
