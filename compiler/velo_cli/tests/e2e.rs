@@ -3641,6 +3641,70 @@ fn main() {
 }
 
 #[test]
+fn derives_hashable_comparable_and_self() {
+    let dir = tmp_dir("derivations");
+    let file = write_vl(
+        &dir,
+        "derivations.vl",
+        r#"
+struct Theme: Equatable, Hashable, Comparable, Clone, Default {
+    var dark: Bool;
+    var name: String;
+}
+
+enum Shape: Equatable {
+    case empty;
+    case circle(Int);
+}
+
+protocol Twin {
+    fn twin() => Self;
+}
+
+struct Counter: Twin {
+    var n: Int;
+
+    fn twin() => Counter {
+        return (Counter(n: n + 1));
+    }
+}
+
+fn main() {
+    var m: Map[Theme, Int] = [:];
+    m[Theme(dark: true, name: "ni" + "ght")] = 1;
+    m[Theme(dark: false, name: "day")] = 2;
+    show(count(m));
+    show(m[Theme(dark: true, name: "night")]!);
+    show(contains_key(m, Theme(dark: false, name: "day")));
+
+    show(Shape.circle(3) == Shape.circle(3));
+    show(Shape.circle(3) == Shape.circle(4));
+    show(Shape.empty == Shape.empty);
+
+    var xs = [Theme(dark: true, name: "b"), Theme(dark: false, name: "a")];
+    sort(xs);
+    show(xs[0].name);
+    show(xs[1].name);
+
+    var counter = Counter(n: 1);
+    show(counter.twin().n);
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "2\n1\ntrue\ntrue\nfalse\ntrue\na\nb\n2\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn structural_equality_for_structs_and_enums() {
     let dir = tmp_dir("equatable");
     let file = write_vl(

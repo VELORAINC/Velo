@@ -7,6 +7,19 @@
 
 static bool velo_key_eq(const void* a, const void* b, int64_t size, int32_t kind);
 
+typedef bool (*velo_key_eq_fn)(const void*, const void*);
+typedef int (*velo_key_cmp_fn)(const void*, const void*);
+static velo_key_eq_fn g_key_eq_fn = NULL;
+static velo_key_cmp_fn g_key_cmp_fn = NULL;
+
+void velo_key_eq_use(void* fn) {
+    g_key_eq_fn = (velo_key_eq_fn)fn;
+}
+
+void velo_list_sort_use(void* fn) {
+    g_key_cmp_fn = (velo_key_cmp_fn)fn;
+}
+
 void velo_list_init(velo_list* list) {
     list->data = NULL;
     list->len = 0;
@@ -140,6 +153,12 @@ static bool velo_key_eq(const void* a, const void* b, int64_t size, int32_t kind
         case 7: { /* bool */
             bool x, y; memcpy(&x, a, 1); memcpy(&y, b, 1); return x == y;
         }
+        case 100: { /* synthesized structural equality */
+            if (g_key_eq_fn != NULL) {
+                return g_key_eq_fn(a, b);
+            }
+            return memcmp(a, b, (size_t)size) == 0;
+        }
         default:
             return memcmp(a, b, (size_t)size) == 0;
     }
@@ -272,6 +291,9 @@ static int velo_list_sort_compare(const void* a, const void* b) {
             memcpy(&x, a, sizeof(double));
             memcpy(&y, b, sizeof(double));
             return (x > y) - (x < y);
+        }
+        case 100: {
+            return g_key_cmp_fn != NULL ? g_key_cmp_fn(a, b) : 0;
         }
         default:
             return 0;

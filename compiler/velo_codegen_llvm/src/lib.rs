@@ -46,6 +46,8 @@ pub struct Codegen {
     unowned_cells: Vec<String>,
     /// Return type of the function currently being emitted, used by `?`.
     current_return: Option<Type>,
+    /// Synthesized structural helpers (equality/comparison) keyed by symbol.
+    helpers: HashMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -87,6 +89,7 @@ impl Codegen {
             weak_cells: Vec::new(),
             unowned_cells: Vec::new(),
             current_return: None,
+            helpers: HashMap::new(),
         }
     }
 
@@ -157,6 +160,15 @@ impl Codegen {
         for f in &program.functions {
             if f.name != "main" {
                 self.emit_thunk(f, &mut body);
+            }
+        }
+
+        let mut helper_names: Vec<String> = self.helpers.keys().cloned().collect();
+        helper_names.sort();
+        for name in helper_names {
+            if let Some(text) = self.helpers.get(&name) {
+                body.push_str(text);
+                body.push('\n');
             }
         }
 
@@ -264,6 +276,11 @@ impl Codegen {
         .unwrap();
         writeln!(
             pre,
+            "declare i32 @velo_string_compare(%velo_string, %velo_string)"
+        )
+        .unwrap();
+        writeln!(
+            pre,
             "declare i32 @velo_string_next_char(%velo_string, i64*)"
         )
         .unwrap();
@@ -299,6 +316,8 @@ impl Codegen {
         writeln!(pre, "declare i8* @velo_list_at(%velo_list*, i64)").unwrap();
         writeln!(pre, "declare i64 @velo_list_len(%velo_list*)").unwrap();
         writeln!(pre, "declare void @velo_list_sort(%velo_list*, i32, i64)").unwrap();
+        writeln!(pre, "declare void @velo_list_sort_use(i8*)").unwrap();
+        writeln!(pre, "declare void @velo_key_eq_use(i8*)").unwrap();
         writeln!(pre, "declare void @velo_list_reverse(%velo_list*)").unwrap();
         writeln!(pre, "declare void @velo_list_remove_at(%velo_list*, i64)").unwrap();
         writeln!(
@@ -1443,14 +1462,17 @@ impl Codegen {
         let type_ident = conf.type_name.replace('.', "_");
         let proto_ident = conf.protocol_name.replace('.', "_");
         let assoc: HashMap<String, Type> = conf.associated.iter().cloned().collect();
+        let concrete_self = Type::Named(conf.type_name.clone(), Vec::new());
         let mut entries = Vec::new();
 
         for (index, slot) in protocol.slots.iter().enumerate() {
             match slot {
                 ProtocolSlot::Method { name, params, ret } => {
-                    let params: Vec<Type> =
-                        params.iter().map(|t| substitute_type(t, &assoc)).collect();
-                    let ret = substitute_type(ret, &assoc);
+                    let params: Vec<Type> = params
+                        .iter()
+                        .map(|t| substitute_self_type(&substitute_type(t, &assoc), &concrete_self))
+                        .collect();
+                    let ret = substitute_self_type(&substitute_type(ret, &assoc), &concrete_self);
                     let thunk = format!("__velo_wit_{}_{}_m{}", type_ident, proto_ident, index);
                     let mut thunk_params = vec!["i8* %self".to_string()];
                     for (i, ty) in params.iter().enumerate() {
@@ -1529,7 +1551,7 @@ impl Codegen {
                     entries.push(format!("i8* bitcast ({}* @{} to i8*)", sig, thunk));
                 }
                 ProtocolSlot::PropertyGet { name, ty } => {
-                    let ty = substitute_type(ty, &assoc);
+                    let ty = substitute_self_type(&substitute_type(ty, &assoc), &concrete_self);
                     let thunk = format!("__velo_wit_{}_{}_g{}", type_ident, proto_ident, index);
                     writeln!(out, "define {} @{}(i8* %self) {{", llvm_type(&ty), thunk).unwrap();
                     writeln!(out, "entry:").unwrap();
@@ -1597,7 +1619,7 @@ impl Codegen {
                     ));
                 }
                 ProtocolSlot::PropertySet { name, ty } => {
-                    let ty = substitute_type(ty, &assoc);
+                    let ty = substitute_self_type(&substitute_type(ty, &assoc), &concrete_self);
                     let thunk = format!("__velo_wit_{}_{}_s{}", type_ident, proto_ident, index);
                     writeln!(
                         out,
@@ -2082,9 +2104,7 @@ impl Codegen {
                         let val_ptr = self.store_temp_value(val_ty, &val, out);
                         let key_size = self.emit_sizeof(key, out);
                         let val_size = self.emit_sizeof(val_ty, out);
-                        let kind = key_kind(key).ok_or_else(|| {
-                            CodegenError::Message(format!("type '{}' is not a valid map key", key))
-                        })?;
+                        let kind = self.key_kind_for(key, out)?;
                         writeln!(
                             out,
                             "  call void @velo_map_set(%velo_map* {}, i8* {}, i8* {}, i64 {}, i64 {}, i32 {})",
@@ -3540,9 +3560,7 @@ impl Codegen {
                     .unwrap();
                     let key_size = self.emit_sizeof(&key.ty, out);
                     let val_size = self.emit_sizeof(&value.ty, out);
-                    let kind = key_kind(&key.ty).ok_or_else(|| {
-                        CodegenError::Message(format!("type '{}' is not a valid map key", key.ty))
-                    })?;
+                    let kind = self.key_kind_for(&key.ty, out)?;
                     writeln!(
                         out,
                         "  call void @velo_map_set(%velo_map* {}, i8* {}, i8* {}, i64 {}, i64 {}, i32 {})",
@@ -3603,9 +3621,7 @@ impl Codegen {
                         .unwrap();
                         let key_size = self.emit_sizeof(key, out);
                         let val_size = self.emit_sizeof(value_ty, out);
-                        let kind = key_kind(key).ok_or_else(|| {
-                            CodegenError::Message(format!("type '{}' is not a valid map key", key))
-                        })?;
+                        let kind = self.key_kind_for(key, out)?;
                         let found = self.fresh("%mapfind");
                         writeln!(
                             out,
@@ -3933,12 +3949,7 @@ impl Codegen {
                 )
                 .unwrap();
                 let size = self.emit_sizeof(&elem, out);
-                let kind = key_kind(&elem).ok_or_else(|| {
-                    CodegenError::Message(format!(
-                        "'index_of' does not support element type '{}'",
-                        elem
-                    ))
-                })?;
+                let kind = self.key_kind_for(&elem, out)?;
                 let dst = self.fresh("%lio");
                 writeln!(
                     out,
@@ -3972,12 +3983,7 @@ impl Codegen {
                 )
                 .unwrap();
                 let size = self.emit_sizeof(&elem, out);
-                let kind = key_kind(&elem).ok_or_else(|| {
-                    CodegenError::Message(format!(
-                        "'contains' does not support element type '{}'",
-                        elem
-                    ))
-                })?;
+                let kind = self.key_kind_for(&elem, out)?;
                 let dst = self.fresh("%lcontains");
                 writeln!(
                     out,
@@ -3998,12 +4004,7 @@ impl Codegen {
                     }
                 };
                 let list_ptr = self.emit_mutable_list_ptr(list, out)?;
-                let kind = key_kind(&elem).ok_or_else(|| {
-                    CodegenError::Message(format!(
-                        "'sort' does not support element type '{}'",
-                        elem
-                    ))
-                })?;
+                let kind = self.sort_kind_for(&elem, out)?;
                 let size = self.emit_sizeof(&elem, out);
                 writeln!(
                     out,
@@ -4057,12 +4058,7 @@ impl Codegen {
                 .unwrap();
                 let key_size = self.emit_sizeof(&key_ty, out);
                 let val_size = self.emit_sizeof(&val_ty, out);
-                let kind = key_kind(&key_ty).ok_or_else(|| {
-                    CodegenError::Message(format!(
-                        "'remove_key' does not support key type '{}'",
-                        key_ty
-                    ))
-                })?;
+                let kind = self.key_kind_for(&key_ty, out)?;
                 writeln!(
                     out,
                     "  call void @velo_map_remove(%velo_map* {}, i8* {}, i64 {}, i64 {}, i32 {})",
@@ -4096,12 +4092,7 @@ impl Codegen {
                 .unwrap();
                 let key_size = self.emit_sizeof(&key_ty, out);
                 let val_size = self.emit_sizeof(&val_ty, out);
-                let kind = key_kind(&key_ty).ok_or_else(|| {
-                    CodegenError::Message(format!(
-                        "'contains_key' does not support key type '{}'",
-                        key_ty
-                    ))
-                })?;
+                let kind = self.key_kind_for(&key_ty, out)?;
                 let dst = self.fresh("%mcontains");
                 writeln!(
                     out,
@@ -6330,6 +6321,438 @@ impl Codegen {
         Ok(dst)
     }
 
+    fn type_symbol(ty: &Type) -> String {
+        format!("{ty}")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+
+    /// Emits (once) a `bool(i8*, i8*)` helper that structurally compares two
+    /// values of `ty`, and returns its symbol name.
+    fn ensure_eq_helper(&mut self, ty: &Type) -> Result<String, CodegenError> {
+        let name = format!("velo_eq_{}", Self::type_symbol(ty));
+        if self.helpers.contains_key(&name) {
+            return Ok(name);
+        }
+        self.helpers.insert(name.clone(), String::new());
+        let lty = llvm_type(ty);
+        let mut body = String::new();
+        writeln!(body, "define i1 @{}(i8* %a, i8* %b) {{", name).unwrap();
+        writeln!(body, "entry:").unwrap();
+        let pa = self.fresh("%eqa");
+        writeln!(body, "  {} = bitcast i8* %a to {}*", pa, lty).unwrap();
+        let pb = self.fresh("%eqb");
+        writeln!(body, "  {} = bitcast i8* %b to {}*", pb, lty).unwrap();
+        let va = self.fresh("%eqva");
+        writeln!(body, "  {} = load {}, {}* {}", va, lty, lty, pa).unwrap();
+        let vb = self.fresh("%eqvb");
+        writeln!(body, "  {} = load {}, {}* {}", vb, lty, lty, pb).unwrap();
+        let eq = self.emit_value_eq(&va, &vb, ty, &mut body)?;
+        writeln!(body, "  ret i1 {}", eq).unwrap();
+        writeln!(body, "}}").unwrap();
+        self.helpers.insert(name.clone(), body);
+        Ok(name)
+    }
+
+    /// Emits (once) an `i32(i8*, i8*)` ordering helper for `ty`.
+    fn ensure_cmp_helper(&mut self, ty: &Type) -> Result<String, CodegenError> {
+        let name = format!("velo_cmp_{}", Self::type_symbol(ty));
+        if self.helpers.contains_key(&name) {
+            return Ok(name);
+        }
+        self.helpers.insert(name.clone(), String::new());
+        let lty = llvm_type(ty);
+        let mut body = String::new();
+        writeln!(body, "define i32 @{}(i8* %a, i8* %b) {{", name).unwrap();
+        writeln!(body, "entry:").unwrap();
+        let pa = self.fresh("%cmpa");
+        writeln!(body, "  {} = bitcast i8* %a to {}*", pa, lty).unwrap();
+        let pb = self.fresh("%cmpb");
+        writeln!(body, "  {} = bitcast i8* %b to {}*", pb, lty).unwrap();
+        let va = self.fresh("%cmpva");
+        writeln!(body, "  {} = load {}, {}* {}", va, lty, lty, pa).unwrap();
+        let vb = self.fresh("%cmpvb");
+        writeln!(body, "  {} = load {}, {}* {}", vb, lty, lty, pb).unwrap();
+        let cmp = self.emit_value_cmp(&va, &vb, ty, &mut body)?;
+        writeln!(body, "  ret i32 {}", cmp).unwrap();
+        writeln!(body, "}}").unwrap();
+        self.helpers.insert(name.clone(), body);
+        Ok(name)
+    }
+
+    /// Emits the runtime hook that installs the structural equality helper,
+    /// then returns the callback kind understood by the C runtime.
+    fn key_kind_for(&mut self, ty: &Type, out: &mut String) -> Result<i32, CodegenError> {
+        if let Some(kind) = key_kind(ty) {
+            return Ok(kind);
+        }
+        match ty {
+            Type::Named(_, _) | Type::Enum(_) | Type::Tuple(_) | Type::Optional(_) => {
+                let name = self.ensure_eq_helper(ty)?;
+                writeln!(
+                    out,
+                    "  call void @velo_key_eq_use(i8* bitcast (i1 (i8*, i8*)* @{} to i8*))",
+                    name
+                )
+                .unwrap();
+                Ok(100)
+            }
+            _ => Err(CodegenError::Message(format!(
+                "type '{}' is not a valid map key",
+                ty
+            ))),
+        }
+    }
+
+    /// Installs the structural ordering helper and returns the runtime sort
+    /// kind.
+    fn sort_kind_for(&mut self, ty: &Type, out: &mut String) -> Result<i32, CodegenError> {
+        if let Some(kind) = key_kind(ty) {
+            return Ok(kind);
+        }
+        match ty {
+            Type::Named(_, _) | Type::Enum(_) | Type::Tuple(_) | Type::Optional(_) => {
+                let name = self.ensure_cmp_helper(ty)?;
+                writeln!(
+                    out,
+                    "  call void @velo_list_sort_use(i8* bitcast (i32 (i8*, i8*)* @{} to i8*))",
+                    name
+                )
+                .unwrap();
+                Ok(100)
+            }
+            _ => Err(CodegenError::Message(format!(
+                "'sort' does not support element type '{}'",
+                ty
+            ))),
+        }
+    }
+
+    fn emit_value_cmp(
+        &mut self,
+        l: &str,
+        r: &str,
+        ty: &Type,
+        out: &mut String,
+    ) -> Result<String, CodegenError> {
+        match ty {
+            t if t.is_integer() => {
+                let signed = t.integer_info().map(|(_, s)| s).unwrap_or(true);
+                let lty = llvm_type(t);
+                let lt = self.fresh("%cmplt");
+                writeln!(
+                    out,
+                    "  {} = icmp {} {} {}, {}",
+                    lt,
+                    if signed { "slt" } else { "ult" },
+                    lty,
+                    l,
+                    r
+                )
+                .unwrap();
+                let gt = self.fresh("%cmpgt");
+                writeln!(
+                    out,
+                    "  {} = icmp {} {} {}, {}",
+                    gt,
+                    if signed { "sgt" } else { "ugt" },
+                    lty,
+                    l,
+                    r
+                )
+                .unwrap();
+                let pos = self.fresh("%cmppos");
+                writeln!(out, "  {} = select i1 {}, i32 1, i32 0", pos, gt).unwrap();
+                let dst = self.fresh("%cmp");
+                writeln!(out, "  {} = select i1 {}, i32 -1, i32 {}", dst, lt, pos).unwrap();
+                Ok(dst)
+            }
+            Type::Character => {
+                let lt = self.fresh("%cmplt");
+                writeln!(out, "  {} = icmp ult i32 {}, {}", lt, l, r).unwrap();
+                let gt = self.fresh("%cmpgt");
+                writeln!(out, "  {} = icmp ugt i32 {}, {}", gt, l, r).unwrap();
+                let pos = self.fresh("%cmppos");
+                writeln!(out, "  {} = select i1 {}, i32 1, i32 0", pos, gt).unwrap();
+                let dst = self.fresh("%cmp");
+                writeln!(out, "  {} = select i1 {}, i32 -1, i32 {}", dst, lt, pos).unwrap();
+                Ok(dst)
+            }
+            Type::Bool => {
+                let li = self.fresh("%cmpi");
+                writeln!(out, "  {} = zext i1 {} to i32", li, l).unwrap();
+                let ri = self.fresh("%cmpi");
+                writeln!(out, "  {} = zext i1 {} to i32", ri, r).unwrap();
+                let lt = self.fresh("%cmplt");
+                writeln!(out, "  {} = icmp slt i32 {}, {}", lt, li, ri).unwrap();
+                let gt = self.fresh("%cmpgt");
+                writeln!(out, "  {} = icmp sgt i32 {}, {}", gt, li, ri).unwrap();
+                let pos = self.fresh("%cmppos");
+                writeln!(out, "  {} = select i1 {}, i32 1, i32 0", pos, gt).unwrap();
+                let dst = self.fresh("%cmp");
+                writeln!(out, "  {} = select i1 {}, i32 -1, i32 {}", dst, lt, pos).unwrap();
+                Ok(dst)
+            }
+            Type::Double | Type::Float => {
+                let lty = llvm_type(ty);
+                let lt = self.fresh("%cmplt");
+                writeln!(out, "  {} = fcmp olt {} {}, {}", lt, lty, l, r).unwrap();
+                let gt = self.fresh("%cmpgt");
+                writeln!(out, "  {} = fcmp ogt {} {}, {}", gt, lty, l, r).unwrap();
+                let pos = self.fresh("%cmppos");
+                writeln!(out, "  {} = select i1 {}, i32 1, i32 0", pos, gt).unwrap();
+                let dst = self.fresh("%cmp");
+                writeln!(out, "  {} = select i1 {}, i32 -1, i32 {}", dst, lt, pos).unwrap();
+                Ok(dst)
+            }
+            Type::String => {
+                let dst = self.fresh("%cmpstr");
+                writeln!(
+                    out,
+                    "  {} = call i32 @velo_string_compare(%velo_string {}, %velo_string {})",
+                    dst, l, r
+                )
+                .unwrap();
+                Ok(dst)
+            }
+            Type::Tuple(items) => {
+                let agg = llvm_type(ty);
+                let mut acc = "0".to_string();
+                for (i, item) in items.iter().enumerate() {
+                    let lv = self.fresh("%cmpel");
+                    writeln!(out, "  {} = extractvalue {} {}, {}", lv, agg, l, i).unwrap();
+                    let rv = self.fresh("%cmpel");
+                    writeln!(out, "  {} = extractvalue {} {}, {}", rv, agg, r, i).unwrap();
+                    let c = self.emit_value_cmp(&lv, &rv, item, out)?;
+                    let nonzero = self.fresh("%cmpnz");
+                    writeln!(out, "  {} = icmp ne i32 {}, 0", nonzero, acc).unwrap();
+                    let next = self.fresh("%cmpnext");
+                    writeln!(out, "  {} = select i1 {}, i32 {}, i32 {}", next, nonzero, acc, c)
+                        .unwrap();
+                    acc = next;
+                }
+                Ok(acc)
+            }
+            Type::Named(name, _) => {
+                let s = self.structs.get(name).cloned().ok_or_else(|| {
+                    CodegenError::Message(format!("unknown struct {name}"))
+                })?;
+                let agg = llvm_type(ty);
+                let mut acc = "0".to_string();
+                for (i, field) in s.fields.iter().enumerate() {
+                    let lv = self.fresh("%cmpfield");
+                    writeln!(out, "  {} = extractvalue {} {}, {}", lv, agg, l, i).unwrap();
+                    let rv = self.fresh("%cmpfield");
+                    writeln!(out, "  {} = extractvalue {} {}, {}", rv, agg, r, i).unwrap();
+                    let c = self.emit_value_cmp(&lv, &rv, &field.ty, out)?;
+                    let nonzero = self.fresh("%cmpnz");
+                    writeln!(out, "  {} = icmp ne i32 {}, 0", nonzero, acc).unwrap();
+                    let next = self.fresh("%cmpnext");
+                    writeln!(out, "  {} = select i1 {}, i32 {}, i32 {}", next, nonzero, acc, c)
+                        .unwrap();
+                    acc = next;
+                }
+                Ok(acc)
+            }
+            Type::Enum(name) => {
+                let e = self.enums.get(name).cloned().ok_or_else(|| {
+                    CodegenError::Message(format!("unknown enum {name}"))
+                })?;
+                let agg = llvm_type(ty);
+                let l_tag = self.fresh("%cmptag");
+                writeln!(out, "  {} = extractvalue {} {}, 0", l_tag, agg, l).unwrap();
+                let r_tag = self.fresh("%cmptag");
+                writeln!(out, "  {} = extractvalue {} {}, 0", r_tag, agg, r).unwrap();
+                let lt = self.fresh("%cmptaglt");
+                writeln!(out, "  {} = icmp slt i32 {}, {}", lt, l_tag, r_tag).unwrap();
+                let gt = self.fresh("%cmptaggt");
+                writeln!(out, "  {} = icmp sgt i32 {}, {}", gt, l_tag, r_tag).unwrap();
+                let pos = self.fresh("%cmppos");
+                writeln!(out, "  {} = select i1 {}, i32 1, i32 0", pos, gt).unwrap();
+                let mut acc = self.fresh("%cmptag");
+                writeln!(out, "  {} = select i1 {}, i32 -1, i32 {}", acc, lt, pos).unwrap();
+                if e.cases.iter().any(|c| !c.associated.is_empty()) {
+                    let payload_size = e
+                        .cases
+                        .iter()
+                        .map(|c| {
+                            c.associated
+                                .iter()
+                                .map(|t| {
+                                    static_size(t, &self.structs, &self.enums, &self.classes)
+                                })
+                                .sum::<usize>()
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    let payload_size = if payload_size == 0 {
+                        1
+                    } else {
+                        (payload_size + 7) / 8 * 8
+                    };
+                    let l_payload = self.fresh("%cmppayl");
+                    writeln!(out, "  {} = extractvalue {} {}, 1", l_payload, agg, l).unwrap();
+                    let r_payload = self.fresh("%cmppayr");
+                    writeln!(out, "  {} = extractvalue {} {}, 1", r_payload, agg, r).unwrap();
+                    let l_slot = self.fresh("%cmppayls");
+                    writeln!(out, "  {} = alloca [{} x i8]", l_slot, payload_size).unwrap();
+                    writeln!(
+                        out,
+                        "  store [{} x i8] {}, [{} x i8]* {}",
+                        payload_size, l_payload, payload_size, l_slot
+                    )
+                    .unwrap();
+                    let r_slot = self.fresh("%cmppayrs");
+                    writeln!(out, "  {} = alloca [{} x i8]", r_slot, payload_size).unwrap();
+                    writeln!(
+                        out,
+                        "  store [{} x i8] {}, [{} x i8]* {}",
+                        payload_size, r_payload, payload_size, r_slot
+                    )
+                    .unwrap();
+                    for case in &e.cases {
+                        if case.associated.is_empty() {
+                            continue;
+                        }
+                        let case_ty = format!(
+                            "{{ {} }}",
+                            case.associated
+                                .iter()
+                                .map(llvm_type)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        let l_ptr = self.fresh("%cmppaylp");
+                        writeln!(
+                            out,
+                            "  {} = bitcast [{} x i8]* {} to {}*",
+                            l_ptr, payload_size, l_slot, case_ty
+                        )
+                        .unwrap();
+                        let r_ptr = self.fresh("%cmppayrp");
+                        writeln!(
+                            out,
+                            "  {} = bitcast [{} x i8]* {} to {}*",
+                            r_ptr, payload_size, r_slot, case_ty
+                        )
+                        .unwrap();
+                        let l_agg = self.fresh("%cmppaylv");
+                        writeln!(
+                            out,
+                            "  {} = load {}, {}* {}",
+                            l_agg, case_ty, case_ty, l_ptr
+                        )
+                        .unwrap();
+                        let r_agg = self.fresh("%cmppayrv");
+                        writeln!(
+                            out,
+                            "  {} = load {}, {}* {}",
+                            r_agg, case_ty, case_ty, r_ptr
+                        )
+                        .unwrap();
+                        let mut case_cmp = "0".to_string();
+                        for (i, fty) in case.associated.iter().enumerate() {
+                            let lv = self.fresh("%cmppayf");
+                            writeln!(
+                                out,
+                                "  {} = extractvalue {} {}, {}",
+                                lv, case_ty, l_agg, i
+                            )
+                            .unwrap();
+                            let rv = self.fresh("%cmppayf");
+                            writeln!(
+                                out,
+                                "  {} = extractvalue {} {}, {}",
+                                rv, case_ty, r_agg, i
+                            )
+                            .unwrap();
+                            let c = self.emit_value_cmp(&lv, &rv, fty, out)?;
+                            let nonzero = self.fresh("%cmpnz");
+                            writeln!(out, "  {} = icmp ne i32 {}, 0", nonzero, case_cmp)
+                                .unwrap();
+                            let next = self.fresh("%cmpnext");
+                            writeln!(
+                                out,
+                                "  {} = select i1 {}, i32 {}, i32 {}",
+                                next, nonzero, case_cmp, c
+                            )
+                            .unwrap();
+                            case_cmp = next;
+                        }
+                        let same_case = self.fresh("%cmptageq");
+                        writeln!(
+                            out,
+                            "  {} = icmp eq i32 {}, {}",
+                            same_case, l_tag, case.tag
+                        )
+                        .unwrap();
+                        let pair_eq = self.fresh("%cmptageq");
+                        writeln!(
+                            out,
+                            "  {} = icmp eq i32 {}, {}",
+                            pair_eq, l_tag, r_tag
+                        )
+                        .unwrap();
+                        let tag_eq = self.fresh("%cmptageq");
+                        writeln!(out, "  {} = and i1 {}, {}", tag_eq, pair_eq, same_case)
+                            .unwrap();
+                        let next = self.fresh("%cmpcase");
+                        writeln!(
+                            out,
+                            "  {} = select i1 {}, i32 {}, i32 {}",
+                            next, tag_eq, case_cmp, acc
+                        )
+                        .unwrap();
+                        acc = next;
+                    }
+                }
+                Ok(acc)
+            }
+            Type::Optional(inner) => {
+                let agg = llvm_type(ty);
+                let l_has = self.fresh("%cmphasl");
+                writeln!(out, "  {} = extractvalue {} {}, 0", l_has, agg, l).unwrap();
+                let r_has = self.fresh("%cmphasr");
+                writeln!(out, "  {} = extractvalue {} {}, 0", r_has, agg, r).unwrap();
+                let li = self.fresh("%cmphasi");
+                writeln!(out, "  {} = zext i1 {} to i32", li, l_has).unwrap();
+                let ri = self.fresh("%cmphasi");
+                writeln!(out, "  {} = zext i1 {} to i32", ri, r_has).unwrap();
+                let lt = self.fresh("%cmplt");
+                writeln!(out, "  {} = icmp slt i32 {}, {}", lt, li, ri).unwrap();
+                let gt = self.fresh("%cmpgt");
+                writeln!(out, "  {} = icmp sgt i32 {}, {}", gt, li, ri).unwrap();
+                let pos = self.fresh("%cmppos");
+                writeln!(out, "  {} = select i1 {}, i32 1, i32 0", pos, gt).unwrap();
+                let has_cmp = self.fresh("%cmphas");
+                writeln!(out, "  {} = select i1 {}, i32 -1, i32 {}", has_cmp, lt, pos).unwrap();
+                let l_payload = self.fresh("%cmppl");
+                writeln!(out, "  {} = extractvalue {} {}, 1", l_payload, agg, l).unwrap();
+                let r_payload = self.fresh("%cmppr");
+                writeln!(out, "  {} = extractvalue {} {}, 1", r_payload, agg, r).unwrap();
+                let payload_cmp = self.emit_value_cmp(&l_payload, &r_payload, inner, out)?;
+                let eq_has = self.fresh("%cmpeqh");
+                writeln!(out, "  {} = icmp eq i1 {}, {}", eq_has, l_has, r_has).unwrap();
+                let dst = self.fresh("%cmpopt");
+                writeln!(
+                    out,
+                    "  {} = select i1 {}, i32 {}, i32 {}",
+                    dst, eq_has, payload_cmp, has_cmp
+                )
+                .unwrap();
+                Ok(dst)
+            }
+            _ => Ok("0".to_string()),
+        }
+    }
+
     fn emit_value_eq(
         &mut self,
         l: &str,
@@ -6412,15 +6835,135 @@ impl Codegen {
                 Ok(acc.unwrap_or_else(|| "1".to_string()))
             }
             Type::Enum(name) => {
+                let e = self.enums.get(name).cloned().ok_or_else(|| {
+                    CodegenError::Message(format!("unknown enum {name}"))
+                })?;
                 let agg = llvm_type(ty);
                 let l_tag = self.fresh("%etag");
                 writeln!(out, "  {} = extractvalue {} {}, 0", l_tag, agg, l).unwrap();
                 let r_tag = self.fresh("%etag");
                 writeln!(out, "  {} = extractvalue {} {}, 0", r_tag, agg, r).unwrap();
-                let dst = self.fresh("%eeq");
-                writeln!(out, "  {} = icmp eq i32 {}, {}", dst, l_tag, r_tag).unwrap();
-                let _ = name;
-                Ok(dst)
+                let payload_size = e
+                    .cases
+                    .iter()
+                    .map(|c| {
+                        c.associated
+                            .iter()
+                            .map(|t| static_size(t, &self.structs, &self.enums, &self.classes))
+                            .sum::<usize>()
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let payload_size = if payload_size == 0 {
+                    1
+                } else {
+                    (payload_size + 7) / 8 * 8
+                };
+                let l_payload = self.fresh("%epayl");
+                writeln!(out, "  {} = extractvalue {} {}, 1", l_payload, agg, l).unwrap();
+                let r_payload = self.fresh("%epayr");
+                writeln!(out, "  {} = extractvalue {} {}, 1", r_payload, agg, r).unwrap();
+                let l_slot = self.fresh("%epayls");
+                writeln!(out, "  {} = alloca [{} x i8]", l_slot, payload_size).unwrap();
+                writeln!(
+                    out,
+                    "  store [{} x i8] {}, [{} x i8]* {}",
+                    payload_size, l_payload, payload_size, l_slot
+                )
+                .unwrap();
+                let r_slot = self.fresh("%epayrs");
+                writeln!(out, "  {} = alloca [{} x i8]", r_slot, payload_size).unwrap();
+                writeln!(
+                    out,
+                    "  store [{} x i8] {}, [{} x i8]* {}",
+                    payload_size, r_payload, payload_size, r_slot
+                )
+                .unwrap();
+
+                let pair_eq = self.fresh("%etagpair");
+                writeln!(out, "  {} = icmp eq i32 {}, {}", pair_eq, l_tag, r_tag).unwrap();
+
+                let mut result: Option<String> = None;
+                for case in &e.cases {
+                    let same_case = self.fresh("%ecasetag");
+                    writeln!(
+                        out,
+                        "  {} = icmp eq i32 {}, {}",
+                        same_case, l_tag, case.tag
+                    )
+                    .unwrap();
+                    let tag_eq = self.fresh("%ecasetag");
+                    writeln!(out, "  {} = and i1 {}, {}", tag_eq, pair_eq, same_case).unwrap();
+                    let mut case_eq = tag_eq.clone();
+                    if !case.associated.is_empty() {
+                        let case_ty = format!(
+                            "{{ {} }}",
+                            case.associated
+                                .iter()
+                                .map(llvm_type)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        let l_ptr = self.fresh("%epaylp");
+                        writeln!(
+                            out,
+                            "  {} = bitcast [{} x i8]* {} to {}*",
+                            l_ptr, payload_size, l_slot, case_ty
+                        )
+                        .unwrap();
+                        let r_ptr = self.fresh("%epayrp");
+                        writeln!(
+                            out,
+                            "  {} = bitcast [{} x i8]* {} to {}*",
+                            r_ptr, payload_size, r_slot, case_ty
+                        )
+                        .unwrap();
+                        let l_agg = self.fresh("%epaylv");
+                        writeln!(out, "  {} = load {}, {}* {}", l_agg, case_ty, case_ty, l_ptr)
+                            .unwrap();
+                        let r_agg = self.fresh("%epayrv");
+                        writeln!(out, "  {} = load {}, {}* {}", r_agg, case_ty, case_ty, r_ptr)
+                            .unwrap();
+                        let mut fields_eq = "1".to_string();
+                        for (i, fty) in case.associated.iter().enumerate() {
+                            let lv = self.fresh("%epayfeq");
+                            writeln!(
+                                out,
+                                "  {} = extractvalue {} {}, {}",
+                                lv, case_ty, l_agg, i
+                            )
+                            .unwrap();
+                            let rv = self.fresh("%epayfeq");
+                            writeln!(
+                                out,
+                                "  {} = extractvalue {} {}, {}",
+                                rv, case_ty, r_agg, i
+                            )
+                            .unwrap();
+                            let eq = self.emit_value_eq(&lv, &rv, fty, out)?;
+                            let both = self.fresh("%epayand");
+                            writeln!(out, "  {} = and i1 {}, {}", both, fields_eq, eq).unwrap();
+                            fields_eq = both;
+                        }
+                        let combined = self.fresh("%ecaseeq");
+                        writeln!(
+                            out,
+                            "  {} = and i1 {}, {}",
+                            combined, tag_eq, fields_eq
+                        )
+                        .unwrap();
+                        case_eq = combined;
+                    }
+                    result = Some(match result {
+                        None => case_eq,
+                        Some(prev) => {
+                            let next = self.fresh("%eenum");
+                            writeln!(out, "  {} = or i1 {}, {}", next, prev, case_eq).unwrap();
+                            next
+                        }
+                    });
+                }
+                Ok(result.unwrap_or_else(|| "0".to_string()))
             }
             Type::Optional(inner) => {
                 let agg = llvm_type(ty);
@@ -7148,6 +7691,33 @@ fn substitute_type(ty: &Type, map: &HashMap<String, Type>) -> Type {
         Type::Function(params, ret) => Type::Function(
             params.iter().map(|p| substitute_type(p, map)).collect(),
             Box::new(substitute_type(ret, map)),
+        ),
+        _ => ty.clone(),
+    }
+}
+
+/// Replaces `Self` in protocol requirement types with the conforming type.
+fn substitute_self_type(ty: &Type, concrete: &Type) -> Type {
+    match ty {
+        Type::Named(name, args) if name == "Self" && args.is_empty() => concrete.clone(),
+        Type::Optional(inner) => Type::Optional(Box::new(substitute_self_type(inner, concrete))),
+        Type::Array(inner) => Type::Array(Box::new(substitute_self_type(inner, concrete))),
+        Type::Dictionary(k, v) => Type::Dictionary(
+            Box::new(substitute_self_type(k, concrete)),
+            Box::new(substitute_self_type(v, concrete)),
+        ),
+        Type::Tuple(items) => Type::Tuple(
+            items
+                .iter()
+                .map(|i| substitute_self_type(i, concrete))
+                .collect(),
+        ),
+        Type::Function(params, ret) => Type::Function(
+            params
+                .iter()
+                .map(|p| substitute_self_type(p, concrete))
+                .collect(),
+            Box::new(substitute_self_type(ret, concrete)),
         ),
         _ => ty.clone(),
     }

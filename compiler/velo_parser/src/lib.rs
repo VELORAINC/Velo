@@ -1486,6 +1486,7 @@ impl Parser {
                 let args = self.parse_type_args()?;
                 Type::Named(name, args)
             }
+            TokenKind::SelfKw => Type::Named("Self".into(), Vec::new()),
             _ => {
                 return Err(self.err_at(
                     &tok,

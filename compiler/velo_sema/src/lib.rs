@@ -1481,6 +1481,32 @@ impl Analyzer {
         }
     }
 
+    fn substitute_self(ty: &Type, concrete: &Type) -> Type {
+        match ty {
+            Type::Named(name, args) if name == "Self" && args.is_empty() => concrete.clone(),
+            Type::Optional(inner) => Type::Optional(Box::new(Self::substitute_self(inner, concrete))),
+            Type::Array(inner) => Type::Array(Box::new(Self::substitute_self(inner, concrete))),
+            Type::Dictionary(k, v) => Type::Dictionary(
+                Box::new(Self::substitute_self(k, concrete)),
+                Box::new(Self::substitute_self(v, concrete)),
+            ),
+            Type::Tuple(items) => Type::Tuple(
+                items
+                    .iter()
+                    .map(|item| Self::substitute_self(item, concrete))
+                    .collect(),
+            ),
+            Type::Function(params, ret) => Type::Function(
+                params
+                    .iter()
+                    .map(|p| Self::substitute_self(p, concrete))
+                    .collect(),
+                Box::new(Self::substitute_self(ret, concrete)),
+            ),
+            _ => ty.clone(),
+        }
+    }
+
     fn check_conformance(&mut self, type_name: &str, protocol_name: &str) -> Result<(), SemaError> {
         let protocol = self.protocols.get(protocol_name).cloned().ok_or_else(|| {
             err_code(
@@ -1490,6 +1516,7 @@ impl Analyzer {
             )
         })?;
         let is_class = self.classes.contains_key(type_name);
+        let self_ty = Type::Named(type_name.to_string(), Vec::new());
         let mut assoc_map: HashMap<String, Type> = HashMap::new();
         if let Some(aliases) = self.decl_aliases.get(type_name).cloned() {
             for alias in &aliases {
@@ -1534,21 +1561,24 @@ impl Analyzer {
                 ));
             }
             for (req_param, conc_param) in req.params.iter().zip(concrete.func.params.iter()) {
+                let req_ty = Self::substitute_self(&req_param.ty, &self_ty);
                 self.unify_assoc(
-                    &req_param.ty,
+                    &req_ty,
                     &conc_param.ty,
                     &protocol.associated,
                     &mut assoc_map,
                 )?;
             }
+            let req_ret = Self::substitute_self(&req.ret, &self_ty);
             self.unify_assoc(
-                &req.ret,
+                &req_ret,
                 &concrete.func.ret,
                 &protocol.associated,
                 &mut assoc_map,
             )?;
             for (req_param, conc_param) in req.params.iter().zip(concrete.func.params.iter()) {
-                let req_ty = Self::substitute_assoc(&req_param.ty, &assoc_map);
+                let req_ty = Self::substitute_self(&req_param.ty, &self_ty);
+                let req_ty = Self::substitute_assoc(&req_ty, &assoc_map);
                 if req_ty != conc_param.ty {
                     return Err(err_code(
                         Span::dummy(),
@@ -1560,7 +1590,8 @@ impl Analyzer {
                     ));
                 }
             }
-            let req_ret = Self::substitute_assoc(&req.ret, &assoc_map);
+            let req_ret = Self::substitute_self(&req.ret, &self_ty);
+            let req_ret = Self::substitute_assoc(&req_ret, &assoc_map);
             if req_ret != concrete.func.ret {
                 return Err(err_code(
                     Span::dummy(),
@@ -1614,8 +1645,9 @@ impl Analyzer {
                     "E3036",
                 ));
             };
-            self.unify_assoc(&prop.ty, &found_ty, &protocol.associated, &mut assoc_map)?;
-            let req_ty = Self::substitute_assoc(&prop.ty, &assoc_map);
+            let req_prop_ty = Self::substitute_self(&prop.ty, &self_ty);
+            self.unify_assoc(&req_prop_ty, &found_ty, &protocol.associated, &mut assoc_map)?;
+            let req_ty = Self::substitute_assoc(&req_prop_ty, &assoc_map);
             if req_ty != found_ty {
                 return Err(err_code(
                     Span::dummy(),
@@ -7599,6 +7631,11 @@ impl Analyzer {
             return Err(err_code(span, "type alias cycle detected", "E3019"));
         }
         if let Type::Named(name, args) = ty {
+            if name == "Self" && args.is_empty() {
+                return Ok(ty.clone());
+            }
+        }
+        if let Type::Named(name, args) = ty {
             if let Some(qualified) = self.imported_type_name(name) {
                 return self.resolve_type_depth(
                     &Type::Named(qualified, args.clone()),
@@ -7799,6 +7836,7 @@ fn is_comparable(ty: &Type) -> bool {
     match ty {
         Type::Bool | Type::String | Type::Character => true,
         Type::Optional(inner) => is_comparable(inner),
+        Type::Named(_, _) | Type::Enum(_) | Type::Tuple(_) => true,
         other => other.is_numeric(),
     }
 }

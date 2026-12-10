@@ -1,0 +1,61 @@
+struct Theme: Equatable, Hashable, Comparable, Clone, Default {
+    var dark: Bool;
+    var name: String;
+}
+
+enum Shape: Equatable {
+    case empty;
+    case circle(Int);
+    case rect(Int, Int);
+}
+
+protocol Twin {
+    fn twin() => Self;
+}
+
+struct Counter: Twin {
+    var n: Int;
+
+    fn twin() => Counter {
+        return (Counter(n: n + 1));
+    }
+}
+
+fn main() {
+    var m: Map[Theme, Int] = [:];
+    m[Theme(dark: true, name: "night")] = 1;
+    m[Theme(dark: false, name: "day")] = 2;
+    show(count(m));
+    show(m[Theme(dark: true, name: "night")]!);
+    show(contains_key(m, Theme(dark: false, name: "day")));
+    show(contains_key(m, Theme(dark: false, name: "dusk")));
+
+    var a = Shape.circle(3);
+    var b = Shape.circle(3);
+    var c = Shape.circle(4);
+    show(a == b);
+    show(a == c);
+    show(Shape.rect(1, 2) == Shape.rect(1, 2));
+    show(Shape.rect(1, 2) == Shape.rect(1, 3));
+    show(Shape.empty == Shape.empty);
+
+    var xs = [
+        Theme(dark: true, name: "b"),
+        Theme(dark: false, name: "a"),
+        Theme(dark: true, name: "a")
+    ];
+    sort(xs);
+    for t in xs {
+        show(t.name);
+    }
+
+    var set = Set<Theme>();
+    show(set.add(Theme(dark: true, name: "night")));
+    show(set.add(Theme(dark: true, name: "night")));
+    show(set.len());
+
+    show(clone(a) == a);
+
+    var counter = Counter(n: 1);
+    show(counter.twin().n);
+}

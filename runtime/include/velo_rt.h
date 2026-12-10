@@ -48,6 +48,7 @@ void velo_show_optional_string(bool has, velo_string value);
 
 /* Strings */
 bool velo_string_eq(velo_string a, velo_string b);
+int32_t velo_string_compare(velo_string a, velo_string b);
 int32_t velo_string_next_char(velo_string s, int64_t* cursor);
 velo_string velo_string_concat(velo_string a, velo_string b);
 velo_string velo_string_new_copy(const char* data, int64_t len);
@@ -115,6 +116,8 @@ void velo_list_insert_at(velo_list* list, int64_t index, const void* value, int6
 int64_t velo_list_index_of(velo_list* list, const void* value, int64_t stride, int32_t kind);
 bool velo_list_contains(velo_list* list, const void* value, int64_t stride, int32_t kind);
 void velo_list_sort(velo_list* list, int32_t kind, int64_t elem_size);
+void velo_list_sort_use(void* fn);
+void velo_key_eq_use(void* fn);
 void velo_list_reverse(velo_list* list);
 
 void velo_map_init(velo_map* map);

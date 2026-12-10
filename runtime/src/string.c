@@ -44,6 +44,14 @@ bool velo_string_eq(velo_string a, velo_string b) {
     return memcmp(a.data, b.data, (size_t)a.len) == 0;
 }
 
+int32_t velo_string_compare(velo_string a, velo_string b) {
+    int64_t min = a.len < b.len ? a.len : b.len;
+    int cmp = min > 0 ? memcmp(a.data, b.data, (size_t)min) : 0;
+    if (cmp != 0) return cmp < 0 ? -1 : 1;
+    if (a.len == b.len) return 0;
+    return a.len < b.len ? -1 : 1;
+}
+
 /* Decodes the next UTF-8 scalar starting at *cursor and advances the cursor.
  * Malformed sequences yield U+FFFD and advance one byte. */
 int32_t velo_string_next_char(velo_string s, int64_t* cursor) {
