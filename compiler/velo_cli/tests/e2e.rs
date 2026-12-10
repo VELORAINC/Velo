@@ -3641,6 +3641,44 @@ fn main() {
 }
 
 #[test]
+fn supports_grapheme_offsets_and_zero_copy_slices() {
+    let dir = tmp_dir("text");
+    let file = write_vl(
+        &dir,
+        "text.vl",
+        r#"
+fn main() {
+    const flag = "🇪🇸🇫🇷";
+    show(grapheme_count(flag));
+    show(display_width(flag));
+    show(grapheme_to_byte(flag, 1));
+    show(byte_to_grapheme(flag, 8));
+
+    const combining = "e" + "\u{0301}";
+    show(grapheme_count(combining));
+    show(char_count(combining));
+
+    const lines = "a\r\nb\nc";
+    show(line_count(lines));
+    show(line_at(lines, 1));
+    show(slice("abcdef", 2, 3));
+}
+"#,
+    );
+    let out = run_vl(&file);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "2\n4\n8\n1\n1\n2\n3\nb\ncde\n"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn derives_hashable_comparable_and_self() {
     let dir = tmp_dir("derivations");
     let file = write_vl(

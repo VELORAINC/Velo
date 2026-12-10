@@ -1,0 +1,30 @@
+fn main() {
+    const flag = "🇪🇸";
+    show(grapheme_count(flag));
+    show(display_width(flag));
+    show(char_count(flag));
+    show(byte_len(flag));
+    show(grapheme_to_byte(flag, 1));
+    show(byte_to_grapheme(flag, 8));
+
+    const family = "👩‍👩‍👧";
+    show(grapheme_count(family));
+    show(display_width(family));
+
+    const combining = "é";
+    show(grapheme_count(combining));
+    show(char_count(combining));
+    show(display_width(combining));
+
+    const lines = "a\r\nb\nc";
+    show(line_count(lines));
+    show(line_at(lines, 1));
+
+    show(slice("abcdef", 2, 3));
+
+    var sb = StringBuilder();
+    sb.append(flag);
+    sb.append("!");
+    show(sb.build());
+    show(grapheme_count(sb.build()));
+}

@@ -70,6 +70,8 @@ velo_string velo_string_replace(velo_string s, velo_string from, velo_string to)
 velo_list velo_string_split(velo_string s, velo_string sep);
 int64_t velo_string_char_to_byte(velo_string s, int64_t char_index);
 int64_t velo_string_byte_to_char(velo_string s, int64_t byte_index);
+int64_t velo_string_grapheme_to_byte(velo_string s, int64_t grapheme_index);
+int64_t velo_string_byte_to_grapheme(velo_string s, int64_t byte_index);
 int64_t velo_string_line_count(velo_string s);
 velo_string velo_string_line_at(velo_string s, int64_t line);
 int64_t velo_string_is_ascii(velo_string s);

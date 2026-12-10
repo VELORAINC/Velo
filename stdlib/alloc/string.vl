@@ -101,6 +101,8 @@ class StringBuilder {
 
 extern fn velo_string_char_to_byte(s: String, char_index: Int) => Int;
 extern fn velo_string_byte_to_char(s: String, byte_index: Int) => Int;
+extern fn velo_string_grapheme_to_byte(s: String, grapheme_index: Int) => Int;
+extern fn velo_string_byte_to_grapheme(s: String, byte_index: Int) => Int;
 extern fn velo_string_line_count(s: String) => Int;
 extern fn velo_string_line_at(s: String, line: Int) => String;
 extern fn velo_string_is_ascii(s: String) => Int;
@@ -118,6 +120,14 @@ fn char_to_byte(text: String, char_index: Int) => Int {
 
 fn byte_to_char(text: String, byte_index: Int) => Int {
     return (velo_string_byte_to_char(text, byte_index));
+}
+
+fn grapheme_to_byte(text: String, grapheme_index: Int) => Int {
+    return (velo_string_grapheme_to_byte(text, grapheme_index));
+}
+
+fn byte_to_grapheme(text: String, byte_index: Int) => Int {
+    return (velo_string_byte_to_grapheme(text, byte_index));
 }
 
 fn line_count(text: String) => Int {
