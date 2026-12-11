@@ -2798,6 +2798,28 @@ struct Point {
 }
 
 #[test]
+fn discovers_legacy_fixtures_in_the_default_tests_directory() {
+    let dir = tmp_dir("legacy-tests");
+    let fixtures = dir.join("Tests");
+    fs::create_dir(&fixtures).unwrap();
+    write_vl(&fixtures, "Case.vl", "fn main() { show(42); }");
+    fs::write(fixtures.join("Case.out"), "42\n").unwrap();
+    let result = Command::new(velo()).arg("test").current_dir(&dir)
+        .env("VELO_RUNTIME", runtime_path()).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed, 0 failed"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rejects_test_attribute_on_main() {
+    let dir = tmp_dir("test-main");
+    let file = write_vl(&dir, "Case.vl", "@test fn main() {}");
+    assert!(compile_error(&file).contains("'@test' cannot annotate the main entry point"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn discovers_filters_and_isolates_attributed_tests() {
     let dir = tmp_dir("test-runner");
     let nested = dir.join("Tests").join("Nested");

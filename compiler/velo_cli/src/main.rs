@@ -242,7 +242,7 @@ fn run_cli() -> Result<(), CliError> {
             } else if let Some(code) = test_runner::run(root, filter.as_deref(), json)? {
                 code
             } else if filter.is_none() && !json {
-                run_tests(path.as_deref())?
+                run_tests(Some(root))?
             } else {
                 return Err(cli_err(format!("no @test functions found under '{}'", root.display())));
             };

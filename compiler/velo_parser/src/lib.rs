@@ -1076,6 +1076,9 @@ impl Parser {
             }
             "test" => {
                 let mut function = self.parse_function()?;
+                if function.name == "main" {
+                    return Err(self.err_at(&attr, "'@test' cannot annotate the main entry point"));
+                }
                 if !function.params.is_empty() || !function.generic_params.is_empty()
                     || function.return_type != Type::Void
                 {
