@@ -107,7 +107,7 @@ impl Codegen {
 
     pub fn generate(mut self, program: &velo_mir::MirProgram) -> Result<Generated, CodegenError> {
         let program = program.hir();
-        self.c_bridge = Some(CBridge::new(&program.structs, &program.extern_functions)?);
+        self.c_bridge = Some(CBridge::new(program)?);
         for f in &program.functions {
             self.functions.insert(f.name.clone(), f.clone());
         }
@@ -132,6 +132,7 @@ impl Codegen {
         let mut body = String::new();
         for f in &program.functions {
             self.emit_function(f, &mut body)?;
+            self.emit_c_export_bridge(f, &mut body);
         }
         for closure in &program.closures {
             self.emit_closure(closure, &mut body)?;
@@ -560,7 +561,7 @@ impl Codegen {
             })
             .collect();
 
-        let fn_name = if is_main { "main" } else { &f.name };
+        let fn_name = self.function_name(&f.name).to_string();
         let sig_ret = if is_main && f.return_type == Type::Int {
             "i32".to_string()
         } else if is_main && f.return_type == Type::Void {
@@ -571,7 +572,7 @@ impl Codegen {
         writeln!(
             out,
             "define {}{} @{}({}) {{",
-            if is_main || f.c_export { "" } else { "internal " },
+            if is_main || (f.c_export && fn_name == f.name) { "" } else { "internal " },
             sig_ret,
             fn_name,
             params.join(", ")
@@ -636,7 +637,52 @@ impl Codegen {
         Ok(())
     }
 
+    fn function_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.c_bridge.as_ref().and_then(|bridge| bridge.export_names(name))
+            .map_or(name, |(implementation, _)| implementation)
+    }
+
+    fn emit_c_export_bridge(&mut self, function: &TypedFunction, out: &mut String) {
+        let Some((implementation, bridge)) = self.c_bridge.as_ref()
+            .and_then(|bridge| bridge.export_names(&function.name))
+        else {
+            return;
+        };
+        let mut params = Vec::new();
+        let mut operands = Vec::new();
+        let returns_value = function.return_type != Type::Void;
+        let ret = llvm_type(&function.return_type);
+        if returns_value {
+            params.push(format!("{ret}* %result"));
+        }
+        for (index, param) in function.params.iter().enumerate() {
+            let ty = llvm_type(&param.ty);
+            params.push(format!("{ty}* %arg{index}"));
+            if param.inout {
+                operands.push(format!("{ty}* %arg{index}"));
+            } else {
+                operands.push(format!("{ty} %value{index}"));
+            }
+        }
+        writeln!(out, "define hidden void @{bridge}({}) {{", params.join(", ")).unwrap();
+        for (index, param) in function.params.iter().enumerate().filter(|(_, param)| !param.inout) {
+            let ty = llvm_type(&param.ty);
+            writeln!(out, "  %value{index} = load {ty}, {ty}* %arg{index}").unwrap();
+        }
+        let args = operands.join(", ");
+        if returns_value {
+            writeln!(out, "  %value = call {ret} @{implementation}({args})").unwrap();
+            writeln!(out, "  store {ret} %value, {ret}* %result").unwrap();
+        } else {
+            writeln!(out, "  call void @{implementation}({args})").unwrap();
+        }
+        writeln!(out, "  ret void
+}}
+").unwrap();
+    }
+
     fn emit_thunk(&mut self, f: &TypedFunction, out: &mut String) {
+        let fn_name = self.function_name(&f.name).to_string();
         let mut params = vec!["i8* %__env".to_string()];
         let mut args = Vec::new();
         let mut temporaries = String::new();
@@ -667,7 +713,7 @@ impl Codegen {
         writeln!(out, "entry:").unwrap();
         out.push_str(&temporaries);
         if f.return_type == Type::Void {
-            writeln!(out, "  call void @{}({})", f.name, args.join(", ")).unwrap();
+            writeln!(out, "  call void @{}({})", fn_name, args.join(", ")).unwrap();
             writeln!(out, "  ret void").unwrap();
         } else {
             let result = self.fresh("%thunkres");
@@ -676,7 +722,7 @@ impl Codegen {
                 "  {} = call {} @{}({})",
                 result,
                 llvm_type(&f.return_type),
-                f.name,
+                fn_name,
                 args.join(", ")
             )
             .unwrap();
@@ -4639,8 +4685,9 @@ impl Codegen {
                         arg_strs.push(format!("{} {}", llvm_type(&p.ty), value));
                     }
                 }
+                let target = self.function_name(callee).to_string();
                 if ret == Type::Void {
-                    writeln!(out, "  call void @{}({})", callee, arg_strs.join(", ")).unwrap();
+                    writeln!(out, "  call void @{}({})", target, arg_strs.join(", ")).unwrap();
                     for (ty, value) in &owned_args {
                         self.emit_release_class(ty, value, out);
                     }
@@ -4652,7 +4699,7 @@ impl Codegen {
                         "  {} = call {} @{}({})",
                         dst,
                         llvm_type(&ret),
-                        callee,
+                        target,
                         arg_strs.join(", ")
                     )
                     .unwrap();

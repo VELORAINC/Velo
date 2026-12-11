@@ -2,22 +2,25 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use velo_ast::Type;
-use velo_hir::{TypedExternFn, TypedStruct};
+use velo_hir::{TypedExternFn, TypedFunction, TypedProgram, TypedStruct};
 
 use crate::CodegenError;
 
 pub struct CBridge {
     records: HashMap<String, TypedStruct>,
     functions: HashMap<String, String>,
+    exports: HashMap<String, (String, String)>,
     pub source: String,
 }
 
 impl CBridge {
-    pub fn new(records: &[TypedStruct], externs: &[TypedExternFn]) -> Result<Self, CodegenError> {
+    pub fn new(program: &TypedProgram) -> Result<Self, CodegenError> {
+        let records = &program.structs;
         let mut bridge = Self {
             records: records.iter().filter(|record| record.c_layout)
                 .map(|record| (record.name.clone(), record.clone())).collect(),
             functions: HashMap::new(),
+            exports: HashMap::new(),
             source: String::new(),
         };
         let mut definitions = String::from("#include <stdint.h>\n");
@@ -26,14 +29,21 @@ impl CBridge {
         for record in records.iter().filter(|record| record.c_layout) {
             bridge.emit_record(record, &mut emitted, &mut active, &mut definitions)?;
         }
-        for function in externs {
+        for function in &program.extern_functions {
             if bridge.is_record(&function.return_type)
                 || function.params.iter().any(|param| !param.inout && bridge.is_record(&param.ty))
             {
                 bridge.emit_function(function, &mut definitions)?;
             }
         }
-        if !bridge.functions.is_empty() {
+        for function in program.functions.iter().filter(|function| function.c_export) {
+            if bridge.is_record(&function.return_type)
+                || function.params.iter().any(|param| !param.inout && bridge.is_record(&param.ty))
+            {
+                bridge.emit_export(function, &mut definitions)?;
+            }
+        }
+        if !bridge.functions.is_empty() || !bridge.exports.is_empty() {
             bridge.source = definitions;
         }
         Ok(bridge)
@@ -45,6 +55,52 @@ impl CBridge {
 
     pub fn name_for(&self, function: &str) -> Option<&str> {
         self.functions.get(function).map(String::as_str)
+    }
+
+    pub fn export_names(&self, function: &str) -> Option<(&str, &str)> {
+        self.exports.get(function).map(|(impl_name, bridge)| (impl_name.as_str(), bridge.as_str()))
+    }
+
+    fn emit_export(&mut self, function: &TypedFunction, out: &mut String) -> Result<(), CodegenError> {
+        let encoded = encode(&function.name);
+        let local_name = format!("velo_export_{}", self.exports.len());
+        let impl_name = format!("__velo_ffi_impl_{encoded}");
+        let bridge_name = format!("__velo_ffi_export_{encoded}");
+        let ret = self.c_type(&function.return_type)?;
+        let returns_value = function.return_type != Type::Void;
+        let mut params = Vec::new();
+        let mut bridge_params = Vec::new();
+        let mut args = Vec::new();
+        if returns_value {
+            bridge_params.push(format!("{ret} *"));
+            args.push("&result".to_string());
+        }
+        for (index, param) in function.params.iter().enumerate() {
+            let ty = self.c_type(&param.ty)?;
+            if param.inout {
+                params.push(format!("{ty} *arg_{index}"));
+                args.push(format!("arg_{index}"));
+            } else {
+                params.push(format!("{ty} arg_{index}"));
+                args.push(format!("&arg_{index}"));
+            }
+            bridge_params.push(format!("{ty} *"));
+        }
+        let params = if params.is_empty() { "void".into() } else { params.join(", ") };
+        let bridge_params = if bridge_params.is_empty() { "void".into() } else { bridge_params.join(", ") };
+        writeln!(out, "extern void {bridge_name}({bridge_params});").unwrap();
+        writeln!(out, "{ret} {local_name}({params}) __asm__(\"{}\");", function.name).unwrap();
+        writeln!(out, "{ret} {local_name}({params}) {{").unwrap();
+        if returns_value {
+            writeln!(out, "    {ret} result;").unwrap();
+        }
+        writeln!(out, "    {bridge_name}({});", args.join(", ")).unwrap();
+        if returns_value {
+            writeln!(out, "    return result;").unwrap();
+        }
+        writeln!(out, "}}").unwrap();
+        self.exports.insert(function.name.clone(), (impl_name, bridge_name));
+        Ok(())
     }
 
     fn emit_record(

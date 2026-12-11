@@ -2407,6 +2407,15 @@ fn shared() => Int { return (7); }
 @c_export fn text_size(text: String) => Int { return (count(text)); }
 @c_export fn list_size(values: List[Int]) => Int { return (count(values)); }
 @c_export fn first_number() => Int { return (shared()); }
+@c_struct
+struct Wide {
+    var x: Int;
+    var y: Double;
+    var z: Int;
+}
+@c_export fn adjust(value: Wide) => Wide {
+    return (Wide(x: value.x + 1, y: value.y + 0.5, z: value.z * 2));
+}
 "#);
     let second = write_vl(&dir, "Second.vl", r#"
 fn shared() => Int { return (11); }
@@ -2429,6 +2438,8 @@ extern int64_t text_size(velo_string);
 extern int64_t list_size(velo_list);
 extern int64_t first_number(void);
 extern int64_t second_number(void);
+typedef struct { int64_t x; double y; int64_t z; } Wide;
+extern Wide adjust(Wide);
 
 int main(void) {
     int64_t values[] = {1, 2, 3};
@@ -2442,6 +2453,8 @@ int main(void) {
     assert(text_size(velo_string_handle_view(text)) == 3);
     assert(list_size(velo_list_handle_view(list)) == 3);
     assert(first_number() == 7 && second_number() == 11);
+    const Wide wide = adjust((Wide){3, 1.0, 2});
+    assert(wide.x == 4 && wide.y == 1.5 && wide.z == 4);
     velo_string_handle_release(text);
     velo_list_handle_release(list);
     return 0;
@@ -2460,12 +2473,23 @@ fn package_pkg_config() => List[String] { return (["libfirst", "libsecond"]); }
     write_vl(&dir, "Main.vl", r#"
 extern fn first_number() => Int;
 extern fn second_number() => Int;
-fn main() { show(first_number() + second_number()); }
+@c_struct
+struct Wide {
+    var x: Int;
+    var y: Double;
+    var z: Int;
+}
+extern fn adjust(value: Wide) => Wide;
+fn main() {
+    show(first_number() + second_number());
+    const result = adjust(Wide(x: 3, y: 1.0, z: 2));
+    show(result.x + result.z);
+}
 "#);
     let output = Command::new(velo()).arg("run").arg(&dir).env("PKG_CONFIG_PATH", &dir)
         .env("VELO_RUNTIME", runtime_path()).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert_eq!(output.stdout, b"18\n");
+    assert_eq!(output.stdout, b"18\n8\n");
     let _ = fs::remove_dir_all(dir);
 }
 
