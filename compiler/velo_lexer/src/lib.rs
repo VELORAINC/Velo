@@ -131,7 +131,9 @@ pub enum TokenKind {
     Percent,
     Amp,
     AmpAmp,
+    Pipe,
     PipePipe,
+    Caret,
     PlusPercent,
     MinusPercent,
     StarPercent,
@@ -301,15 +303,12 @@ impl<'a> Lexer<'a> {
                     TokenKind::Amp
                 }
             }
+            b'^' => TokenKind::Caret,
             b'|' => {
                 if self.match_byte(b'|') {
                     TokenKind::PipePipe
                 } else {
-                    return Err(LexError {
-                        message: "unexpected character '|'".into(),
-                        line,
-                        col,
-                    });
+                    TokenKind::Pipe
                 }
             }
             b'-' => {

@@ -7355,6 +7355,17 @@ impl Analyzer {
         span: Span,
     ) -> Result<TypedExpr, SemaError> {
         match op {
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+                let (left, right, ty) = self.check_numeric_operands(left, right, span)?;
+                if !ty.is_integer() {
+                    return Err(err_code(span, "bitwise operators require integer operands", "E3003"));
+                }
+                Ok(typed(TypedExprKind::Binary {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                }, ty, span))
+            }
             BinaryOp::Add
             | BinaryOp::Sub
             | BinaryOp::Mul

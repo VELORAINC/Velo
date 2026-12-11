@@ -2242,9 +2242,9 @@ impl Parser {
     }
 
     fn parse_logical_and(&mut self) -> Result<Expr, ParseError> {
-        let mut expr = self.parse_range()?;
+        let mut expr = self.parse_bitwise_or()?;
         while self.match_kind(&TokenKind::AmpAmp) {
-            let right = self.parse_range()?;
+            let right = self.parse_bitwise_or()?;
             let span = expr.span();
             expr = Expr::Binary {
                 op: BinaryOp::And,
@@ -2254,6 +2254,38 @@ impl Parser {
             };
         }
         Ok(expr)
+    }
+
+    fn parse_bitwise_or(&mut self) -> Result<Expr, ParseError> {
+        self.parse_bitwise_chain(Self::parse_bitwise_xor, TokenKind::Pipe, BinaryOp::BitOr)
+    }
+
+    fn parse_bitwise_xor(&mut self) -> Result<Expr, ParseError> {
+        self.parse_bitwise_chain(Self::parse_bitwise_and, TokenKind::Caret, BinaryOp::BitXor)
+    }
+
+    fn parse_bitwise_and(&mut self) -> Result<Expr, ParseError> {
+        self.parse_bitwise_chain(Self::parse_range, TokenKind::Amp, BinaryOp::BitAnd)
+    }
+
+    fn parse_bitwise_chain(
+        &mut self,
+        parse_operand: fn(&mut Self) -> Result<Expr, ParseError>,
+        token: TokenKind,
+        op: BinaryOp,
+    ) -> Result<Expr, ParseError> {
+        let mut left = parse_operand(self)?;
+        while self.match_kind(&token) {
+            let right = parse_operand(self)?;
+            let span = left.span();
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+                span,
+            };
+        }
+        Ok(left)
     }
 
     fn parse_range(&mut self) -> Result<Expr, ParseError> {

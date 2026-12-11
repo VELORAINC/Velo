@@ -6261,6 +6261,17 @@ impl Codegen {
         let operand_ty = &left.ty;
         let _ = result_ty;
         match op {
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+                let instruction = match op {
+                    BinaryOp::BitAnd => "and",
+                    BinaryOp::BitOr => "or",
+                    _ => "xor",
+                };
+                let ty = llvm_type(operand_ty);
+                let value = self.fresh("%bits");
+                writeln!(out, "  {value} = {instruction} {ty} {l}, {r}").unwrap();
+                Ok(value)
+            }
             BinaryOp::Add
             | BinaryOp::Sub
             | BinaryOp::Mul

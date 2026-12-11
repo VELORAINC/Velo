@@ -1,0 +1,12 @@
+alias OpenFlags = Int32;
+
+fn main() {
+    const read: OpenFlags = 1;
+    const write: OpenFlags = 2;
+    const inherited: OpenFlags = 4;
+    const flags = read | write | inherited;
+    show(flags);
+    show(flags & write);
+    show(flags ^ inherited);
+    show(read | write & inherited);
+}

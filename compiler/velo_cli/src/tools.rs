@@ -171,7 +171,7 @@ pub fn format_source(src: &str) -> Result<String, String> {
                 continue;
             }
             Plus | Minus | Star | Slash | Percent | PlusPercent | MinusPercent | StarPercent
-            | Eq | EqEq | BangEq | Lt | Lte | Gt | Gte | AmpAmp | PipePipe | QuestionQuestion
+            | Eq | EqEq | BangEq | Lt | Lte | Gt | Gte | AmpAmp | Pipe | PipePipe | Caret | QuestionQuestion
             | Amp => {
                 space(&mut out);
                 out.push_str(&token_text(&token.kind, &token.lexeme));
@@ -483,7 +483,7 @@ fn token_class(kind: &velo_lexer::TokenKind) -> &'static str {
         | FloatType | BoolType | StringType | VoidType | PtrType => "type",
         LParen | RParen | LBrace | RBrace | LBracket | RBracket | Comma | Colon | Semicolon
         | Dot | FatArrow | Eq | EqEq | BangEq | Lt | Lte | Gt | Gte | Plus | Minus | Star
-        | Slash | Percent | Amp | AmpAmp | PipePipe | PlusPercent | MinusPercent
+        | Slash | Percent | Amp | AmpAmp | Pipe | PipePipe | Caret | PlusPercent | MinusPercent
         | StarPercent | Bang | Question | QuestionQuestion | QuestionDot | DotDotLt
         | DotDotDot | At | Underscore => "punctuation",
         _ => "keyword",
