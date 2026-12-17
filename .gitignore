@@ -1,0 +1,38 @@
+# Build directories
+/build/
+/cmake-build-*/
+/out/
+/target/
+/dist/
+compile_commands.json
+
+# Compiled objects and binaries
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.gcda
+*.gcno
+*.profraw
+*.profdata
+
+# Velo test and cache artifacts
+/.velo-cache/
+*.vl.tmp
+test/**/Output/
+test/**/Tmp/
+
+# Editors and IDEs
+.idea/
+.vscode/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
