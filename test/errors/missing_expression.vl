@@ -1,0 +1,4 @@
+// EXPECT-ERROR: V0011
+fn main() {
+    const x: Int = ;
+}

@@ -1,0 +1,7 @@
+import Core;
+import Core.Math;
+import Core.Collections.Map;
+
+fn main() {
+    show(1);
+}

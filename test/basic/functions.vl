@@ -1,0 +1,31 @@
+pub fn move(to x: Int, from y: Int) => Int {
+    return x - y;
+}
+
+pub fn abs(_ x: Int) => Int {
+    if x < 0 {
+        return -x;
+    }
+    return x;
+}
+
+pub fn first[T: Comparable](items: [T]) => T? {
+    return items[0];
+}
+
+pub fn apply(f: fn (Int) => Int, value: Int) => Int {
+    return f(value);
+}
+
+pub fn main() {
+    const double = { x in x * 2 };
+    const typed = { (x: Int) => Int in x + 1 };
+    const constant = { 42 };
+
+    show(move(to: 10, from: 4));
+    show(abs(-5));
+    show(first([1, 2, 3]));
+    show(apply(double, 21));
+    show(apply(typed, 1));
+    show(constant);
+}

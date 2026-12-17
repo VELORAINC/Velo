@@ -1,0 +1,4 @@
+// EXPECT-ERROR: V0010
+fn main() {
+    var x: = 1;
+}

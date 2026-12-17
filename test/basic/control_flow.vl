@@ -1,0 +1,28 @@
+fn main() {
+    var i = 0;
+    while i < 10 {
+        i = i + 1;
+        if i == 5 {
+            continue;
+        }
+        if i == 8 {
+            break;
+        }
+    }
+
+    if i > 3 {
+        show(i);
+    } else if i == 3 {
+        show(0);
+    } else {
+        show(-1);
+    }
+
+    for x in [1, 2, 3] {
+        show(x);
+    }
+
+    for x in 0..<5 {
+        show(x);
+    }
+}

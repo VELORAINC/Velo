@@ -1,0 +1,13 @@
+pub fn find(key: Str) => Str? {
+    if key == "x" {
+        return "found";
+    }
+    return nil;
+}
+
+fn main() {
+    const found: Str = find("x") ?? "missing";
+    const missing: Str? = find("y");
+    show(found);
+    show(missing);
+}

@@ -1,0 +1,3 @@
+// EXPECT-ERROR: V0002
+/* never closed
+fn main() {}

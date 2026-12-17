@@ -1,0 +1,4 @@
+// EXPECT-ERROR: V0001
+fn main() {
+    show("unterminated);
+}

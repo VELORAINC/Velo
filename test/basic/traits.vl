@@ -1,0 +1,23 @@
+pub trait Greeter {
+    fn greet() => Str;
+}
+
+pub struct Person {
+    pub var name: Str;
+
+    pub fn greet() => Str {
+        return "Hi, {name}";
+    }
+}
+
+extend Person {
+    pub fn farewell() => Str {
+        return "Bye, {name}";
+    }
+}
+
+fn main() {
+    const person = Person(name: "Ada");
+    show(person.greet());
+    show(person.farewell());
+}

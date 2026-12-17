@@ -1,0 +1,13 @@
+fn main() {
+    const outer = 1;
+    {
+        const inner = 2;
+        show(inner);
+    }
+    if true {
+        var scoped = 3;
+        scoped = scoped + 1;
+        show(scoped);
+    }
+    show(outer);
+}

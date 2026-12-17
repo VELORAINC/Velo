@@ -1,0 +1,12 @@
+fn main() {
+    const name = "Velo";
+    const greeting = "Hi, {name}";
+    const escaped = "quote: \" and newline: \n";
+    const multi = """
+line one
+line two
+""";
+    show(greeting);
+    show(escaped);
+    show(multi);
+}

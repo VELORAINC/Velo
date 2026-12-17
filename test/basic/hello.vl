@@ -1,0 +1,20 @@
+module Hello;
+
+pub trait Greeter {
+    fn greet() => Str;
+}
+
+pub struct Person {
+    pub var name: Str;
+    private const age: Int;
+
+    pub fn greet() => Str {
+        return "Hi, {name}";
+    }
+}
+
+pub fn main() => Int {
+    var p = Person(name: "Ada", age: 36);
+    show(p.greet());
+    return 0;
+}

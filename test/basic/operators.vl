@@ -1,0 +1,16 @@
+fn main() {
+    const arithmetic = 1 + 2 * 3 - 4 / 2 % 3;
+    const comparison = arithmetic >= 0 && arithmetic <= 10;
+    const equality = arithmetic == 5 || arithmetic != 6;
+    const negation = !false;
+    const coalesced = nil ?? 7;
+    const exclusive = 0..<10;
+    const inclusive = 0...10;
+    show(arithmetic);
+    show(comparison);
+    show(equality);
+    show(negation);
+    show(coalesced);
+    show(exclusive);
+    show(inclusive);
+}

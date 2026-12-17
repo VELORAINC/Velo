@@ -1,0 +1,19 @@
+pub enum Shape {
+    circle(radius: Float);
+    rect(w: Float, h: Float);
+    empty;
+}
+
+pub fn area(shape: Shape) => Float {
+    match shape {
+        .circle(r) => return r * r * 3.14;
+        .rect(w, h) => return w * h;
+        .empty => return 0.0;
+    }
+}
+
+fn main() {
+    show(area(.circle(radius: 2.0)));
+    show(area(.rect(w: 3.0, h: 4.0)));
+    show(area(.empty));
+}

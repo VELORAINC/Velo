@@ -1,0 +1,4 @@
+// EXPECT-ERROR: V0006
+fn main() {
+    show('x);
+}

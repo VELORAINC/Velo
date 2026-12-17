@@ -1,0 +1,23 @@
+fn main() {
+    const answer: Int = 42;
+    var counter: Int = 0;
+    counter = counter + 1;
+
+    const ratio: Float = 3.14;
+    const flag: Bool = true;
+    const letter: Char = 'v';
+    const message: Str = "hello";
+
+    const numbers: [Int] = [1, 2, 3];
+    const lookup: [Str: Int] = ["one": 1, "two": 2];
+    const pair: (Int, Str) = (1, "one");
+    const inferred = numbers[0] + lookup["one"];
+
+    show(answer);
+    show(ratio);
+    show(flag);
+    show(letter);
+    show(message);
+    show(pair);
+    show(inferred);
+}

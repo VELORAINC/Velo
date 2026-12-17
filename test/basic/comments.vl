@@ -1,0 +1,11 @@
+// Line comment.
+module Comments;
+
+/* Block comment
+   /* nested block comment */
+   still inside the outer comment
+*/
+fn main() {
+    // statement comment
+    show(1); /* trailing block comment */
+}

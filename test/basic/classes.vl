@@ -1,0 +1,30 @@
+pub class Animal {
+    pub var name: Str;
+
+    init(name: Str) {
+        self.name = name;
+    }
+
+    deinit {
+    }
+
+    pub fn speak() => Str {
+        return "...";
+    }
+
+    pub mut fn rename(name: Str) {
+        self.name = name;
+    }
+}
+
+pub class Dog: Animal {
+    override fn speak() => Str {
+        return "woof";
+    }
+}
+
+fn main() {
+    var dog = Dog(name: "Rex");
+    dog.rename(name: "Max");
+    show(dog.speak());
+}

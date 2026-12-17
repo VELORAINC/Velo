@@ -1,0 +1,4 @@
+// EXPECT-ERROR: V0004
+fn main() {
+    show(0x);
+}
