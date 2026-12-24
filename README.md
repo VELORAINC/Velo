@@ -1,0 +1,31 @@
+# Velo 0.1
+
+Velo is a statically typed language for Linux x86-64 console programs and static libraries.
+The compiler emits LLVM IR and builds native artifacts with Clang and the C toolchain.
+XoraOS declarations are accepted in manifests; native builds target Linux.
+
+## Build and install
+
+Requires CMake 3.20+, a C++23 compiler, Clang, `cc` and `ar`.
+
+```sh
+cmake -S . -B build
+cmake --build build -j 4
+cmake --install build --prefix "$HOME/.local"
+```
+
+Use `build/velo` from the checkout or `velo` from the installed `bin` directory. For example:
+
+```sh
+velo New Demo -Console
+cd Demo
+velo Check
+velo Run -- "hello from Velo"
+```
+
+The [Arguments example](examples/Arguments) shows how to access command-line arguments.
+Projects can use `velo Test`, `velo Format --check`, and `velo Lint` independently.
+`Build` writes native artifacts to `Build/` and LLVM IR to `Build/Intermediate/` by default.
+
+See [acceptance evidence](docs/Acceptance-0.1.md) for the supported 0.1 behaviors and
+reproduction commands, and [the internal ABI](docs/ABI.md) for the compiler/runtime interface.

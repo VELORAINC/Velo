@@ -1,0 +1,7 @@
+module Arguments;
+import Core;
+fn Main() {
+    for Argument in Process.Arguments() {
+        Console.WriteLine(Argument);
+    }
+}
