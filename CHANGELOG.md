@@ -4,6 +4,20 @@
 > This is in reverse chronological order, so newer entries are added to the top.
 > Entries are written only when a major, minor, or patch version is closed.
 
+## Velo 0.1.2
+
+- Added
+  - Native `test` runner: test blocks are compiled as functions and executed through a runtime setjmp-based harness that reports `RUN`, `PASS`, or `FAIL` for each test.
+  - Support for continuing with subsequent tests after a failed assertion while returning exit code 1 when any test fails.
+
+- Changed
+  - Replaced the temporary text-transform test runner with direct AST/LLVM code generation (`isTestRunner` mode).
+  - `Velo Test` now honors `Tests.Enabled` and the configured `Tests.Directory`.
+
+- Fixed
+  - Assertion failures inside tests abort only the current test and include source location in the failure report.
+  - Assertion failures outside the test runner remain fatal runtime errors with exit code 1.
+
 ## Velo 0.1.1
 
 - Added
