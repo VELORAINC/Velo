@@ -53,7 +53,7 @@ static void printUsage() {
 "  Velo Help\n";
 }
 
-static int cmdVersion() { std::cout << "Velo 0.1.2\n"; return 0; }
+static int cmdVersion() { std::cout << "Velo 0.1.3\n"; return 0; }
 
 static std::optional<Manifest> loadManifest(const fs::path &dir, DiagnosticEngine &diags) {
     fs::path mp = dir / "Package.vl";

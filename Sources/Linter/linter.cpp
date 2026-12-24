@@ -66,6 +66,28 @@ void lintSourceFile(const SourceFile &sf, const std::string &source, DiagnosticE
         checkName(b.name, b.loc, "Binding");
     }
 
+    // Apply the naming rule to local bindings as well, not only declarations at
+    // module scope.  Walk nested blocks so a declaration cannot evade linting
+    // merely because it is inside an if/loop.
+    std::function<void(const Block&)> checkLocals = [&](const Block &block) {
+        for (auto &st : block.statements) {
+            if (auto *bs = std::get_if<BindingStmt>(&st->node)) {
+                checkName(bs->name, bs->loc, "Binding");
+            } else if (auto *ifs = std::get_if<IfStmt>(&st->node)) {
+                checkLocals(*ifs->ifBranch.block);
+                for (auto &br : ifs->elifs) checkLocals(*br.block);
+                if (ifs->elseBlock) checkLocals(*(*ifs->elseBlock));
+            } else if (auto *ws = std::get_if<WhileStmt>(&st->node)) {
+                checkLocals(*ws->body);
+            } else if (auto *fs = std::get_if<ForStmt>(&st->node)) {
+                checkName(fs->varName, fs->varLoc, "Binding");
+                checkLocals(*fs->body);
+            }
+        }
+    };
+    for (auto &fn : sf.functions) checkLocals(*fn.body);
+    for (auto &t : sf.tests) checkLocals(*t.body);
+
     // collect used names for unused import detection
     std::set<std::string> used;
     for (auto &fn : sf.functions) collectNamesBlock(*fn.body, used);

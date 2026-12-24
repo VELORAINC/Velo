@@ -13,6 +13,8 @@ enum class TokenKind {
     FloatLiteral,
     StringLiteral,
     CharLiteral,
+    CommentLine,
+    CommentBlock,
     // keywords
     KwModule, KwImport, KwExport, KwStruct, KwVar, KwConst, KwFn,
     KwIf, KwElif, KwElse, KwLet, KwFor, KwIn, KwWhile, KwBreak, KwContinue, KwReturn,
@@ -40,6 +42,7 @@ struct Token {
 class Lexer {
 public:
     Lexer(std::string file, std::string source, DiagnosticEngine &diags);
+    void setKeepComments(bool keep) { keepComments_ = keep; }
     std::vector<Token> lexAll();
 
 private:
@@ -63,6 +66,8 @@ private:
     size_t line_ = 1;
     size_t col_ = 1;
     DiagnosticEngine &diags_;
+    bool keepComments_ = false;
+    std::vector<Token> pendingComments_;
 };
 
 const char *tokenKindName(TokenKind k);

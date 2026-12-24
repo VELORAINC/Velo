@@ -1,6 +1,7 @@
 #include "Formatter/formatter.hpp"
 #include "Compiler/lexer.hpp"
 #include "Compiler/diagnostic.hpp"
+#include "Compiler/parser.hpp"
 #include <sstream>
 #include <cctype>
 
@@ -13,9 +14,21 @@ FormatResult formatSource(const std::string &source) {
     FormatResult r;
     DiagnosticEngine diags;
     Lexer lx("<format>", source, diags);
+    lx.setKeepComments(true);
     auto tokens = lx.lexAll();
     // If lexing produced errors (unterminated etc.), report and don't format destructively.
     if (diags.hasErrors()) { r.error = diags.format(diags.all().front()); r.formatted = source; return r; }
+    // Validate syntax with the normal token stream before rewriting the file.
+    DiagnosticEngine parseDiags;
+    Lexer syntaxLexer("<format>", source, parseDiags);
+    auto syntaxTokens = syntaxLexer.lexAll();
+    Parser parser(std::move(syntaxTokens), parseDiags, "<format>");
+    (void)parser.parseSourceFile();
+    if (parseDiags.hasErrors()) {
+        r.error = parseDiags.format(parseDiags.all().front());
+        r.formatted = source;
+        return r;
+    }
 
     std::string out;
     int indent = 0;
@@ -24,7 +37,6 @@ FormatResult formatSource(const std::string &source) {
     bool needSpace = false;
     TokenKind prev = TokenKind::End;
 
-    auto lastChar = [&]()->char { return out.empty()?'\n':out.back(); };
     auto trimTrailingSpaces = [&](){
         while(!out.empty() && (out.back()==' ' || out.back()=='\t')) out.pop_back();
     };
@@ -42,6 +54,23 @@ FormatResult formatSource(const std::string &source) {
     for (size_t i=0;i<tokens.size();i++) {
         Token &t = tokens[i];
         if (t.kind == TokenKind::End) break;
+
+        if (t.kind == TokenKind::CommentLine) {
+            if (atLineStart) emitIndent();
+            else if (!out.empty() && out.back() != ' ') out.push_back(' ');
+            out += t.text;
+            newline();
+            prev = t.kind;
+            continue;
+        }
+        if (t.kind == TokenKind::CommentBlock) {
+            if (atLineStart) emitIndent();
+            else if (!out.empty() && out.back() != ' ') out.push_back(' ');
+            out += t.text;
+            newline();
+            prev = t.kind;
+            continue;
+        }
 
         // handle closing brace
         if (t.kind == TokenKind::RBrace) {

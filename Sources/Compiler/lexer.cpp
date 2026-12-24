@@ -52,29 +52,45 @@ void Lexer::skipWhitespaceAndComments() {
             break;
         }
         if (peek() == '/' && peek(1) == '/') {
-            while (!eof() && peek() != '\n') get();
+            size_t sl = line_, sc = col_;
+            std::string raw;
+            if (keepComments_) raw += get();
+            if (keepComments_) raw += get();
+            while (!eof() && peek() != '\n') {
+                char c = get();
+                if (keepComments_) raw += c;
+            }
+            if (keepComments_) pendingComments_.push_back(make(TokenKind::CommentLine, raw, sl, sc));
             continue;
         }
         if (peek() == '/' && peek(1) == '*') {
             size_t sl = line_, sc = col_;
-            get(); get(); // /*
+            std::string raw;
+            get(); if (keepComments_) raw += '/';
+            get(); if (keepComments_) raw += '*';
             bool closed = false;
             while (!eof()) {
-                if (peek() == '*' && peek(1) == '/') { get(); get(); closed = true; break; }
-                // nested block comments not allowed - but detect /* inside
+                if (peek() == '*' && peek(1) == '/') {
+                    get(); if (keepComments_) raw += '*';
+                    get(); if (keepComments_) raw += '/';
+                    closed = true;
+                    break;
+                }
                 if (peek() == '/' && peek(1) == '*') {
-                    // consume but also report nested? spec says "no se anidan" - treat as error
                     diags_.error("E0002", "Nested block comments are not allowed", {file_, line_, col_},
                                  "Close the outer comment before starting another '/*'.");
-                    get(); get();
+                    get(); if (keepComments_) raw += '/';
+                    get(); if (keepComments_) raw += '*';
                     continue;
                 }
-                get();
+                char c = get();
+                if (keepComments_) raw += c;
             }
             if (!closed) {
                 diags_.error("E0001", "Unterminated block comment", {file_, sl, sc},
                              "Add '*/' to close the block comment.");
             }
+            if (keepComments_) pendingComments_.push_back(make(TokenKind::CommentBlock, raw, sl, sc));
             continue;
         }
         break;
@@ -279,6 +295,11 @@ Token Lexer::lexChar(size_t line, size_t col) {
 
 Token Lexer::nextToken() {
     skipWhitespaceAndComments();
+    if (!pendingComments_.empty()) {
+        Token t = pendingComments_.front();
+        pendingComments_.erase(pendingComments_.begin());
+        return t;
+    }
     size_t line = line_, col = col_;
     if (eof()) return make(TokenKind::End, "", line, col);
     char c = peek();
@@ -358,6 +379,8 @@ const char *tokenKindName(TokenKind k) {
         case TokenKind::FloatLiteral: return "float literal";
         case TokenKind::StringLiteral: return "string literal";
         case TokenKind::CharLiteral: return "char literal";
+        case TokenKind::CommentLine: return "line comment";
+        case TokenKind::CommentBlock: return "block comment";
         case TokenKind::KwModule: return "module";
         case TokenKind::KwImport: return "import";
         case TokenKind::KwExport: return "export";
