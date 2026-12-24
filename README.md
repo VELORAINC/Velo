@@ -1,4 +1,4 @@
-# Velo 0.1
+# Velo 0.2
 
 Velo is a statically typed language for Linux x86-64 console programs and static libraries.
 The compiler emits LLVM IR and builds native artifacts with Clang and the C toolchain.
@@ -29,3 +29,8 @@ Projects can use `velo Test`, `velo Format --check`, and `velo Lint` independent
 
 See [acceptance evidence](docs/Acceptance-0.1.md) for the supported 0.1 behaviors and
 reproduction commands, and [the internal ABI](docs/ABI.md) for the compiler/runtime interface.
+
+Velo 0.2 adds generics, value methods, enums, tuples, exhaustive pattern matching,
+exact integer-to-float conversion and safe list operations.
+[Acceptance and distribution](docs/Acceptance-0.2.md) shows how to validate 0.2
+and use compiled libraries without their source files.
