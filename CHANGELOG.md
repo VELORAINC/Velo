@@ -4,6 +4,34 @@
 > This is in reverse chronological order, so newer entries are added to the top.
 > Entries are written only when a major, minor, or patch version is closed.
 
+## Velo 0.4.1
+
+- Fixed
+  - Use the same explicit LLVM target for Clang in project and test builds.
+    This avoids an override warning when Clang uses a different default triple.
+  - Keep the Velo 0.4 compiled-library contract compatible across this patch.
+
+- Added
+  - Register compiler acceptance, regression and stress coverage in CTest.
+  - Add a runnable Diagnostics example with protocol-constrained generic code
+    and two test blocks written in Velo.
+
+## Velo 0.4
+
+- Added
+  - Static protocols with explicit structural conformances and protocol
+    requirements resolved through existing specialization.
+  - Protocol constraints on generic functions, including compiled-library
+    consumption without source files.
+
+- Fixed
+  - Diagnostics E0401–E0409 for protocol visibility, conformance, signatures,
+    generic constraints, private methods, and incompatible compiled modules.
+
+- Changed
+  - Native module format 5 serializes protocol requirements, conformances, and
+    generic constraints.
+
 ## Velo 0.3.1
 
 - Fixed

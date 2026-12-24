@@ -1,0 +1,21 @@
+module Reading;
+
+export protocol Scorable {
+    fn Score() => Int;
+}
+
+export struct BatteryReading: Scorable {
+    const Level: Int;
+
+    fn Score(Self: BatteryReading) => Int {
+        return Self.Level;
+    }
+}
+
+export fn MakeReading(Level: Int) => BatteryReading {
+    return BatteryReading { Level: Level };
+}
+
+export fn Measure[T: Scorable](Subject: T) => Int {
+    return Subject.Score();
+}

@@ -46,8 +46,7 @@ static bool writeFile(const fs::path &p, const std::string &s) {
 }
 
 static void printUsage() {
-    std::cout <<
-"Velo 0.4\n"
+    std::cout << "Velo " << compilerVersion << "\n"
 "Usage:\n"
 "  Velo New <Name> -Console|-Library\n"
 "  Velo Check\n"
@@ -349,6 +348,13 @@ static int runProcess(std::vector<std::string> args) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
+static bool compileVeloObject(const fs::path &ir, const fs::path &output,
+                              const CodegenOptions &options, const Manifest &manifest) {
+    const char *optimization = manifest.build.optimization == "Release" ? "-O2" : "-O0";
+    return runProcess({"clang", "--target=" + options.targetTriple, "-c", optimization,
+                       ir.string(), "-o", output.string()}) == 0;
+}
+
 static bool compileRuntimeObject(const fs::path &runtimeC, const fs::path &runtimeH, const fs::path &rtObj) {
     return runProcess({"cc", "-std=c11", "-O2", "-c", runtimeC.string(),
                        "-I", runtimeH.parent_path().string(), "-o", rtObj.string()}) == 0;
@@ -427,8 +433,7 @@ static int buildProject(const fs::path &projectDir, bool forRun, std::string &ou
     if (!compileRuntimeObject(runtimeC, runtimeH, rtObj)) { std::cerr << "error E0607: Failed to compile runtime\n"; return 1; }
 
     fs::path objPath = interDir / (m->name + ".o");
-    const char *optimization = m->build.optimization == "Release" ? "-O2" : "-O0";
-    if (runProcess({"clang", "-c", optimization, irPath.string(), "-o", objPath.string()}) != 0) {
+    if (!compileVeloObject(irPath, objPath, opts, *m)) {
         std::cerr << "error E0608: Failed to compile IR\n";
         return 1;
     }
@@ -526,8 +531,7 @@ static int cmdTest(const fs::path &projectDir) {
     if (!compileRuntimeObject(runtimeC, runtimeH, rtObj)) { std::cerr << "error E0607: Failed to compile runtime\n"; return 1; }
 
     fs::path objPath = interDir / (m->name + ".tests.o");
-    const char *optimization = m->build.optimization == "Release" ? "-O2" : "-O0";
-    if (runProcess({"clang", "-c", optimization, irPath.string(), "-o", objPath.string()}) != 0) {
+    if (!compileVeloObject(irPath, objPath, opts, *m)) {
         std::cerr << "error E0613: Failed to compile test runner IR\n";
         return 1;
     }

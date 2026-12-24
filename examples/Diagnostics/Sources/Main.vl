@@ -1,0 +1,9 @@
+module Diagnostics;
+
+import Core;
+import Reading;
+
+fn Main() {
+    var Battery = Reading.MakeReading(82);
+    Console.WriteLine(Core.ToString(Reading.Measure(Battery)));
+}

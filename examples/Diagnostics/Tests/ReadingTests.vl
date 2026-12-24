@@ -1,0 +1,14 @@
+module ReadingTests;
+
+import CoreTesting;
+import Reading;
+
+test "Measure reads the battery level through Scorable" {
+    var Battery = Reading.MakeReading(82);
+    CoreTesting.AssertEqual(Reading.Measure(Battery), 82);
+}
+
+test "Measure preserves a zero battery level" {
+    var Battery = Reading.MakeReading(0);
+    CoreTesting.AssertEqual(Reading.Measure(Battery), 0);
+}

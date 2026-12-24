@@ -1,0 +1,11 @@
+import PackageTool;
+
+package {
+    Name: "Diagnostics",
+    Version: "0.1.0",
+    Type: "Console",
+    EntryPoint: "Sources/Main.vl",
+    Platforms {
+        Linux(v1.0)
+    };
+};

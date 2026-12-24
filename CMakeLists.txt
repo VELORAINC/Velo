@@ -47,3 +47,34 @@ install(TARGETS velo RUNTIME DESTINATION bin)
 install(TARGETS velo_runtime ARCHIVE DESTINATION lib)
 install(FILES Sources/Runtime/runtime.h DESTINATION include/velo)
 install(FILES Sources/Runtime/runtime.c Sources/Runtime/runtime.h DESTINATION share/velo/runtime)
+
+include(CTest)
+if(BUILD_TESTING)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+  set(velo_test_install "${CMAKE_CURRENT_BINARY_DIR}/test-install")
+  set(velo_test_binary "${velo_test_install}/bin/velo")
+  add_test(NAME velo.install_test_sdk
+    COMMAND "${CMAKE_COMMAND}" --install "${CMAKE_BINARY_DIR}"
+            --prefix "${velo_test_install}" --config "$<CONFIG>")
+  set_tests_properties(velo.install_test_sdk PROPERTIES FIXTURES_SETUP velo_test_sdk)
+
+  # The 0.4 suite already runs the full 0.1–0.3 acceptance regression.
+  add_test(NAME velo.acceptance
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Tests/acceptance_04.py"
+            "${velo_test_binary}")
+  add_test(NAME velo.stress
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Tests/stress_02.py"
+            "${velo_test_binary}")
+
+  set(velo_example_dir "${CMAKE_CURRENT_BINARY_DIR}/test-projects/Diagnostics")
+  foreach(example_file Package.vl Sources/Main.vl Sources/Reading.vl Tests/ReadingTests.vl)
+    configure_file("examples/Diagnostics/${example_file}" "${velo_example_dir}/${example_file}" COPYONLY)
+  endforeach()
+  add_test(NAME velo.example_diagnostics COMMAND "${velo_test_binary}" Test)
+  set_tests_properties(velo.example_diagnostics PROPERTIES WORKING_DIRECTORY "${velo_example_dir}")
+
+  set_tests_properties(velo.acceptance velo.stress velo.example_diagnostics PROPERTIES
+    FIXTURES_REQUIRED velo_test_sdk
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+endif()

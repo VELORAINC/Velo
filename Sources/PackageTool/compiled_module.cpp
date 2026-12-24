@@ -19,13 +19,15 @@ namespace {
 
 constexpr char magic[] = "VELOMOD\n";
 constexpr size_t formatVersion = 5; // protocol requirements, conformances and generic constraints
+// The 0.4.1 build driver changes do not alter the 0.4 module or runtime contract.
+constexpr char moduleCompilerVersion[] = "0.4";
 constexpr size_t maxItems = 1'000'000;
 constexpr size_t maxString = 16'000'000;
 
 using DependencyIdentity = std::vector<std::string>;
 struct Header {
     size_t format = formatVersion;
-    std::string compiler = compilerVersion;
+    std::string compiler = moduleCompilerVersion;
     std::string target = nativeTarget;
     std::string package;
     std::string version;
@@ -304,7 +306,7 @@ bool readCompiledModule(const std::filesystem::path &artifact, const ResolvedDep
         if (header.format != formatVersion) throw IncompatibleModule("unsupported format version");
         archive.fields(header.compiler, header.target, header.package, header.version,
                        header.publicModule, header.dependencies, header.archiveDigest);
-        if (header.compiler != compilerVersion) throw IncompatibleModule("compiler version differs");
+        if (header.compiler != moduleCompilerVersion) throw IncompatibleModule("compiler version differs");
         if (header.target != nativeTarget) throw IncompatibleModule("target differs");
         if (header.package != dependency.name || header.version != dependency.version ||
             header.publicModule != dependency.publicModule) throw std::runtime_error("package identity differs");
