@@ -44,7 +44,7 @@ Token Lexer::make(TokenKind kind, const std::string &text, size_t line, size_t c
     return t;
 }
 
-void Lexer::skipWhitespaceAndComments() {
+std::optional<Token> Lexer::skipWhitespaceAndComments() {
     for (;;) {
         while (!eof()) {
             char c = peek();
@@ -53,48 +53,40 @@ void Lexer::skipWhitespaceAndComments() {
         }
         if (peek() == '/' && peek(1) == '/') {
             size_t sl = line_, sc = col_;
-            std::string raw;
-            if (keepComments_) raw += get();
-            if (keepComments_) raw += get();
-            while (!eof() && peek() != '\n') {
-                char c = get();
-                if (keepComments_) raw += c;
-            }
-            if (keepComments_) pendingComments_.push_back(make(TokenKind::CommentLine, raw, sl, sc));
+            const size_t start = pos_;
+            while (!eof() && peek() != '\n' && peek() != '\r') get();
+            if (keepComments_) return make(TokenKind::CommentLine, src_.substr(start, pos_ - start), sl, sc);
             continue;
         }
         if (peek() == '/' && peek(1) == '*') {
             size_t sl = line_, sc = col_;
-            std::string raw;
-            get(); if (keepComments_) raw += '/';
-            get(); if (keepComments_) raw += '*';
+            const size_t start = pos_;
+            get(); get();
             bool closed = false;
             while (!eof()) {
                 if (peek() == '*' && peek(1) == '/') {
-                    get(); if (keepComments_) raw += '*';
-                    get(); if (keepComments_) raw += '/';
+                    get(); get();
                     closed = true;
                     break;
                 }
                 if (peek() == '/' && peek(1) == '*') {
                     diags_.error("E0002", "Nested block comments are not allowed", {file_, line_, col_},
                                  "Close the outer comment before starting another '/*'.");
-                    get(); if (keepComments_) raw += '/';
-                    get(); if (keepComments_) raw += '*';
+                    get(); get();
                     continue;
                 }
-                char c = get();
-                if (keepComments_) raw += c;
+                get();
             }
             if (!closed) {
                 diags_.error("E0001", "Unterminated block comment", {file_, sl, sc},
                              "Add '*/' to close the block comment.");
             }
-            if (keepComments_) pendingComments_.push_back(make(TokenKind::CommentBlock, raw, sl, sc));
+            if (keepComments_) return make(TokenKind::CommentBlock, src_.substr(start, pos_ - start), sl, sc);
             continue;
         }
         break;
     }
+    return std::nullopt;
 }
 
 static TokenKind keywordKind(const std::string &s) {
@@ -294,12 +286,7 @@ Token Lexer::lexChar(size_t line, size_t col) {
 }
 
 Token Lexer::nextToken() {
-    skipWhitespaceAndComments();
-    if (!pendingComments_.empty()) {
-        Token t = pendingComments_.front();
-        pendingComments_.erase(pendingComments_.begin());
-        return t;
-    }
+    if (auto comment = skipWhitespaceAndComments()) return std::move(*comment);
     size_t line = line_, col = col_;
     if (eof()) return make(TokenKind::End, "", line, col);
     char c = peek();
@@ -363,6 +350,32 @@ Token Lexer::nextToken() {
 
 std::vector<Token> Lexer::lexAll() {
     std::vector<Token> out;
+    size_t line = 1, column = 1;
+    for (size_t i = 0; i < src_.size();) {
+        auto lead = static_cast<unsigned char>(src_[i]);
+        size_t width = 0;
+        if (lead < 0x80) width = 1;
+        else if (lead >= 0xC2 && lead <= 0xDF) width = 2;
+        else if (lead >= 0xE0 && lead <= 0xEF) width = 3;
+        else if (lead >= 0xF0 && lead <= 0xF4) width = 4;
+        bool valid = width != 0 && width <= src_.size() - i;
+        for (size_t j = 1; valid && j < width; ++j) {
+            auto byte = static_cast<unsigned char>(src_[i + j]);
+            valid = byte >= 0x80 && byte <= 0xBF;
+            if (j == 1) {
+                valid = valid && !(lead == 0xE0 && byte < 0xA0) &&
+                    !(lead == 0xED && byte > 0x9F) && !(lead == 0xF0 && byte < 0x90) &&
+                    !(lead == 0xF4 && byte > 0x8F);
+            }
+        }
+        if (!valid) {
+            diags_.error("E0009", "Source is not valid UTF-8", {file_, line, column});
+            return {make(TokenKind::End, "", line, column)};
+        }
+        i += width;
+        if (lead == '\n') { ++line; column = 1; }
+        else column += width;
+    }
     for (;;) {
         Token t = nextToken();
         out.push_back(t);

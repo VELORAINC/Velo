@@ -1,6 +1,7 @@
 #pragma once
 #include "Compiler/diagnostic.hpp"
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -50,7 +51,7 @@ private:
     char peek(size_t offset = 0) const;
     char get();
     bool eof() const;
-    void skipWhitespaceAndComments();
+    std::optional<Token> skipWhitespaceAndComments();
     Token make(TokenKind kind, const std::string &text, size_t line, size_t col);
     Token lexIdentifierOrKeyword(size_t line, size_t col);
     Token lexNumber(size_t line, size_t col);
@@ -67,7 +68,6 @@ private:
     size_t col_ = 1;
     DiagnosticEngine &diags_;
     bool keepComments_ = false;
-    std::vector<Token> pendingComments_;
 };
 
 const char *tokenKindName(TokenKind k);

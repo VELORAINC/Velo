@@ -39,7 +39,7 @@ private:
 
     Pattern parsePattern();
 
-    ExprPtr parseExpression();
+    ExprPtr parseExpression(bool beforeBlock = false);
     ExprPtr parseOr();
     ExprPtr parseAnd();
     ExprPtr parseEquality();
@@ -58,6 +58,7 @@ private:
 
     std::vector<Token> tokens_;
     size_t pos_ = 0;
+    bool beforeBlock_ = false;
     DiagnosticEngine &diags_;
     std::string file_;
 };

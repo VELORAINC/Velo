@@ -1787,7 +1787,8 @@ void Codegen::emitMain() {
         int n = 0;
         for (auto &mod : moduleOrder_) {
             int prio = 100 + n;
-            ctors << (n ? ", " : "") << "{ i32 " << prio << ", void ()* @init$" << sanitizeSym(mod) << ", i8* null }";
+            ctors << (n ? ", " : "") << "{ i32, void ()*, i8* } { i32 " << prio
+                  << ", void ()* @init$" << sanitizeSym(mod) << ", i8* null }";
             n++;
         }
         if (n > 0) {
@@ -1798,16 +1799,10 @@ void Codegen::emitMain() {
     const FunctionDecl *mainFn = nullptr; const SourceFile *mainSf = nullptr;
     for (auto *sf : files_) {
         for (auto &fn : sf->functions) {
-            if (fn.name != "Main") continue;
-            bool matches = opts_.entryPoint.empty();
-            if (!matches) {
-                std::string p = sf->path;
-                std::string ep = opts_.entryPoint;
-                if (p.size() >= ep.size() && p.compare(p.size() - ep.size(), ep.size(), ep) == 0) matches = true;
-                if (p.size() >= 14 && p.compare(p.size() - 14, 14, "Sources/Main.vl") == 0) matches = true;
+            if (fn.name == "Main" && sf->path == opts_.entryPoint) {
+                mainFn = &fn;
+                mainSf = sf;
             }
-            if (matches) { mainFn = &fn; mainSf = sf; }
-            else if (!mainFn) { mainFn = &fn; mainSf = sf; }
         }
     }
     out_ << "define i32 @main(i32 %argc, i8** %argv) {\nentry:\n";

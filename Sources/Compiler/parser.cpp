@@ -247,9 +247,9 @@ StmtPtr Parser::parseIf() {
         advance();
         br.pattern = parsePattern();
         expect(TokenKind::Eq, "Expected '=' in 'if let'");
-        br.condition = parseExpression();
+        br.condition = parseExpression(true);
     } else {
-        br.condition = parseExpression();
+        br.condition = parseExpression(true);
     }
     br.block = parseBlock();
     ifs.ifBranch = std::move(br);
@@ -261,9 +261,9 @@ StmtPtr Parser::parseIf() {
             advance();
             eb.pattern = parsePattern();
             expect(TokenKind::Eq, "Expected '=' in 'elif let'");
-            eb.condition = parseExpression();
+            eb.condition = parseExpression(true);
         } else {
-            eb.condition = parseExpression();
+            eb.condition = parseExpression(true);
         }
         eb.block = parseBlock();
         ifs.elifs.push_back(std::move(eb));
@@ -280,7 +280,7 @@ StmtPtr Parser::parseWhile() {
     s->loc = peek().loc;
     expect(TokenKind::KwWhile, "Expected 'while'");
     WhileStmt ws;
-    ws.condition = parseExpression();
+    ws.condition = parseExpression(true);
     ws.body = parseBlock();
     s->node = std::move(ws);
     return s;
@@ -294,7 +294,7 @@ StmtPtr Parser::parseFor() {
     fs.varLoc = peek().loc;
     if (expect(TokenKind::Identifier, "Expected loop variable name")) fs.varName = prev().text;
     expect(TokenKind::KwIn, "Expected 'in' in for loop");
-    fs.iterable = parseExpression();
+    fs.iterable = parseExpression(true);
     fs.body = parseBlock();
     s->node = std::move(fs);
     return s;
@@ -354,7 +354,13 @@ Pattern Parser::parsePattern() {
 
 // --- expressions ---
 
-ExprPtr Parser::parseExpression() { return parseOr(); }
+ExprPtr Parser::parseExpression(bool beforeBlock) {
+    bool outer = beforeBlock_;
+    beforeBlock_ = beforeBlock;
+    auto expr = parseOr();
+    beforeBlock_ = outer;
+    return expr;
+}
 
 ExprPtr Parser::parseOr() {
     auto left = parseAnd();
@@ -529,7 +535,7 @@ static void decodeEscapePart(const std::string &in, std::string &out) {
     }
 }
 
-static void parseStringInterpolations(ExprStringLit &lit) {
+static void parseStringInterpolations(ExprStringLit &lit, const SourceLocation &loc, DiagnosticEngine &diags) {
     // Scan raw literal, respecting escapes while recognizing {Identifier}, {{ and }}.
     const std::string &r = lit.raw;
     std::string current;
@@ -572,9 +578,14 @@ static void parseStringInterpolations(ExprStringLit &lit) {
                 i = j;
                 continue;
             }
-            current += r[i];
+            diags.error("E0105", "Expected {Identifier} or '{{' in string literal",
+                        {loc.file, loc.line, loc.column + i + 1});
+            current.append(r, i, j - i + (j < r.size()));
+            i = j;
         } else if (r[i] == '}') {
             if (i + 1 < r.size() && r[i + 1] == '}') { current += '}'; i++; continue; }
+            diags.error("E0105", "Use '}}' for a literal closing brace",
+                        {loc.file, loc.line, loc.column + i + 1});
             current += r[i];
         } else {
             current += r[i];
@@ -593,7 +604,8 @@ ExprPtr Parser::parsePrimary() {
     }
     if (at(TokenKind::StringLiteral)) {
         auto e = std::make_unique<Expr>(); e->loc = loc;
-        ExprStringLit lit; lit.raw = peek().text; lit.value = peek().stringValue; parseStringInterpolations(lit);
+        ExprStringLit lit; lit.raw = peek().text; lit.value = peek().stringValue;
+        parseStringInterpolations(lit, loc, diags_);
         e->node = std::move(lit);
         advance(); return e;
     }
@@ -618,7 +630,7 @@ ExprPtr Parser::parsePrimary() {
     if (at(TokenKind::Identifier)) {
         std::string name = peek().text; advance();
         // struct init?
-        if (at(TokenKind::LBrace) && looksLikeStructInit()) {
+        if (!beforeBlock_ && at(TokenKind::LBrace) && looksLikeStructInit()) {
             return parseStructInitOrName(name, loc);
         }
         auto e = std::make_unique<Expr>(); e->loc = loc; e->node = ExprName{name}; return e;

@@ -2,6 +2,8 @@
 #include "Compiler/lexer.hpp"
 #include "Compiler/diagnostic.hpp"
 #include "Compiler/parser.hpp"
+#include "PackageTool/manifest.hpp"
+#include <algorithm>
 #include <sstream>
 #include <cctype>
 
@@ -10,20 +12,27 @@ namespace velo {
 // Minimal formatter: normalizes indentation (4 spaces), spaces around binary ops and after commas,
 // braces on same line, `} elif`/`} else` on same line, trims trailing spaces, ensures LF and final newline.
 // It preserves comments and string/char literals by tokenizing at lexical level.
-FormatResult formatSource(const std::string &source) {
+FormatResult formatSource(const std::string &source, const std::string &path, bool manifest) {
     FormatResult r;
     DiagnosticEngine diags;
-    Lexer lx("<format>", source, diags);
+    Lexer lx(path, source, diags);
     lx.setKeepComments(true);
     auto tokens = lx.lexAll();
     // If lexing produced errors (unterminated etc.), report and don't format destructively.
     if (diags.hasErrors()) { r.error = diags.format(diags.all().front()); r.formatted = source; return r; }
     // Validate syntax with the normal token stream before rewriting the file.
     DiagnosticEngine parseDiags;
-    Lexer syntaxLexer("<format>", source, parseDiags);
-    auto syntaxTokens = syntaxLexer.lexAll();
-    Parser parser(std::move(syntaxTokens), parseDiags, "<format>");
-    (void)parser.parseSourceFile();
+    if (manifest) {
+        ManifestParser parser(source, path, parseDiags);
+        (void)parser.parse();
+    } else {
+        auto syntaxTokens = tokens;
+        std::erase_if(syntaxTokens, [](const Token &token) {
+            return token.kind == TokenKind::CommentLine || token.kind == TokenKind::CommentBlock;
+        });
+        Parser parser(std::move(syntaxTokens), parseDiags, path);
+        (void)parser.parseSourceFile();
+    }
     if (parseDiags.hasErrors()) {
         r.error = parseDiags.format(parseDiags.all().front());
         r.formatted = source;
@@ -34,14 +43,14 @@ FormatResult formatSource(const std::string &source) {
     int indent = 0;
     auto emitIndent = [&](){ for(int i=0;i<indent*4;i++) out.push_back(' '); };
     bool atLineStart = true;
-    bool needSpace = false;
+    bool afterUnaryMinus = false;
     TokenKind prev = TokenKind::End;
 
     auto trimTrailingSpaces = [&](){
         while(!out.empty() && (out.back()==' ' || out.back()=='\t')) out.pop_back();
     };
-    auto newline = [&](){ trimTrailingSpaces(); out.push_back('\n'); atLineStart=true; needSpace=false; };
-    auto space = [&](){ if(!atLineStart && !out.empty() && out.back()!=' ' && out.back()!='\n' && out.back()!='(' && out.back()!='[') out.push_back(' '); needSpace=false; };
+    auto newline = [&](){ trimTrailingSpaces(); out.push_back('\n'); atLineStart=true; };
+    auto space = [&](){ if(!atLineStart && !out.empty() && out.back()!=' ' && out.back()!='\n' && out.back()!='(' && out.back()!='[') out.push_back(' '); };
 
     auto isBinaryOp = [&](TokenKind k){
         switch(k){ case TokenKind::Plus: case TokenKind::Minus: case TokenKind::Star: case TokenKind::Slash: case TokenKind::Percent:
@@ -54,19 +63,22 @@ FormatResult formatSource(const std::string &source) {
     for (size_t i=0;i<tokens.size();i++) {
         Token &t = tokens[i];
         if (t.kind == TokenKind::End) break;
+        const bool followsUnaryMinus = afterUnaryMinus;
+        afterUnaryMinus = false;
 
-        if (t.kind == TokenKind::CommentLine) {
+        if (t.kind == TokenKind::CommentLine || t.kind == TokenKind::CommentBlock) {
             if (atLineStart) emitIndent();
             else if (!out.empty() && out.back() != ' ') out.push_back(' ');
-            out += t.text;
-            newline();
-            prev = t.kind;
-            continue;
-        }
-        if (t.kind == TokenKind::CommentBlock) {
-            if (atLineStart) emitIndent();
-            else if (!out.empty() && out.back() != ' ') out.push_back(' ');
-            out += t.text;
+            for (size_t j = 0; j < t.text.size(); ++j) {
+                if (t.text[j] == '\r') {
+                    if (j + 1 < t.text.size() && t.text[j + 1] == '\n') ++j;
+                    trimTrailingSpaces();
+                    out.push_back('\n');
+                } else {
+                    if (t.text[j] == '\n') trimTrailingSpaces();
+                    out.push_back(t.text[j]);
+                }
+            }
             newline();
             prev = t.kind;
             continue;
@@ -77,14 +89,15 @@ FormatResult formatSource(const std::string &source) {
             indent = std::max(0, indent-1);
             trimTrailingSpaces();
             if (!atLineStart) { /* keep on same line only if empty block handled */ newline(); }
-            emitIndent(); out.push_back('}'); atLineStart=false; needSpace=false;
+            emitIndent(); out.push_back('}'); atLineStart=false;
             prev = t.kind;
-            // check for elif/else
-            if (i+1 < tokens.size() && (tokens[i+1].kind == TokenKind::KwElif || tokens[i+1].kind == TokenKind::KwElse)) {
-                out.push_back(' ');
-                // let next iteration print elif/else
-                needSpace=false; atLineStart=false;
-            } else {
+            // Keep delimiters attached to a closing brace.
+            auto next = tokens[i+1].kind;
+            if (next == TokenKind::KwElif || next == TokenKind::KwElse) {
+                space();
+            } else if (next != TokenKind::Semicolon && next != TokenKind::Comma &&
+                       next != TokenKind::RParen && next != TokenKind::RBracket &&
+                       next != TokenKind::Dot && !isBinaryOp(next)) {
                 newline();
             }
             continue;
@@ -92,15 +105,15 @@ FormatResult formatSource(const std::string &source) {
 
         if (t.kind == TokenKind::KwElif || t.kind == TokenKind::KwElse) {
             // if previous wasn't a '}' we just emit normally
-            if (prev != TokenKind::RBrace) {
+            if (prev != TokenKind::RBrace || atLineStart) {
                 if (atLineStart) emitIndent();
                 else space();
                 out += t.text;
-                atLineStart=false; needSpace=true; prev=t.kind;
+                atLineStart=false; prev=t.kind;
             } else {
                 // already placed after '} '
                 out += t.text;
-                atLineStart=false; needSpace=true; prev=t.kind;
+                atLineStart=false; prev=t.kind;
             }
             continue;
         }
@@ -129,7 +142,7 @@ FormatResult formatSource(const std::string &source) {
             trimTrailingSpaces();
             out.push_back(',');
             out.push_back(' ');
-            atLineStart=false; needSpace=false; prev=t.kind;
+            atLineStart=false; prev=t.kind;
             continue;
         }
 
@@ -137,59 +150,55 @@ FormatResult formatSource(const std::string &source) {
             trimTrailingSpaces();
             out.push_back(':');
             out.push_back(' ');
-            atLineStart=false; needSpace=false; prev=t.kind;
+            atLineStart=false; prev=t.kind;
             continue;
         }
 
         if (t.kind == TokenKind::Dot) {
             trimTrailingSpaces();
             out.push_back('.');
-            atLineStart=false; needSpace=false; prev=t.kind;
+            atLineStart=false; prev=t.kind;
             continue;
         }
 
         if (t.kind == TokenKind::LParen || t.kind == TokenKind::LBracket) {
             if (atLineStart) emitIndent();
-            // no space before ( for calls/index, but space for control keywords handled by needSpace
-            if (t.kind == TokenKind::LParen) {
-                // space if prev was a keyword like if/while/for or return? no - keep compact: if (cond) but we follow examples: `if Age >= 18 {` (no paren)
-                // for calls, no space.
-            }
-            if (t.kind == TokenKind::LBracket) {
-                // space before [ only in some cases; keep simple
-            }
-            // avoid extra space before ( in calls
-            if (t.kind == TokenKind::LParen && !atLineStart && !out.empty() && out.back()==' ') {
-                // keep space if previous was a control keyword not used in Velo (none use parens) so remove
-                // but don't remove if it's like `return (` unlikely
-            }
+            else if (prev == TokenKind::KwIf || prev == TokenKind::KwElif ||
+                     prev == TokenKind::KwWhile || prev == TokenKind::KwReturn ||
+                     prev == TokenKind::KwIn || prev == TokenKind::KwNot ||
+                     (manifest && prev == TokenKind::Identifier && t.kind == TokenKind::LBracket)) space();
             out.push_back(t.kind==TokenKind::LParen?'(':'[');
-            atLineStart=false; needSpace=false; prev=t.kind;
+            atLineStart=false; prev=t.kind;
             continue;
         }
 
         if (t.kind == TokenKind::RParen || t.kind == TokenKind::RBracket) {
             trimTrailingSpaces();
             out.push_back(t.kind==TokenKind::RParen?')':']');
-            atLineStart=false; needSpace=false; prev=t.kind;
+            atLineStart=false; prev=t.kind;
             continue;
         }
 
         if (isBinaryOp(t.kind)) {
             // unary minus: if prev is start or another op or lparen/lbracket/comma/eq etc.
-            bool unaryMinus = (t.kind == TokenKind::Minus) && (prev==TokenKind::End || prev==TokenKind::LParen || prev==TokenKind::LBracket || prev==TokenKind::Comma || prev==TokenKind::Eq || prev==TokenKind::EqEq || prev==TokenKind::BangEq || prev==TokenKind::Lt || prev==TokenKind::LtEq || prev==TokenKind::Gt || prev==TokenKind::GtEq || prev==TokenKind::Plus || prev==TokenKind::Minus || prev==TokenKind::Star || prev==TokenKind::Slash || prev==TokenKind::Percent || prev==TokenKind::PlusEq || prev==TokenKind::MinusEq || prev==TokenKind::StarEq || prev==TokenKind::SlashEq || prev==TokenKind::PercentEq || prev==TokenKind::KwReturn || prev==TokenKind::KwAnd || prev==TokenKind::KwOr || prev==TokenKind::KwNot || prev==TokenKind::Colon);
+            bool unaryMinus = t.kind == TokenKind::Minus &&
+                (atLineStart || isBinaryOp(prev) || prev == TokenKind::LParen ||
+                 prev == TokenKind::LBracket || prev == TokenKind::Comma ||
+                 prev == TokenKind::KwReturn || prev == TokenKind::KwNot ||
+                 prev == TokenKind::KwIf || prev == TokenKind::KwElif ||
+                 prev == TokenKind::KwWhile || prev == TokenKind::KwIn || prev == TokenKind::Colon);
             if (unaryMinus) {
                 if (atLineStart) emitIndent();
-                else if (needSpace) space();
+                else if (!followsUnaryMinus) space();
                 out += t.text;
-                atLineStart=false; needSpace=false; prev=t.kind;
+                atLineStart=false; afterUnaryMinus=true; prev=t.kind;
                 continue;
             }
             trimTrailingSpaces();
             if (!out.empty() && out.back()!=' ' && out.back()!='\n') out.push_back(' ');
             out += t.text;
             out.push_back(' ');
-            atLineStart=false; needSpace=false; prev=t.kind;
+            atLineStart=false; prev=t.kind;
             continue;
         }
 
@@ -197,9 +206,9 @@ FormatResult formatSource(const std::string &source) {
         if (atLineStart) emitIndent();
         else {
             // decide spacing
-            bool noSpaceBefore = (prev==TokenKind::LParen || prev==TokenKind::LBracket || prev==TokenKind::Dot || prev==TokenKind::KwNot || prev==TokenKind::End);
-            bool noSpaceAfterPrev = (prev==TokenKind::Dot);
-            if (!noSpaceBefore && !noSpaceAfterPrev) {
+            bool noSpaceBefore = followsUnaryMinus || prev == TokenKind::LParen ||
+                                 prev == TokenKind::LBracket || prev == TokenKind::Dot;
+            if (!noSpaceBefore) {
                 if (!out.empty() && out.back()!=' ' && out.back()!='\n' && out.back()!='(' && out.back()!='[') out.push_back(' ');
             }
         }
@@ -213,7 +222,6 @@ FormatResult formatSource(const std::string &source) {
             out += t.text;
         }
         atLineStart=false;
-        needSpace=true;
         prev = t.kind;
     }
 
