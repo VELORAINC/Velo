@@ -338,68 +338,51 @@ void Sema::registerSignatures(const SourceFile &sf) {
     }
 }
 
-void Sema::check(const SourceFile &sf) {
+void Sema::prepareFile(const SourceFile &sf, bool reportImports) {
     currentFile_ = &sf;
     currentModule_ = sf.moduleId();
     importedModules_.clear();
+    typeBindings_.clear();
     scopes_.clear();
-    structs_.clear();
+    structs_ = moduleAllStructs[currentModule_];
     enums_ = moduleEnums_[currentModule_];
     pushScope(); // module scope
 
-    // preload struct definitions from other files of the same module
-    {
-        auto ms = moduleAllStructs.find(currentModule_);
-        if (ms != moduleAllStructs.end()) {
-            for (auto &kv : ms->second) {
-                if (kv.second.loc.file != sf.path) structs_[kv.first] = kv.second;
-            }
+    auto addModuleSym = [&](const std::string &name, const SourceLocation &loc) {
+        if (reportImports && modules.at(currentModule_).members.contains(name)) {
+            diags_.error("E0300", "Import '" + name + "' conflicts with a module declaration", loc);
         }
-    }
-
-    // collect struct defs in this file
-    for (auto &sd : sf.structs) {
-        if (structs_.count(sd.name)) {
-            diags_.error("E0302", "Duplicate struct '" + sd.name + "'", sd.loc);
-        }
-        structs_[sd.name] = sd;
-        Symbol s; s.name = sd.name; s.isType = true; s.type = builtin(sd.name); s.module = currentModule_; s.isExport = sd.isExport; s.file = sf.path;
-        declare(s, sd.loc);
-    }
-
-    auto addModuleSym = [&](const std::string &name){
-        if (lookupLocal(name)) return;
         Symbol s; s.name = name; s.isModule = true; s.type = builtin("<module>");
-        declare(s, {});
+        scopes_.back().symbols.emplace(name, std::move(s));
     };
 
     // Handle imports
     std::set<std::string> seenImports;
     for (auto &imp : sf.imports) {
         if (seenImports.count(imp.name)) {
-            diags_.error("E0303", "Duplicate import '" + imp.name + "'", imp.loc);
+            if (reportImports) diags_.error("E0303", "Duplicate import '" + imp.name + "'", imp.loc);
             continue;
         }
         seenImports.insert(imp.name);
         if (imp.name == "PackageTool") {
-            diags_.error("E0334", "'PackageTool' can only be imported in Package.vl", imp.loc);
+            if (reportImports) diags_.error("E0334", "'PackageTool' can only be imported in Package.vl", imp.loc);
             continue;
         }
         importedModules_.insert(imp.name);
         if (isBuiltinModuleName(imp.name)) {
-            addModuleSym(imp.name);
+            addModuleSym(imp.name, imp.loc);
             continue;
         }
         const auto &target = sf.importId(imp.name);
         auto it = modules.find(target);
         if (it == modules.end()) {
-            diags_.error("E0333", "Module '" + imp.name + "' not found", imp.loc);
+            if (reportImports) diags_.error("E0333", "Module '" + imp.name + "' not found", imp.loc);
             continue;
         }
-        addModuleSym(imp.name);
+        addModuleSym(imp.name, imp.loc);
         for (const auto &[name, enumeration] : moduleEnums_[target]) {
             if (enumeration->isExport && (structs_.contains(name) || !enums_.emplace(name, enumeration).second)) {
-                diags_.error("E0338", "Ambiguous enumeration type '" + name + "'", imp.loc);
+                if (reportImports) diags_.error("E0338", "Ambiguous enumeration type '" + name + "'", imp.loc);
             }
         }
         // make exported struct types available for annotations and initializers
@@ -407,7 +390,7 @@ void Sema::check(const SourceFile &sf) {
         if (ms != moduleStructs.end()) {
             for (auto &kv : ms->second) {
                 if (structs_.count(kv.first) || enums_.contains(kv.first)) {
-                    diags_.error("E0338", "Ambiguous struct type '" + kv.first + "' from multiple modules", imp.loc);
+                    if (reportImports) diags_.error("E0338", "Ambiguous struct type '" + kv.first + "' from multiple modules", imp.loc);
                 } else {
                     structs_[kv.first] = kv.second;
                 }
@@ -415,37 +398,22 @@ void Sema::check(const SourceFile &sf) {
         }
     }
 
-    // preload declarations from other files of the same module
-    auto selfIt = modules.find(currentModule_);
-    if (selfIt != modules.end()) {
-        for (auto &kv : selfIt->second.members) {
-            const Symbol &s = kv.second;
-            if (s.file == sf.path) continue;
-            if (!lookupLocal(s.name)) {
-                Symbol copy = s;
-                scopes_.back().symbols[copy.name] = copy;
-            }
-        }
+    // All declarations in the same module are visible regardless of file.
+    for (const auto &[name, symbol] : modules.at(currentModule_).members) {
+        scopes_.back().symbols.insert_or_assign(name, symbol);
     }
+}
 
-    // register top-level functions (forward declarations) before checking bindings/functions
+void Sema::check(const SourceFile &sf) {
+    prepareFile(sf, true);
     for (auto &fn : sf.functions) {
-        if (lookupLocal(fn.name)) {
-            diags_.error("E0300", "Redeclaration of '" + fn.name + "'", fn.loc);
-            continue;
-        }
-        Symbol s; s.name = fn.name; s.isFunc = true; s.isExport = fn.isExport; s.module = currentModule_; s.file = sf.path;
-        s.function = &fn;
+        const auto &symbol = modules.at(currentModule_).members.at(fn.name);
         typeBindings_ = declareTypeParameters(fn.typeParameters, fn.loc);
-        for (auto &p : fn.params) { validateType(p.type); s.paramTypes.push_back(resolveType(p.type)); }
-        if (fn.returnType) { validateType(*fn.returnType); s.returnType = resolveType(*fn.returnType); } else s.returnType = builtin("Void");
-        s.type = s.returnType;
-        declare(s, fn.loc);
-        modules.at(currentModule_).members[fn.name] = s;
-        if (fn.isExport) modules.at(currentModule_).exports[fn.name] = s;
+        for (const auto &parameter : fn.params) validateType(parameter.type);
+        if (fn.returnType) validateType(*fn.returnType);
         if (sf.isPublicLibraryModule && fn.isExport) {
-            for (size_t i = 0; i < s.paramTypes.size(); ++i) checkPublicType(s.paramTypes[i], fn.params[i].type.loc);
-            if (fn.returnType) checkPublicType(s.returnType, fn.returnType->loc);
+            for (size_t i = 0; i < symbol.paramTypes.size(); ++i) checkPublicType(symbol.paramTypes[i], fn.params[i].type.loc);
+            if (fn.returnType) checkPublicType(symbol.returnType, fn.returnType->loc);
         }
         typeBindings_.clear();
     }
@@ -467,9 +435,6 @@ void Sema::check(const SourceFile &sf) {
             }
         }
     }
-
-    // top-level bindings
-    for (auto &b : sf.bindings) checkBinding(b, true);
 
     // check functions
     for (auto &fn : sf.functions) {
@@ -586,7 +551,8 @@ std::optional<TypeRef> Sema::checkMethodCall(ExprCall &call, ExprMember &member,
     return result;
 }
 
-void Sema::checkBinding(const BindingStmt &b, bool topLevel) {
+void Sema::checkGlobal(const SourceFile &file, const BindingStmt &b) {
+    prepareFile(file, false);
     TypeRef initT = inferExpr(*b.init);
     TypeRef declT = initT;
     if (b.type) {
@@ -610,30 +576,18 @@ void Sema::checkBinding(const BindingStmt &b, bool topLevel) {
         }
         declT = initT;
     }
-    Symbol s; s.name = b.name; s.type = declT; s.isConst = b.isConst; s.module = currentModule_; s.isExport = b.isExport;
-    s.file = currentFile_->path;
-    if (topLevel) {
-        // already in module scope; declare if not exists
-        if (lookupLocal(b.name) && lookupLocal(b.name)->isFunc) {
-            // function with same name exists - redecl
-            diags_.error("E0300", "Redeclaration of '" + b.name + "'", b.init->loc);
-        } else {
-            // replace placeholder? just declare
-            // but we didn't predeclare bindings; declare now
-            // avoid dup
-            if (lookupLocal(b.name)) diags_.error("E0300", "Redeclaration of '" + b.name + "'", b.init->loc);
-            else {
-                scopes_.back().symbols[b.name] = s;
-                modules.at(currentModule_).members[b.name] = s;
-                if (b.isExport) modules.at(currentModule_).exports[b.name] = s;
-            }
-        }
-        if (currentFile_->isPublicLibraryModule && b.isExport) {
-            checkPublicType(declT, b.type ? b.type->loc : b.loc);
-        }
-    } else {
-        declare(s, b.init->loc);
+    auto &module = modules.at(currentModule_);
+    auto &symbol = module.members.at(b.name);
+    if (declT.name == "Void") {
+        diags_.error("E0341", "Global initializer must produce a value", b.init->loc);
     }
+    symbol.type = declT;
+    b.checkedType = declT;
+    if (b.isExport) module.exports.at(b.name) = symbol;
+    if (file.isPublicLibraryModule && b.isExport) {
+        checkPublicType(declT, b.type ? b.type->loc : b.loc);
+    }
+    popScope();
 }
 
 static bool blockAlwaysReturns(const Block &bl);

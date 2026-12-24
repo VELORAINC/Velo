@@ -18,7 +18,7 @@ namespace velo {
 namespace {
 
 constexpr char magic[] = "VELOMOD\n";
-constexpr size_t formatVersion = 3; // package-scoped native names for internal modules
+constexpr size_t formatVersion = 4; // guarded native initialization of individual global bindings
 constexpr size_t maxItems = 1'000'000;
 constexpr size_t maxString = 16'000'000;
 

@@ -6,7 +6,7 @@
 
 namespace velo {
 
-inline constexpr char compilerVersion[] = "0.3";
+inline constexpr char compilerVersion[] = "0.3.1";
 inline constexpr char nativeTarget[] = "x86_64-pc-linux-gnu";
 
 class LibraryDirectoryLock {

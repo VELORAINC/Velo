@@ -138,6 +138,11 @@ void velo_panic(const char *msg) {
 void velo_panic_at(const char *msg, const char *file, int64_t line, int64_t col) {
     fatal_at("E1005", msg ? msg : "runtime panic", file, line, col);
 }
+void velo_panic_initializer_at(const char *binding, const char *file, int64_t line, int64_t col) {
+    char message[256];
+    snprintf(message, sizeof(message), "Cyclic or premature access to global initializer '%s'", binding);
+    fatal_at("E1010", message, file, line, col);
+}
 void velo_panic_index_at(int64_t index, int64_t len, const char *file, int64_t line, int64_t col) {
     char buf[128];
     snprintf(buf, sizeof(buf), "list index out of range: index %lld, length %lld", (long long)index, (long long)len);

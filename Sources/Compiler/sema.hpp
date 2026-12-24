@@ -46,6 +46,7 @@ public:
     void check(const SourceFile &sf);
     void registerModule(const SourceFile &sf);
     void registerSignatures(const SourceFile &sf);
+    void checkGlobal(const SourceFile &file, const BindingStmt &binding);
     // for codegen queries
     std::map<std::string, ModuleInfo> modules;
     std::map<std::string, std::map<std::string, StructDecl>> moduleStructs;
@@ -82,7 +83,7 @@ private:
     void checkBlock(Block &b);
     void checkFunction(const FunctionDecl &fn);
     void checkStruct(const StructDecl &sd);
-    void checkBinding(const BindingStmt &b, bool topLevel);
+    void prepareFile(const SourceFile &file, bool reportImports);
     void checkMatch(MatchStmt &statement, const SourceLocation &loc);
     bool checkMatchPattern(MatchPattern &pattern, const TypeRef &type);
     std::vector<std::vector<TypeRef>> patternConstructors(const TypeRef &type);

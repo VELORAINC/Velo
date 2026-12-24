@@ -44,7 +44,7 @@ private:
     std::map<const StructDecl*, std::string> structModule_;  // decl -> module
     std::map<std::string, std::map<std::string, const FunctionDecl*>> moduleFuncs_;
     std::map<std::string, std::map<std::string, const StructDecl*>> moduleStructs_;
-    struct GlobalInfo { std::string symbol; TypeRef type; bool isConst=false; bool isExport=false; };
+    struct GlobalInfo { std::string symbol; std::string initializer; TypeRef type; };
     std::map<std::string, std::map<std::string, GlobalInfo>> moduleGlobals_;
     std::map<std::string, std::vector<const SourceFile*>> moduleFiles_;
     std::vector<std::string> moduleOrder_;
@@ -93,9 +93,11 @@ private:
     void emitSpecializations();
     void emitTestFunction(const TestDecl &td, const SourceFile &sf, int idx, const std::string &sym);
     void emitGlobalInitializers();
+    void emitGlobalInitializer(const SourceFile &file, const BindingStmt &binding, const GlobalInfo &global);
     void emitMain();
 
     struct RVal { std::string val; TypeRef type; };
+    RVal emitGlobalLoad(const GlobalInfo &global);
     RVal emitExpr(const Expr &e);
     RVal emitCall(const ExprCall &c, const SourceLocation &loc);
     RVal emitBinary(const ExprBinary &b, const SourceLocation &loc);

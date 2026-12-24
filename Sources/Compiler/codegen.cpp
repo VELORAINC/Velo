@@ -1,4 +1,5 @@
 #include "Compiler/codegen.hpp"
+#include "Compiler/global_init.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -257,6 +258,7 @@ void Codegen::emitRuntimeDecls() {
     out_ << "declare %VeloResult* @velo_math_sqrt(double)\n";
     out_ << "declare void @velo_panic(i8*)\n";
     out_ << "declare void @velo_panic_at(i8*, i8*, i64, i64)\n";
+    out_ << "declare void @velo_panic_initializer_at(i8*, i8*, i64, i64)\n";
     out_ << "declare void @velo_panic_index(i64, i64)\n";
     out_ << "declare void @velo_panic_index_at(i64, i64, i8*, i64, i64)\n";
     out_ << "declare void @velo_panic_divzero()\n";
@@ -785,10 +787,7 @@ Codegen::RVal Codegen::emitExpr(const Expr &e) {
             } else {
                 auto mit = moduleGlobals_.find(currentModule_);
                 if (mit != moduleGlobals_.end() && mit->second.count(nm)) {
-                    auto &gi = mit->second[nm];
-                    std::string val = newTmp();
-                    out_ << "  " << val << " = load " << llvmType(gi.type) << ", " << llvmType(gi.type) << "* " << gi.symbol << "\n";
-                    v = {val, gi.type};
+                    v = emitGlobalLoad(mit->second.at(nm));
                 } else {
                     v = {makeFromCStr(""), TypeRef{"String", {}}};
                 }
@@ -836,11 +835,7 @@ Codegen::RVal Codegen::emitExpr(const Expr &e) {
         auto mit = moduleGlobals_.find(currentModule_);
         if (mit != moduleGlobals_.end()) {
             auto it = mit->second.find(nm->name);
-            if (it != mit->second.end()) {
-                std::string v = newTmp();
-                out_ << "  " << v << " = load " << llvmType(it->second.type) << ", " << llvmType(it->second.type) << "* " << it->second.symbol << "\n";
-                return {v, it->second.type};
-            }
+            if (it != mit->second.end()) return emitGlobalLoad(it->second);
         }
         diags_.error("E1000", "Unknown name in codegen: " + nm->name, e.loc);
         return {"0", TypeRef{"Int", {}}};
@@ -883,11 +878,7 @@ Codegen::RVal Codegen::emitExpr(const Expr &e) {
             auto mit = moduleGlobals_.find(currentFile_->importId(mn->name));
             if (mit != moduleGlobals_.end()) {
                 auto it = mit->second.find(mem->member);
-                if (it != mit->second.end()) {
-                    std::string v = newTmp();
-                    out_ << "  " << v << " = load " << llvmType(it->second.type) << ", " << llvmType(it->second.type) << "* " << it->second.symbol << "\n";
-                    return {v, it->second.type};
-                }
+                if (it != mit->second.end()) return emitGlobalLoad(it->second);
             }
         }
         RVal obj = emitExpr(*mem->object);
@@ -1345,6 +1336,14 @@ void Codegen::emitAssignment(const Expr &lhs, const std::string &op, const Expr 
         result = emitClone(result, targetT);
         return result;
     };
+    auto storeGlobal = [&](const GlobalInfo &global) {
+        std::string current;
+        if (op == "=") out_ << "  call void @" << global.initializer << "()\n";
+        else current = emitGlobalLoad(global).val;
+        auto value = computeValue(global.type, current);
+        const auto type = llvmType(global.type);
+        out_ << "  store " << type << " " << value.val << ", " << type << "* " << global.symbol << "\n";
+    };
     if (auto *nm = std::get_if<ExprName>(&lhs.node)) {
         VarInfo *vi = lookupVar(nm->name);
         if (vi) {
@@ -1363,15 +1362,7 @@ void Codegen::emitAssignment(const Expr &lhs, const std::string &op, const Expr 
         // module global assignment
         auto mit = moduleGlobals_.find(currentModule_);
         if (mit != moduleGlobals_.end() && mit->second.count(nm->name)) {
-            auto &gi = mit->second[nm->name];
-            std::string val;
-            if (op == "=") val = computeValue(gi.type, "").val;
-            else {
-                std::string cur = newTmp();
-                out_ << "  " << cur << " = load " << llvmType(gi.type) << ", " << llvmType(gi.type) << "* " << gi.symbol << "\n";
-                val = computeValue(gi.type, cur).val;
-            }
-            out_ << "  store " << llvmType(gi.type) << " " << val << ", " << llvmType(gi.type) << "* " << gi.symbol << "\n";
+            storeGlobal(mit->second.at(nm->name));
         }
         return;
     }
@@ -1379,15 +1370,7 @@ void Codegen::emitAssignment(const Expr &lhs, const std::string &op, const Expr 
         if (auto *mn = std::get_if<ExprName>(&mem->object->node); mn && !lookupVar(mn->name)) {
             auto mit = moduleGlobals_.find(currentFile_->importId(mn->name));
             if (mit != moduleGlobals_.end() && mit->second.count(mem->member)) {
-                auto &gi = mit->second[mem->member];
-                std::string val;
-                if (op == "=") val = computeValue(gi.type, "").val;
-                else {
-                    std::string cur = newTmp();
-                    out_ << "  " << cur << " = load " << llvmType(gi.type) << ", " << llvmType(gi.type) << "* " << gi.symbol << "\n";
-                    val = computeValue(gi.type, cur).val;
-                }
-                out_ << "  store " << llvmType(gi.type) << " " << val << ", " << llvmType(gi.type) << "* " << gi.symbol << "\n";
+                storeGlobal(mit->second.at(mem->member));
                 return;
             }
         }
@@ -1821,6 +1804,39 @@ void Codegen::emitTestFunction(const TestDecl &td, const SourceFile &sf, int idx
     popScope();
 }
 
+Codegen::RVal Codegen::emitGlobalLoad(const GlobalInfo &global) {
+    out_ << "  call void @" << global.initializer << "()\n";
+    const auto type = llvmType(global.type);
+    auto result = newTmp();
+    out_ << "  " << result << " = load " << type << ", " << type << "* " << global.symbol << "\n";
+    return {result, global.type};
+}
+
+void Codegen::emitGlobalInitializer(const SourceFile &file, const BindingStmt &binding, const GlobalInfo &global) {
+    currentModule_ = file.moduleId();
+    currentFile_ = &file;
+    scopes_.clear();
+    const std::string state = "@" + global.initializer + "$state";
+    out_ << state << " = internal global i8 0\n";
+    out_ << "define void @" << global.initializer << "() {\nentry:\n";
+    const auto loaded = newTmp();
+    out_ << "  " << loaded << " = load i8, i8* " << state << "\n";
+    out_ << "  switch i8 " << loaded << ", label %done [ i8 0, label %start i8 1, label %cycle ]\n";
+    out_ << "cycle:\n";
+    const auto name = emitCStr(file.moduleName + "." + binding.name);
+    const auto path = emitCStr(binding.loc.file);
+    out_ << "  call void @velo_panic_initializer_at(i8* " << name << ", i8* " << path
+         << ", i64 " << binding.loc.line << ", i64 " << binding.loc.column << ")\n  unreachable\n";
+    out_ << "start:\n  store i8 1, i8* " << state << "\n";
+    expectedType_ = global.type;
+    hasExpected_ = binding.type.has_value();
+    auto value = emitClone(emitExpr(*binding.init), global.type);
+    hasExpected_ = false;
+    const auto type = llvmType(global.type);
+    out_ << "  store " << type << " " << value.val << ", " << type << "* " << global.symbol << "\n";
+    out_ << "  store i8 2, i8* " << state << "\n  br label %done\ndone:\n  ret void\n}\n";
+}
+
 void Codegen::emitGlobalInitializers() {
     for (auto &mod : moduleOrder_) {
         std::string sym = "init$" + sanitizeSym(mod);
@@ -1829,38 +1845,16 @@ void Codegen::emitGlobalInitializers() {
             out_ << "declare void @" << sym << "()\n";
             continue;
         }
-        out_ << "@init.done$" << sanitizeSym(mod) << " = internal global i1 false\n";
-        out_ << "define void @" << sym << "() {\nentry:\n";
-        std::string done = newTmp();
-        out_ << "  " << done << " = load i1, i1* @init.done$" << sanitizeSym(mod) << "\n";
-        std::string skipBB = newLabel("init.skip."), doBB = newLabel("init.do.");
-        out_ << "  br i1 " << done << ", label %" << skipBB << ", label %" << doBB << "\n";
-        out_ << doBB << ":\n";
-        out_ << "  store i1 true, i1* @init.done$" << sanitizeSym(mod) << "\n";
-        auto fit = moduleFiles_.find(mod);
-        if (fit != moduleFiles_.end()) {
-            for (const SourceFile *sf : fit->second) {
-                for (auto &b : sf->bindings) {
-                    currentModule_ = mod;
-                    currentFile_ = sf;
-                    scopes_.clear();
-                    pushScope();
-                    bool prevHas = hasExpected_; TypeRef prevExp = expectedType_;
-                    bool hasDecl = b.type.has_value();
-                    if (hasDecl) { hasExpected_ = true; expectedType_ = resolveTypeNode(*b.type); }
-                    else hasExpected_ = false;
-                    RVal v = emitExpr(*b.init);
-                    hasExpected_ = prevHas; expectedType_ = prevExp;
-                    TypeRef t = hasDecl ? resolveTypeNode(*b.type) : v.type;
-                    v = emitClone(v, t);
-                    std::string gname = globalSymbol(mod, b.name);
-                    out_ << "  store " << llvmType(t) << " " << v.val << ", " << llvmType(t) << "* " << gname << "\n";
-                    popScope();
-                }
-            }
+        const auto order = orderGlobalInitializers(module, diags_);
+        for (const auto &initializer : order) {
+            emitGlobalInitializer(*initializer.file, *initializer.binding,
+                                  moduleGlobals_.at(mod).at(initializer.binding->name));
         }
-        out_ << "  br label %" << skipBB << "\n";
-        out_ << skipBB << ":\n  ret void\n}\n\n";
+        out_ << "define void @" << sym << "() {\nentry:\n";
+        for (const auto &initializer : order) {
+            out_ << "  call void @" << moduleGlobals_.at(mod).at(initializer.binding->name).initializer << "()\n";
+        }
+        out_ << "  ret void\n}\n\n";
     }
 }
 
@@ -2021,12 +2015,10 @@ std::string Codegen::emitLLVM() {
             currentModule_ = mod;
             currentFile_ = sf;
             for (auto &b : sf->bindings) {
-                TypeRef t = b.type ? resolveTypeNode(*b.type) : inferType(*b.init);
                 GlobalInfo gi;
                 gi.symbol = globalSymbol(mod, b.name);
-                gi.type = t;
-                gi.isConst = b.isConst;
-                gi.isExport = b.isExport;
+                gi.initializer = "init$" + sanitizeSym(mod) + "$" + sanitizeSym(b.name);
+                gi.type = b.checkedType.value();
                 moduleGlobals_[mod][b.name] = gi;
             }
         }
@@ -2063,6 +2055,7 @@ std::string Codegen::emitLLVM() {
             auto &gi = moduleGlobals_[sf->moduleId()][b.name];
             if (externalFile(*sf)) {
                 out_ << gi.symbol << " = external global " << llvmType(gi.type) << "\n";
+                out_ << "declare void @" << gi.initializer << "()\n";
                 continue;
             }
             std::string zero = "zeroinitializer";

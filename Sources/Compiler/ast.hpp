@@ -96,6 +96,7 @@ struct BindingStmt {
     std::optional<TypeNode> type;
     ExprPtr init;
     SourceLocation loc;
+    mutable std::optional<TypeRef> checkedType{};
 };
 
 struct ReturnStmt { std::optional<ExprPtr> value; };

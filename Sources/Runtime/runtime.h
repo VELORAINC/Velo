@@ -143,6 +143,7 @@ VeloResult* velo_math_sqrt(double v);
 /* runtime errors */
 void velo_panic(const char *msg);
 void velo_panic_at(const char *msg, const char *file, int64_t line, int64_t col);
+void velo_panic_initializer_at(const char *binding, const char *file, int64_t line, int64_t col);
 void velo_panic_index(int64_t index, int64_t len);
 void velo_panic_index_at(int64_t index, int64_t len, const char *file, int64_t line, int64_t col);
 void velo_panic_divzero(void);

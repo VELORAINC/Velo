@@ -2,6 +2,7 @@
 #include "Compiler/parser.hpp"
 #include "Compiler/sema.hpp"
 #include "Compiler/codegen.hpp"
+#include "Compiler/global_init.hpp"
 #include "Compiler/diagnostic.hpp"
 #include "PackageTool/manifest.hpp"
 #include "PackageTool/resolver.hpp"
@@ -204,7 +205,16 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
     for (const auto *sf : *order) sema.registerModule(*sf);
     if (diags.hasErrors()) return false;
     for (const auto *sf : *order) sema.registerSignatures(*sf);
-    for (const auto *sf : *order) sema.check(*sf);
+    for (size_t first = 0; first < order->size();) {
+        std::vector<const SourceFile *> files;
+        const auto &module = (*order)[first]->moduleId();
+        do { files.push_back((*order)[first++]); }
+        while (first < order->size() && (*order)[first]->moduleId() == module);
+        for (const auto &initializer : orderGlobalInitializers(files, diags)) {
+            sema.checkGlobal(*initializer.file, *initializer.binding);
+        }
+        for (const auto *file : files) sema.check(*file);
+    }
 
     if (m.type == "Console") {
         fs::path entryPath = projectDir / m.entryPoint;
