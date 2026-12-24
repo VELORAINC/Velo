@@ -4,6 +4,24 @@
 > This is in reverse chronological order, so newer entries are added to the top.
 > Entries are written only when a major, minor, or patch version is closed.
 
+## Velo 0.3
+
+- Added
+  - Recursive source discovery and deterministic dependency ordering for projects with multiple modules.
+  - Per-file imports, package-scoped library internals, and validation of types exposed in public library interfaces.
+  - C01–C10 acceptance coverage with the complete 0.1 and 0.2 regression matrices.
+
+- Changed
+  - Test modules and development dependencies are isolated from production, including when the configured test directory is under `Sources/`.
+  - Native module format 3 separates internal library symbols by package.
+
+- Fixed
+  - Report missing imports, the complete chain of a module cycle, and both candidates in a module name conflict.
+  - `Run` returns status 2 for library projects and does not execute a previous build after an error.
+
+- Removed
+  - `Component` as a reserved Velo project type; it belongs to Kodiak.
+
 ## Velo 0.2.1
 
 - Added
