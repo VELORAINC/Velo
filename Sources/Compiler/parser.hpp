@@ -1,0 +1,65 @@
+#pragma once
+#include "Compiler/ast.hpp"
+#include "Compiler/lexer.hpp"
+#include <vector>
+
+namespace velo {
+
+class Parser {
+public:
+    Parser(std::vector<Token> tokens, DiagnosticEngine &diags, std::string file);
+    SourceFile parseSourceFile();
+
+private:
+    const Token &peek(size_t offset = 0) const;
+    const Token &prev() const;
+    bool at(TokenKind k) const;
+    bool check(TokenKind k, size_t offset = 0) const;
+    const Token &advance();
+    bool match(TokenKind k);
+    bool expect(TokenKind k, const std::string &msg);
+    void synchronizeTop();
+    void synchronizeStmt();
+
+    TypeNode parseType();
+    BlockPtr parseBlock();
+    std::vector<Param> parseParams();
+    FunctionDecl parseFunction(bool isExport);
+    StructDecl parseStruct(bool isExport);
+    BindingStmt parseBinding();
+    TestDecl parseTest();
+
+    StmtPtr parseStatement();
+    StmtPtr parseIf();
+    StmtPtr parseWhile();
+    StmtPtr parseFor();
+    StmtPtr parseReturn();
+    StmtPtr parseBindingStmt();
+    StmtPtr parseExprOrAssignStmt();
+
+    Pattern parsePattern();
+
+    ExprPtr parseExpression();
+    ExprPtr parseOr();
+    ExprPtr parseAnd();
+    ExprPtr parseEquality();
+    ExprPtr parseCompare();
+    ExprPtr parseAdd();
+    ExprPtr parseMultiply();
+    ExprPtr parseUnary();
+    ExprPtr parsePostfix();
+    ExprPtr parsePrimary();
+    ExprPtr parseCollectionOrList();
+    ExprPtr parseStructInitOrName(std::string name, SourceLocation loc);
+    std::vector<ExprPtr> parseArguments();
+
+    // disambiguation helpers
+    bool looksLikeStructInit() const;
+
+    std::vector<Token> tokens_;
+    size_t pos_ = 0;
+    DiagnosticEngine &diags_;
+    std::string file_;
+};
+
+} // namespace velo

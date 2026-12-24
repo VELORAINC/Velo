@@ -1,0 +1,655 @@
+#include "Compiler/parser.hpp"
+#include <sstream>
+
+namespace velo {
+
+Parser::Parser(std::vector<Token> tokens, DiagnosticEngine &diags, std::string file)
+    : tokens_(std::move(tokens)), diags_(diags), file_(std::move(file)) {}
+
+const Token &Parser::peek(size_t offset) const {
+    size_t i = pos_ + offset;
+    if (i >= tokens_.size()) return tokens_.back();
+    return tokens_[i];
+}
+const Token &Parser::prev() const { return tokens_[pos_ - 1]; }
+bool Parser::at(TokenKind k) const { return peek().kind == k; }
+bool Parser::check(TokenKind k, size_t offset) const { return peek(offset).kind == k; }
+const Token &Parser::advance() { if (!at(TokenKind::End)) pos_++; return prev(); }
+bool Parser::match(TokenKind k) { if (at(k)) { advance(); return true; } return false; }
+
+bool Parser::expect(TokenKind k, const std::string &msg) {
+    if (at(k)) { advance(); return true; }
+    diags_.error("E0100", msg + ", found '" + peek().text + "'", peek().loc,
+                 std::string("Expected ") + tokenKindName(k) + ".");
+    return false;
+}
+
+void Parser::synchronizeTop() {
+    while (!at(TokenKind::End)) {
+        if (peek().kind == TokenKind::Semicolon) { advance(); return; }
+        if (at(TokenKind::KwFn) || at(TokenKind::KwStruct) || at(TokenKind::KwImport) ||
+            at(TokenKind::KwExport) || at(TokenKind::KwTest) || at(TokenKind::KwVar) || at(TokenKind::KwConst) ||
+            at(TokenKind::KwModule)) return;
+        advance();
+    }
+}
+
+void Parser::synchronizeStmt() {
+    while (!at(TokenKind::End)) {
+        if (peek().kind == TokenKind::Semicolon) { advance(); return; }
+        switch (peek().kind) {
+            case TokenKind::KwIf: case TokenKind::KwWhile: case TokenKind::KwFor:
+            case TokenKind::KwReturn: case TokenKind::KwBreak: case TokenKind::KwContinue:
+            case TokenKind::KwVar: case TokenKind::KwConst: case TokenKind::RBrace:
+                return;
+            default: break;
+        }
+        advance();
+    }
+}
+
+SourceFile Parser::parseSourceFile() {
+    SourceFile sf;
+    sf.path = file_;
+    if (!expect(TokenKind::KwModule, "Expected 'module' declaration")) {
+        // try to continue
+    } else {
+        sf.moduleLoc = prev().loc;
+        if (expect(TokenKind::Identifier, "Expected module name")) {
+            sf.moduleName = prev().text;
+        }
+        expect(TokenKind::Semicolon, "Expected ';' after module declaration");
+    }
+    // imports
+    while (at(TokenKind::KwImport)) {
+        SourceLocation loc = peek().loc;
+        advance();
+        if (expect(TokenKind::Identifier, "Expected module name in import")) {
+            sf.imports.push_back({prev().text, loc});
+        }
+        expect(TokenKind::Semicolon, "Expected ';' after import");
+    }
+    // top-level decls
+    while (!at(TokenKind::End)) {
+        bool isExport = false;
+        SourceLocation loc = peek().loc;
+        if (at(TokenKind::KwExport)) { isExport = true; advance(); loc = prev().loc; }
+        if (at(TokenKind::KwFn)) {
+            sf.functions.push_back(parseFunction(isExport));
+        } else if (at(TokenKind::KwStruct)) {
+            sf.structs.push_back(parseStruct(isExport));
+        } else if (at(TokenKind::KwVar) || at(TokenKind::KwConst)) {
+            BindingStmt b = parseBinding();
+            b.isExport = isExport;
+            sf.bindings.push_back(std::move(b));
+        } else if (at(TokenKind::KwTest)) {
+            if (isExport) diags_.error("E0101", "'export' cannot be applied to tests", loc);
+            sf.tests.push_back(parseTest());
+        } else if (at(TokenKind::End)) {
+            break;
+        } else {
+            diags_.error("E0100", std::string("Unexpected token at top level: '") + peek().text + "'", peek().loc);
+            synchronizeTop();
+        }
+    }
+    return sf;
+}
+
+TypeNode Parser::parseType() {
+    TypeNode t;
+    t.loc = peek().loc;
+    if (!expect(TokenKind::Identifier, "Expected type name")) {
+        t.name = "<error>";
+        return t;
+    }
+    t.name = prev().text;
+    if (match(TokenKind::LBracket)) {
+        if (!at(TokenKind::RBracket)) {
+            t.args.push_back(parseType());
+            while (match(TokenKind::Comma)) {
+                t.args.push_back(parseType());
+            }
+        }
+        expect(TokenKind::RBracket, "Expected ']' after type arguments");
+    }
+    return t;
+}
+
+std::vector<Param> Parser::parseParams() {
+    std::vector<Param> params;
+    if (at(TokenKind::RParen)) return params;
+    do {
+        Param p;
+        p.loc = peek().loc;
+        if (!expect(TokenKind::Identifier, "Expected parameter name")) break;
+        p.name = prev().text;
+        expect(TokenKind::Colon, "Expected ':' after parameter name");
+        p.type = parseType();
+        params.push_back(std::move(p));
+    } while (match(TokenKind::Comma));
+    return params;
+}
+
+BlockPtr Parser::parseBlock() {
+    auto block = std::make_unique<Block>();
+    block->loc = peek().loc;
+    if (!expect(TokenKind::LBrace, "Expected '{'")) return block;
+    while (!at(TokenKind::RBrace) && !at(TokenKind::End)) {
+        auto st = parseStatement();
+        if (st) block->statements.push_back(std::move(st));
+        else synchronizeStmt();
+    }
+    expect(TokenKind::RBrace, "Expected '}'");
+    return block;
+}
+
+FunctionDecl Parser::parseFunction(bool isExport) {
+    FunctionDecl fn;
+    fn.isExport = isExport;
+    fn.loc = peek().loc;
+    expect(TokenKind::KwFn, "Expected 'fn'");
+    if (expect(TokenKind::Identifier, "Expected function name")) fn.name = prev().text;
+    expect(TokenKind::LParen, "Expected '('");
+    fn.params = parseParams();
+    expect(TokenKind::RParen, "Expected ')'");
+    if (match(TokenKind::Arrow)) {
+        fn.returnType = parseType();
+    }
+    fn.body = parseBlock();
+    return fn;
+}
+
+StructDecl Parser::parseStruct(bool isExport) {
+    StructDecl s;
+    s.isExport = isExport;
+    s.loc = peek().loc;
+    expect(TokenKind::KwStruct, "Expected 'struct'");
+    if (expect(TokenKind::Identifier, "Expected struct name")) s.name = prev().text;
+    expect(TokenKind::LBrace, "Expected '{'");
+    while (!at(TokenKind::RBrace) && !at(TokenKind::End)) {
+        FieldDecl f;
+        f.loc = peek().loc;
+        if (at(TokenKind::KwVar) || at(TokenKind::KwConst)) {
+            f.isConst = at(TokenKind::KwConst);
+            advance();
+        } else {
+            diags_.error("E0102", "Struct field must declare mutability with 'var' or 'const'", peek().loc);
+            // try to recover
+        }
+        if (expect(TokenKind::Identifier, "Expected field name")) f.name = prev().text;
+        expect(TokenKind::Colon, "Expected ':' after field name");
+        f.type = parseType();
+        expect(TokenKind::Semicolon, "Expected ';' after field");
+        s.fields.push_back(std::move(f));
+    }
+    expect(TokenKind::RBrace, "Expected '}'");
+    return s;
+}
+
+BindingStmt Parser::parseBinding() {
+    BindingStmt b;
+    b.loc = peek().loc;
+    b.isConst = at(TokenKind::KwConst);
+    advance(); // var/const
+    if (expect(TokenKind::Identifier, "Expected binding name")) b.name = prev().text;
+    if (match(TokenKind::Colon)) {
+        b.type = parseType();
+    }
+    expect(TokenKind::Eq, "Expected '=' in binding");
+    b.init = parseExpression();
+    expect(TokenKind::Semicolon, "Expected ';' after binding");
+    return b;
+}
+
+TestDecl Parser::parseTest() {
+    TestDecl t;
+    t.loc = peek().loc;
+    expect(TokenKind::KwTest, "Expected 'test'");
+    if (expect(TokenKind::StringLiteral, "Expected test name string")) {
+        t.name = prev().stringValue;
+    }
+    t.body = parseBlock();
+    return t;
+}
+
+StmtPtr Parser::parseStatement() {
+    if (at(TokenKind::KwVar) || at(TokenKind::KwConst)) return parseBindingStmt();
+    if (at(TokenKind::KwIf)) return parseIf();
+    if (at(TokenKind::KwWhile)) return parseWhile();
+    if (at(TokenKind::KwFor)) return parseFor();
+    if (at(TokenKind::KwReturn)) return parseReturn();
+    if (at(TokenKind::KwBreak)) {
+        auto s = std::make_unique<Stmt>(); s->loc = peek().loc; advance(); s->node = BreakStmt{}; expect(TokenKind::Semicolon, "Expected ';' after 'break'"); return s;
+    }
+    if (at(TokenKind::KwContinue)) {
+        auto s = std::make_unique<Stmt>(); s->loc = peek().loc; advance(); s->node = ContinueStmt{}; expect(TokenKind::Semicolon, "Expected ';' after 'continue'"); return s;
+    }
+    return parseExprOrAssignStmt();
+}
+
+StmtPtr Parser::parseBindingStmt() {
+    auto s = std::make_unique<Stmt>();
+    s->loc = peek().loc;
+    s->node = parseBinding();
+    return s;
+}
+
+StmtPtr Parser::parseIf() {
+    auto s = std::make_unique<Stmt>();
+    s->loc = peek().loc;
+    IfStmt ifs;
+    // if branch
+    expect(TokenKind::KwIf, "Expected 'if'");
+    IfBranch br;
+    br.block = nullptr;
+    if (at(TokenKind::KwLet)) {
+        br.isLet = true;
+        advance();
+        br.pattern = parsePattern();
+        expect(TokenKind::Eq, "Expected '=' in 'if let'");
+        br.condition = parseExpression();
+    } else {
+        br.condition = parseExpression();
+    }
+    br.block = parseBlock();
+    ifs.ifBranch = std::move(br);
+    while (at(TokenKind::KwElif)) {
+        advance();
+        IfBranch eb;
+        if (at(TokenKind::KwLet)) {
+            eb.isLet = true;
+            advance();
+            eb.pattern = parsePattern();
+            expect(TokenKind::Eq, "Expected '=' in 'elif let'");
+            eb.condition = parseExpression();
+        } else {
+            eb.condition = parseExpression();
+        }
+        eb.block = parseBlock();
+        ifs.elifs.push_back(std::move(eb));
+    }
+    if (match(TokenKind::KwElse)) {
+        ifs.elseBlock = parseBlock();
+    }
+    s->node = std::move(ifs);
+    return s;
+}
+
+StmtPtr Parser::parseWhile() {
+    auto s = std::make_unique<Stmt>();
+    s->loc = peek().loc;
+    expect(TokenKind::KwWhile, "Expected 'while'");
+    WhileStmt ws;
+    ws.condition = parseExpression();
+    ws.body = parseBlock();
+    s->node = std::move(ws);
+    return s;
+}
+
+StmtPtr Parser::parseFor() {
+    auto s = std::make_unique<Stmt>();
+    s->loc = peek().loc;
+    expect(TokenKind::KwFor, "Expected 'for'");
+    ForStmt fs;
+    fs.varLoc = peek().loc;
+    if (expect(TokenKind::Identifier, "Expected loop variable name")) fs.varName = prev().text;
+    expect(TokenKind::KwIn, "Expected 'in' in for loop");
+    fs.iterable = parseExpression();
+    fs.body = parseBlock();
+    s->node = std::move(fs);
+    return s;
+}
+
+StmtPtr Parser::parseReturn() {
+    auto s = std::make_unique<Stmt>();
+    s->loc = peek().loc;
+    expect(TokenKind::KwReturn, "Expected 'return'");
+    ReturnStmt rs;
+    if (!at(TokenKind::Semicolon)) {
+        rs.value = parseExpression();
+    }
+    expect(TokenKind::Semicolon, "Expected ';' after return");
+    s->node = std::move(rs);
+    return s;
+}
+
+StmtPtr Parser::parseExprOrAssignStmt() {
+    auto s = std::make_unique<Stmt>();
+    s->loc = peek().loc;
+    ExprStmt es;
+    es.expr = parseExpression();
+    // assignment ops
+    if (at(TokenKind::Eq) || at(TokenKind::PlusEq) || at(TokenKind::MinusEq) ||
+        at(TokenKind::StarEq) || at(TokenKind::SlashEq) || at(TokenKind::PercentEq)) {
+        es.assignOp = peek().text;
+        advance();
+        es.rhs = parseExpression();
+    }
+    expect(TokenKind::Semicolon, "Expected ';' after expression");
+    s->node = std::move(es);
+    return s;
+}
+
+Pattern Parser::parsePattern() {
+    Pattern p;
+    p.loc = peek().loc;
+    if (at(TokenKind::KwNone)) {
+        advance();
+        p.kind = "None";
+        return p;
+    }
+    if (at(TokenKind::Identifier) && (peek().text == "Some" || peek().text == "Ok" || peek().text == "Err")) {
+        p.kind = peek().text;
+        advance();
+        expect(TokenKind::LParen, "Expected '(' in pattern");
+        if (expect(TokenKind::Identifier, "Expected binding name in pattern")) p.bindingName = prev().text;
+        expect(TokenKind::RParen, "Expected ')' in pattern");
+        return p;
+    }
+    diags_.error("E0103", "Invalid pattern in 'if let'", peek().loc,
+                 "Use Some(name), Ok(name), Err(name), or None.");
+    p.kind = "<error>";
+    return p;
+}
+
+// --- expressions ---
+
+ExprPtr Parser::parseExpression() { return parseOr(); }
+
+ExprPtr Parser::parseOr() {
+    auto left = parseAnd();
+    while (at(TokenKind::KwOr)) {
+        std::string op = peek().text; SourceLocation loc = peek().loc; advance();
+        auto right = parseAnd();
+        auto e = std::make_unique<Expr>(); e->loc = loc;
+        e->node = ExprBinary{op, std::move(left), std::move(right)};
+        left = std::move(e);
+    }
+    return left;
+}
+
+ExprPtr Parser::parseAnd() {
+    auto left = parseEquality();
+    while (at(TokenKind::KwAnd)) {
+        std::string op = peek().text; SourceLocation loc = peek().loc; advance();
+        auto right = parseEquality();
+        auto e = std::make_unique<Expr>(); e->loc = loc;
+        e->node = ExprBinary{op, std::move(left), std::move(right)};
+        left = std::move(e);
+    }
+    return left;
+}
+
+ExprPtr Parser::parseEquality() {
+    auto left = parseCompare();
+    if (at(TokenKind::EqEq) || at(TokenKind::BangEq)) {
+        std::string op = peek().text; SourceLocation loc = peek().loc; advance();
+        auto right = parseCompare();
+        auto e = std::make_unique<Expr>(); e->loc = loc;
+        e->node = ExprBinary{op, std::move(left), std::move(right)};
+        return e; // no chaining
+    }
+    return left;
+}
+
+ExprPtr Parser::parseCompare() {
+    auto left = parseAdd();
+    if (at(TokenKind::Lt) || at(TokenKind::LtEq) || at(TokenKind::Gt) || at(TokenKind::GtEq)) {
+        std::string op = peek().text; SourceLocation loc = peek().loc; advance();
+        auto right = parseAdd();
+        auto e = std::make_unique<Expr>(); e->loc = loc;
+        e->node = ExprBinary{op, std::move(left), std::move(right)};
+        return e; // no chaining
+    }
+    return left;
+}
+
+ExprPtr Parser::parseAdd() {
+    auto left = parseMultiply();
+    while (at(TokenKind::Plus) || at(TokenKind::Minus)) {
+        std::string op = peek().text; SourceLocation loc = peek().loc; advance();
+        auto right = parseMultiply();
+        auto e = std::make_unique<Expr>(); e->loc = loc;
+        e->node = ExprBinary{op, std::move(left), std::move(right)};
+        left = std::move(e);
+    }
+    return left;
+}
+
+ExprPtr Parser::parseMultiply() {
+    auto left = parseUnary();
+    while (at(TokenKind::Star) || at(TokenKind::Slash) || at(TokenKind::Percent)) {
+        std::string op = peek().text; SourceLocation loc = peek().loc; advance();
+        auto right = parseUnary();
+        auto e = std::make_unique<Expr>(); e->loc = loc;
+        e->node = ExprBinary{op, std::move(left), std::move(right)};
+        left = std::move(e);
+    }
+    return left;
+}
+
+ExprPtr Parser::parseUnary() {
+    if (at(TokenKind::KwNot) || at(TokenKind::Minus)) {
+        std::string op = peek().text; SourceLocation loc = peek().loc; advance();
+        auto operand = parseUnary();
+        auto e = std::make_unique<Expr>(); e->loc = loc;
+        e->node = ExprUnary{op, std::move(operand)};
+        return e;
+    }
+    return parsePostfix();
+}
+
+ExprPtr Parser::parsePostfix() {
+    auto expr = parsePrimary();
+    for (;;) {
+        if (at(TokenKind::LParen)) {
+            SourceLocation loc = peek().loc; advance();
+            auto args = parseArguments();
+            expect(TokenKind::RParen, "Expected ')' after arguments");
+            auto e = std::make_unique<Expr>(); e->loc = loc;
+            e->node = ExprCall{std::move(expr), std::move(args)};
+            expr = std::move(e);
+        } else if (at(TokenKind::LBracket)) {
+            SourceLocation loc = peek().loc; advance();
+            auto idx = parseExpression();
+            expect(TokenKind::RBracket, "Expected ']' after index");
+            auto e = std::make_unique<Expr>(); e->loc = loc;
+            e->node = ExprIndex{std::move(expr), std::move(idx)};
+            expr = std::move(e);
+        } else if (at(TokenKind::Dot)) {
+            SourceLocation loc = peek().loc; advance();
+            if (expect(TokenKind::Identifier, "Expected member name after '.'")) {
+                auto e = std::make_unique<Expr>(); e->loc = loc;
+                e->node = ExprMember{std::move(expr), prev().text};
+                expr = std::move(e);
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    return expr;
+}
+
+std::vector<ExprPtr> Parser::parseArguments() {
+    std::vector<ExprPtr> args;
+    if (at(TokenKind::RParen) || at(TokenKind::RBracket)) return args;
+    args.push_back(parseExpression());
+    while (match(TokenKind::Comma)) {
+        if (at(TokenKind::RParen) || at(TokenKind::RBracket)) break;
+        args.push_back(parseExpression());
+    }
+    return args;
+}
+
+static void parseStringInterpolations(ExprStringLit &lit) {
+    // scan raw for {Identifier} and {{ / }}
+    const std::string &r = lit.raw;
+    std::string current;
+    for (size_t i = 0; i < r.size(); i++) {
+        if (r[i] == '{') {
+            if (i + 1 < r.size() && r[i + 1] == '{') {
+                current += '{'; i++; continue;
+            }
+            // parse identifier until }
+            size_t j = i + 1;
+            std::string name;
+            while (j < r.size() && r[j] != '}') { name += r[j++]; }
+            if (j < r.size() && r[j] == '}' && !name.empty()) {
+                // validate identifier
+                bool ok = true;
+                if (!( (name[0]>='A'&&name[0]<='Z')||(name[0]>='a'&&name[0]<='z')||name[0]=='_')) ok = false;
+                for (char c : name) if (!((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_')) ok=false;
+                if (ok) {
+                    lit.hasInterp = true;
+                    lit.interpPositions.push_back(lit.parts.size());
+                    lit.parts.push_back(current);
+                    lit.interpNames.push_back(name);
+                    current.clear();
+                    i = j;
+                    continue;
+                }
+            }
+            // not a simple identifier interpolation, keep as literal
+            current += r[i];
+        } else if (r[i] == '}') {
+            if (i + 1 < r.size() && r[i + 1] == '}') { current += '}'; i++; continue; }
+            current += r[i];
+        } else {
+            current += r[i];
+        }
+    }
+    lit.parts.push_back(current);
+}
+
+ExprPtr Parser::parsePrimary() {
+    SourceLocation loc = peek().loc;
+    if (at(TokenKind::IntLiteral)) {
+        auto e = std::make_unique<Expr>(); e->loc = loc; e->node = ExprIntLit{peek().text}; advance(); return e;
+    }
+    if (at(TokenKind::FloatLiteral)) {
+        auto e = std::make_unique<Expr>(); e->loc = loc; e->node = ExprFloatLit{peek().text}; advance(); return e;
+    }
+    if (at(TokenKind::StringLiteral)) {
+        auto e = std::make_unique<Expr>(); e->loc = loc;
+        ExprStringLit lit; lit.raw = peek().text; lit.value = peek().stringValue; parseStringInterpolations(lit);
+        e->node = std::move(lit);
+        advance(); return e;
+    }
+    if (at(TokenKind::CharLiteral)) {
+        auto e = std::make_unique<Expr>(); e->loc = loc; e->node = ExprCharLit{peek().stringValue}; advance(); return e;
+    }
+    if (at(TokenKind::KwTrue)) { auto e = std::make_unique<Expr>(); e->loc = loc; e->node = ExprBoolLit{true}; advance(); return e; }
+    if (at(TokenKind::KwFalse)) { auto e = std::make_unique<Expr>(); e->loc = loc; e->node = ExprBoolLit{false}; advance(); return e; }
+    if (at(TokenKind::KwNone)) { auto e = std::make_unique<Expr>(); e->loc = loc; e->node = ExprNoneLit{}; advance(); return e; }
+
+    // variant constructors Some/Ok/Err
+    if (at(TokenKind::Identifier) && (peek().text == "Some" || peek().text == "Ok" || peek().text == "Err")) {
+        std::string vname = peek().text; advance();
+        expect(TokenKind::LParen, "Expected '(' after variant constructor");
+        auto inner = parseExpression();
+        expect(TokenKind::RParen, "Expected ')' after variant value");
+        auto e = std::make_unique<Expr>(); e->loc = loc;
+        e->node = ExprVariant{vname, std::move(inner)};
+        return e;
+    }
+
+    if (at(TokenKind::Identifier)) {
+        std::string name = peek().text; advance();
+        // struct init?
+        if (at(TokenKind::LBrace) && looksLikeStructInit()) {
+            return parseStructInitOrName(name, loc);
+        }
+        auto e = std::make_unique<Expr>(); e->loc = loc; e->node = ExprName{name}; return e;
+    }
+
+    if (at(TokenKind::LParen)) {
+        advance();
+        auto inner = parseExpression();
+        expect(TokenKind::RParen, "Expected ')'");
+        auto e = std::make_unique<Expr>(); e->loc = loc; e->node = ExprGroup{std::move(inner)}; return e;
+    }
+
+    if (at(TokenKind::LBracket)) {
+        return parseCollectionOrList();
+    }
+
+    diags_.error("E0104", std::string("Expected expression, found '") + peek().text + "'", loc);
+    // recovery: make a dummy
+    auto e = std::make_unique<Expr>(); e->loc = loc; e->node = ExprNoneLit{};
+    if (!at(TokenKind::End) && !at(TokenKind::Semicolon) && !at(TokenKind::RBrace)) advance();
+    return e;
+}
+
+bool Parser::looksLikeStructInit() const {
+    // current is '{'
+    // empty struct init: Ident { }
+    if (check(TokenKind::RBrace, 1)) return true;
+    // Ident { Identifier : ... }
+    if (check(TokenKind::Identifier, 1) && check(TokenKind::Colon, 2)) return true;
+    return false;
+}
+
+ExprPtr Parser::parseStructInitOrName(std::string name, SourceLocation loc) {
+    expect(TokenKind::LBrace, "Expected '{'");
+    std::vector<FieldInit> fields;
+    if (!at(TokenKind::RBrace)) {
+        do {
+            if (at(TokenKind::RBrace)) break;
+            FieldInit fi;
+            fi.loc = peek().loc;
+            if (expect(TokenKind::Identifier, "Expected field name in struct initializer")) fi.name = prev().text;
+            expect(TokenKind::Colon, "Expected ':' in struct initializer");
+            fi.value = parseExpression();
+            fields.push_back(std::move(fi));
+        } while (match(TokenKind::Comma));
+    }
+    expect(TokenKind::RBrace, "Expected '}'");
+    auto e = std::make_unique<Expr>(); e->loc = loc;
+    e->node = ExprStructInit{name, std::move(fields)};
+    return e;
+}
+
+ExprPtr Parser::parseCollectionOrList() {
+    SourceLocation loc = peek().loc;
+    expect(TokenKind::LBracket, "Expected '['");
+    // empty list/map
+    if (at(TokenKind::RBracket)) {
+        advance();
+        auto e = std::make_unique<Expr>(); e->loc = loc;
+        e->node = ExprListLit{}; // empty; sema distinguishes list/map by context
+        // mark as empty by empty elements - but map also empty. We'll use a special: empty list literal node.
+        // To distinguish empty map literal we can't syntactically. But spec says "[] necesita tipo contextual..." 
+        // and map literal uses ["k":"v"] syntax. An empty [] is ambiguous; we'll treat as empty list and let sema handle based on context.
+        return e;
+    }
+    // parse first expression
+    auto first = parseExpression();
+    if (match(TokenKind::Colon)) {
+        // map literal
+        auto val = parseExpression();
+        ExprMapLit ml;
+        ml.entries.push_back({std::move(first), std::move(val)});
+        while (match(TokenKind::Comma)) {
+            if (at(TokenKind::RBracket)) break;
+            auto k = parseExpression();
+            expect(TokenKind::Colon, "Expected ':' in map entry");
+            auto v = parseExpression();
+            ml.entries.push_back({std::move(k), std::move(v)});
+        }
+        expect(TokenKind::RBracket, "Expected ']'");
+        auto e = std::make_unique<Expr>(); e->loc = loc; e->node = std::move(ml); return e;
+    } else {
+        ExprListLit ll;
+        ll.elements.push_back(std::move(first));
+        while (match(TokenKind::Comma)) {
+            if (at(TokenKind::RBracket)) break;
+            ll.elements.push_back(parseExpression());
+        }
+        expect(TokenKind::RBracket, "Expected ']'");
+        auto e = std::make_unique<Expr>(); e->loc = loc; e->node = std::move(ll); return e;
+    }
+}
+
+} // namespace velo
