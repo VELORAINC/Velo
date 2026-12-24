@@ -17,6 +17,12 @@
 #include <algorithm>
 #include <set>
 #include <map>
+#include <cerrno>
+#include <cctype>
+#include <spawn.h>
+#include <sys/wait.h>
+
+extern char **environ;
 
 namespace fs = std::filesystem;
 using namespace velo;
@@ -28,11 +34,12 @@ static std::string readFile(const fs::path &p) {
     return ss.str();
 }
 static bool writeFile(const fs::path &p, const std::string &s) {
-    fs::create_directories(p.parent_path());
+    if (p.has_parent_path()) fs::create_directories(p.parent_path());
     std::ofstream out(p, std::ios::binary);
     if (!out) return false;
     out << s;
-    return true;
+    out.close();
+    return static_cast<bool>(out);
 }
 
 static void printUsage() {
@@ -61,8 +68,7 @@ static std::optional<Manifest> loadManifest(const fs::path &dir, DiagnosticEngin
     std::string src = readFile(mp);
     ManifestParser p(src, mp.string(), diags);
     auto m = p.parse();
-    if (!m) return std::nullopt;
-    validateManifest(*m, diags);
+    if (!m || diags.hasErrors() || !validateManifest(*m, diags)) return std::nullopt;
     return m;
 }
 
@@ -77,9 +83,10 @@ static std::vector<fs::path> collectVeloFiles(const fs::path &dir) {
 }
 
 static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, DiagnosticEngine &diags,
-                                 std::vector<SourceFile> &outFiles, bool forTest=false) {
+                                 std::vector<SourceFile> &outFiles, bool forTest=false,
+                                 bool persistResolution=true) {
     // resolve dependencies
-    ResolveResult rr = resolveDependencies(m, projectDir.string(), diags);
+    ResolveResult rr = resolveDependencies(m, projectDir.string(), diags, forTest);
     if (!rr.ok) return false;
 
     // collect source files and record their package origin for module conflict checks
@@ -127,6 +134,35 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
 
     if (diags.hasErrors()) return false;
 
+    std::map<std::string, std::string> internalModules;
+    for (const auto &dep : rr.deps) {
+        if (!dep.isLocal) continue;
+        bool foundPublicModule = false;
+        for (const auto &sf : depFilesAst) {
+            if (fileOrigin.at(sf.path) != dep.path) continue;
+            if (sf.moduleName == dep.publicModule) foundPublicModule = true;
+            else internalModules.emplace(sf.moduleName, dep.path);
+        }
+        if (!foundPublicModule) {
+            diags.error("E0603", "Library PublicModule '" + dep.publicModule + "' not found in Sources",
+                        {(fs::path(dep.path) / "Package.vl").string(), 1, 1});
+        }
+    }
+    auto checkInternalImports = [&](const std::vector<SourceFile> &files) {
+        for (const auto &sf : files) {
+            for (const auto &imp : sf.imports) {
+                auto module = internalModules.find(imp.name);
+                if (module != internalModules.end() && module->second != fileOrigin.at(sf.path)) {
+                    diags.error("E0337", "Module '" + imp.name + "' is private to its package", imp.loc);
+                }
+            }
+        }
+    };
+    checkInternalImports(depFilesAst);
+    checkInternalImports(srcFilesAst);
+    checkInternalImports(testFilesAst);
+    if (diags.hasErrors()) return false;
+
     // accessible modules must have a unique name per package
     {
         std::map<std::string, std::set<std::string>> moduleOrigins;
@@ -158,29 +194,18 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
 
     if (m.type == "Console") {
         fs::path entryPath = projectDir / m.entryPoint;
-        bool entryFound = false;
-        bool hasMain = false;
+        bool entryFound = false, hasMain = false;
         for (auto &sf : srcFilesAst) {
-            fs::path sfPath(sf.path);
-            std::error_code ec;
-            if (fs::exists(entryPath) && fs::equivalent(sfPath, entryPath, ec)) entryFound = true;
-            else {
-                std::string p = sf.path;
-                std::string ep = m.entryPoint;
-                if (p.size() >= ep.size() && p.compare(p.size() - ep.size(), ep.size(), ep) == 0) entryFound = true;
-            }
-        }
-        for (auto &sf : srcFilesAst) {
-            fs::path sfPath(sf.path);
-            std::error_code ec;
-            bool isEntry = fs::exists(entryPath) && fs::equivalent(sfPath, entryPath, ec);
-            if (!isEntry) {
-                std::string p = sf.path;
-                std::string ep = m.entryPoint;
-                isEntry = (p.size() >= ep.size() && p.compare(p.size() - ep.size(), ep.size(), ep) == 0);
-            }
-            if (isEntry) {
-                for (auto &fn : sf.functions) if (fn.name == "Main") hasMain = true;
+            if (sf.path != entryPath.string()) continue;
+            entryFound = true;
+            for (auto &fn : sf.functions) {
+                if (fn.name != "Main") continue;
+                hasMain = true;
+                if (!fn.params.empty()) diags.error("E1006", "'Main' must not declare parameters", fn.loc);
+                if (fn.returnType && !fn.returnType->isVoid() &&
+                    !(fn.returnType->name == "Int" && fn.returnType->args.empty())) {
+                    diags.error("E1007", "'Main' must return Void or Int", fn.loc);
+                }
             }
         }
         if (!entryFound) {
@@ -203,7 +228,7 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
     if (diags.hasErrors()) return false;
 
     // valid project: persist dependency resolution
-    if (!writeResolvedDependencies(projectDir.string(), rr, diags)) return false;
+    if (persistResolution && !writeResolvedDependencies(projectDir.string(), rr, diags)) return false;
     if (diags.hasErrors()) return false;
 
     outFiles.clear();
@@ -216,15 +241,17 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
 }
 
 static int cmdNew(const std::vector<std::string> &args) {
-    if (args.size() < 3) { std::cerr << "error E0200: Usage: Velo New <Name> -Console|-Library\n"; return 2; }
+    if (args.size() != 4) { std::cerr << "error E0200: Usage: Velo New <Name> -Console|-Library\n"; return 2; }
     std::string name = args[2];
     std::string type;
-    for (size_t i=3;i<args.size();i++) {
-        if (args[i] == "-Console") type = "Console";
-        else if (args[i] == "-Library") type = "Library";
-        else { std::cerr << "error E0201: Unknown option '" << args[i] << "'\n"; return 2; }
+    if (args[3] == "-Console") type = "Console";
+    else if (args[3] == "-Library") type = "Library";
+    else { std::cerr << "error E0201: Unknown option '" << args[3] << "'\n"; return 2; }
+    if (name.empty() || !std::isupper(static_cast<unsigned char>(name.front())) ||
+        !std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isalnum(c); })) {
+        std::cerr << "error E0202: Project name must be a PascalCase identifier\n";
+        return 2;
     }
-    if (type.empty()) { std::cerr << "error E0202: Project type required (-Console or -Library)\n"; return 2; }
     fs::path dir = fs::current_path() / name;
     if (fs::exists(dir)) { std::cerr << "error E0203: Directory '" << dir.string() << "' already exists\n"; return 1; }
     fs::create_directories(dir / "Sources");
@@ -257,8 +284,10 @@ static int cmdCheck(const fs::path &projectDir) {
     auto m = loadManifest(projectDir, diags);
     if (!m) { diags.printAll(); return 1; }
     std::vector<SourceFile> files;
-    parseAndCheckProject(projectDir, *m, diags, files, false);
-    if (diags.hasErrors()) { diags.printAll(); return 1; }
+    if (!parseAndCheckProject(projectDir, *m, diags, files, false, false)) {
+        diags.printAll();
+        return 1;
+    }
     std::cout << "Check passed.\n";
     return 0;
 }
@@ -286,33 +315,53 @@ static bool locateRuntime(fs::path &runtimeC, fs::path &runtimeH) {
     return fs::exists(runtimeC);
 }
 
+static int runProcess(std::vector<std::string> args) {
+    std::vector<char *> argv;
+    for (auto &arg : args) argv.push_back(arg.data());
+    argv.push_back(nullptr);
+    pid_t pid;
+    std::cout.flush();
+    if (posix_spawnp(&pid, argv.front(), nullptr, nullptr, argv.data(), environ) != 0) return 1;
+    int status;
+    while (waitpid(pid, &status, 0) == -1) {
+        if (errno != EINTR) return 1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
 static bool compileRuntimeObject(const fs::path &runtimeC, const fs::path &runtimeH, const fs::path &rtObj) {
-    std::string rtCmd = "cc -std=c11 -O2 -c " + runtimeC.string() + " -I " + runtimeH.parent_path().string() + " -o " + rtObj.string();
-    return std::system(rtCmd.c_str()) == 0;
+    return runProcess({"cc", "-std=c11", "-O2", "-c", runtimeC.string(),
+                       "-I", runtimeH.parent_path().string(), "-o", rtObj.string()}) == 0;
+}
+
+static bool hasExecutableTarget(const Manifest &manifest) {
+    if (std::ranges::any_of(manifest.platforms, [](const auto &platform) { return platform.name == "Linux"; })) {
+        return true;
+    }
+    std::cerr << "error E0604: XoraOS target is declarative in 0.1; Linux is required for native builds.\n";
+    return false;
 }
 
 static int buildProject(const fs::path &projectDir, bool forRun, std::string &outExe) {
     DiagnosticEngine diags;
     auto m = loadManifest(projectDir, diags);
     if (!m) { diags.printAll(); return 1; }
-
-    // XoraOS target is declarative only
-    bool hasLinux=false, hasXora=false;
-    for (auto &p : m->platforms) { if (p.name=="Linux") hasLinux=true; if (p.name=="XoraOS") hasXora=true; }
-    if (!hasLinux && hasXora) {
-        std::cerr << "error E0604: XoraOS target is declarative in 0.1; Linux is required for executable builds.\n";
+    if (forRun && m->type != "Console") {
+        std::cerr << "error E0611: 'Velo Run' is only supported for Console projects\n";
         return 1;
     }
+
+    if (!hasExecutableTarget(*m)) return 1;
 
     std::vector<SourceFile> files;
     // also parse tests? no, build doesn't run tests
     // but we need dep files too
-    parseAndCheckProject(projectDir, *m, diags, files, false);
-    if (diags.hasErrors()) { diags.printAll(); return 1; }
+    if (!parseAndCheckProject(projectDir, *m, diags, files)) { diags.printAll(); return 1; }
 
     // codegen
     CodegenOptions opts;
     opts.isLibrary = (m->type == "Library");
+    opts.entryPoint = (projectDir / m->entryPoint).string();
     opts.moduleName = m->name;
     std::vector<const SourceFile*> ptrs; for (auto &f: files) ptrs.push_back(&f);
     Codegen cg(ptrs, diags, opts);
@@ -334,23 +383,27 @@ static int buildProject(const fs::path &projectDir, bool forRun, std::string &ou
     fs::path rtObj = interDir / "runtime.o";
     if (!compileRuntimeObject(runtimeC, runtimeH, rtObj)) { std::cerr << "error E0607: Failed to compile runtime\n"; return 1; }
 
+    fs::path objPath = interDir / (m->name + ".o");
+    const char *optimization = m->build.optimization == "Release" ? "-O2" : "-O0";
+    if (runProcess({"clang", "-c", optimization, irPath.string(), "-o", objPath.string()}) != 0) {
+        std::cerr << "error E0608: Failed to compile IR\n";
+        return 1;
+    }
     if (m->type == "Library") {
-        fs::path objPath = interDir / (m->name + ".o");
-        std::string llc = "clang -c -O2 " + irPath.string() + " -o " + objPath.string();
-        if (std::system(llc.c_str()) != 0) { std::cerr << "error E0608: Failed to compile IR\n"; return 1; }
         fs::path libPath = buildDir / ("lib" + m->name + ".a");
-        std::string ar = "ar rcs " + libPath.string() + " " + objPath.string() + " " + rtObj.string();
-        if (std::system(ar.c_str()) != 0) { std::cerr << "error E0609: Failed to create static library\n"; return 1; }
+        if (runProcess({"ar", "rcs", libPath.string(), objPath.string(), rtObj.string()}) != 0) {
+            std::cerr << "error E0609: Failed to create static library\n";
+            return 1;
+        }
         std::cout << "Built library: " << libPath.string() << "\n";
         outExe = libPath.string();
         return 0;
     } else {
-        fs::path objPath = interDir / (m->name + ".o");
-        std::string llc = "clang -c -O2 " + irPath.string() + " -o " + objPath.string();
-        if (std::system(llc.c_str()) != 0) { std::cerr << "error E0608: Failed to compile IR\n"; return 1; }
         fs::path exePath = buildDir / m->name;
-        std::string link = "cc " + objPath.string() + " " + rtObj.string() + " -lm -o " + exePath.string();
-        if (std::system(link.c_str()) != 0) { std::cerr << "error E0610: Failed to link executable\n"; return 1; }
+        if (runProcess({"cc", objPath.string(), rtObj.string(), "-lm", "-o", exePath.string()}) != 0) {
+            std::cerr << "error E0610: Failed to link executable\n";
+            return 1;
+        }
         std::cout << "Built executable: " << exePath.string() << "\n";
         outExe = exePath.string();
         return 0;
@@ -366,16 +419,9 @@ static int cmdRun(const fs::path &projectDir, const std::vector<std::string> &pr
     std::string exe;
     int rc = buildProject(projectDir, true, exe);
     if (rc != 0) return rc;
-    // must be console
-    DiagnosticEngine diags;
-    auto m = loadManifest(projectDir, diags);
-    if (m && m->type != "Console") { std::cerr << "error E0611: 'Velo Run' is only supported for Console projects\n"; return 1; }
-    std::string cmd = exe;
-    for (auto &a : progArgs) { cmd += " "; cmd += "'" + a + "'"; }
-    int r = std::system(cmd.c_str());
-    if (r == -1) return 1;
-    if (WIFEXITED(r)) return WEXITSTATUS(r);
-    return 1;
+    std::vector<std::string> command{exe};
+    command.insert(command.end(), progArgs.begin(), progArgs.end());
+    return runProcess(std::move(command));
 }
 
 static int cmdTest(const fs::path &projectDir) {
@@ -386,6 +432,7 @@ static int cmdTest(const fs::path &projectDir) {
         std::cout << "Tests are disabled in Package.vl.\n";
         return 0;
     }
+    if (!hasExecutableTarget(*m)) return 1;
     std::vector<SourceFile> files;
     if (!parseAndCheckProject(projectDir, *m, diags, files, true)) {
         diags.printAll();
@@ -418,24 +465,28 @@ static int cmdTest(const fs::path &projectDir) {
     if (!compileRuntimeObject(runtimeC, runtimeH, rtObj)) { std::cerr << "error E0607: Failed to compile runtime\n"; return 1; }
 
     fs::path objPath = interDir / (m->name + ".tests.o");
-    std::string ccObj = "clang -c -O2 " + irPath.string() + " -o " + objPath.string();
-    if (std::system(ccObj.c_str()) != 0) { std::cerr << "error E0613: Failed to compile test runner IR\n"; return 1; }
+    const char *optimization = m->build.optimization == "Release" ? "-O2" : "-O0";
+    if (runProcess({"clang", "-c", optimization, irPath.string(), "-o", objPath.string()}) != 0) {
+        std::cerr << "error E0613: Failed to compile test runner IR\n";
+        return 1;
+    }
     fs::path exePath = buildDir / (m->name + "Tests");
-    std::string link = "cc " + objPath.string() + " " + rtObj.string() + " -lm -o " + exePath.string();
-    if (std::system(link.c_str()) != 0) { std::cerr << "error E0614: Failed to link test runner\n"; return 1; }
-
-    std::string cmd = "'" + exePath.string() + "'";
-    int r = std::system(cmd.c_str());
-    if (r == -1) return 1;
-    if (WIFEXITED(r)) return WEXITSTATUS(r);
-    return 1;
+    if (runProcess({"cc", objPath.string(), rtObj.string(), "-lm", "-o", exePath.string()}) != 0) {
+        std::cerr << "error E0614: Failed to link test runner\n";
+        return 1;
+    }
+    return runProcess({exePath.string()});
 }
 
 static int cmdFormat(const fs::path &projectDir, const std::vector<std::string> &args) {
     bool checkOnly = false;
     std::vector<std::string> files;
     for (size_t i=2;i<args.size();i++) {
-        if (args[i] == "--check") checkOnly = true;
+        if (args[i] == "--check" && !checkOnly) checkOnly = true;
+        else if (args[i].starts_with("-") || !files.empty()) {
+            std::cerr << "error E0206: Usage: Velo Format [--check] [file]\n";
+            return 2;
+        }
         else files.push_back(args[i]);
     }
     std::vector<fs::path> targets;
@@ -450,14 +501,17 @@ static int cmdFormat(const fs::path &projectDir, const std::vector<std::string> 
     for (auto &p : targets) {
         std::string src = readFile(p);
         if (src.empty() && !fs::exists(p)) { std::cerr << "error E0700: Cannot read '" << p.string() << "'\n"; return 1; }
-        auto res = formatSource(src);
-        if (!res.error.empty()) { std::cerr << p.string() << ": " << res.error << "\n"; return 1; }
+        auto res = formatSource(src, p.string(), p.filename() == "Package.vl");
+        if (!res.error.empty()) { std::cerr << res.error << "\n"; return 1; }
         if (res.changed) {
             anyChanged = true;
             if (checkOnly) {
                 std::cout << "Would format: " << p.string() << "\n";
             } else {
-                writeFile(p, res.formatted);
+                if (!writeFile(p, res.formatted)) {
+                    std::cerr << "error E0701: Cannot write '" << p.string() << "'\n";
+                    return 1;
+                }
                 std::cout << "Formatted: " << p.string() << "\n";
             }
         }
@@ -470,22 +524,30 @@ static int cmdLint(const fs::path &projectDir) {
     DiagnosticEngine diags;
     auto m = loadManifest(projectDir, diags);
     if (!m) { diags.printAll(); return 1; }
-    auto files = collectVeloFiles(projectDir/"Sources");
-    for (auto &p : files) {
-        std::string src = readFile(p);
-        DiagnosticEngine ld;
-        Lexer lx(p.string(), src, ld);
-        auto toks = lx.lexAll();
-        for (auto &d: ld.all()) diags.error(d.code, d.message, d.loc, d.suggestion);
-        if (ld.hasErrors()) continue;
-        Parser parser(toks, ld, p.string());
-        SourceFile sf = parser.parseSourceFile();
-        for (auto &d: ld.all()) { /* parse errors reported in check */ }
-        DiagnosticEngine lintDiags;
-        lintSourceFile(sf, src, lintDiags);
-        for (auto &d : lintDiags.all()) diags.warning(d.code, d.message, d.loc, d.suggestion);
-        (void)ld;
+    std::vector<SourceFile> files;
+    auto parseFiles = [&](const fs::path &path, DiagnosticEngine &diagnostics) {
+        for (const auto &file : collectVeloFiles(path)) {
+            DiagnosticEngine syntax;
+            Lexer lexer(file.string(), readFile(file), syntax);
+            auto tokens = lexer.lexAll();
+            if (!syntax.hasErrors()) {
+                Parser parser(std::move(tokens), syntax, file.string());
+                auto parsed = parser.parseSourceFile();
+                if (!syntax.hasErrors()) files.push_back(std::move(parsed));
+            }
+            for (const auto &d : syntax.all()) diagnostics.error(d.code, d.message, d.loc, d.suggestion);
+        }
+    };
+    parseFiles(projectDir/"Sources", diags);
+    if (m->tests.enabled) parseFiles(projectDir/m->tests.directory, diags);
+    const size_t projectFiles = files.size();
+    // Dependency syntax is handled by Check; here only exported types are needed.
+    DiagnosticEngine dependencyDiags;
+    auto resolution = resolveDependencies(*m, projectDir.string(), dependencyDiags, m->tests.enabled);
+    for (const auto &dependency : resolution.deps) {
+        if (dependency.isLocal) parseFiles(fs::path(dependency.path)/"Sources", dependencyDiags);
     }
+    for (size_t i = 0; i < projectFiles; ++i) lintSourceFile(files[i], files, diags);
     diags.printAll();
     // return 1 if any warnings/errors
     for (auto &d : diags.all()) { if (d.level == DiagLevel::Warning || d.level == DiagLevel::Error) return 1; }
@@ -528,6 +590,11 @@ int main(int argc, char **argv) {
     for (int i=0;i<argc;i++) args.push_back(argv[i]);
     if (args.size() < 2) { printUsage(); return 2; }
     std::string cmd = args[1];
+    if (args.size() > 2 && cmd != "New" && cmd != "Format" &&
+        !(cmd == "Run" && args[2] == "--")) {
+        std::cerr << "error E0204: Unexpected argument '" << args[2] << "' for " << cmd << "\n";
+        return 2;
+    }
     fs::path cwd = fs::current_path();
 
     if (cmd == "Help" || cmd == "--help" || cmd == "-h") { printUsage(); return 0; }

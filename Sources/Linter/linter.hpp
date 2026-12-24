@@ -4,5 +4,5 @@
 #include <vector>
 #include <string>
 namespace velo {
-void lintSourceFile(const SourceFile &sf, const std::string &source, DiagnosticEngine &diags);
+void lintSourceFile(const SourceFile &sf, const std::vector<SourceFile> &project, DiagnosticEngine &diags);
 }
