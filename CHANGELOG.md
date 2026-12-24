@@ -4,6 +4,30 @@
 > This is in reverse chronological order, so newer entries are added to the top.
 > Entries are written only when a major, minor, or patch version is closed.
 
+## Velo 0.1.1
+
+- Added
+  - Hidden managed-object header with type tags and per-struct clone/equality hooks in the C runtime, plus deep clone and structural equality helpers for strings, lists, maps, `Option`, `Result`, errors, and structs.
+  - Internal ABI documentation in `docs/ABI.md`, including value semantics, variant payload representation, allocation lifetime, and global initializer ordering.
+  - Support for typed empty collection literals (`List[T]` and `Map[K, V]`), generic map keys (`String`, `Int`, `Float`, `Bool`, `Char`), and list index assignment (`List[T][i] = ...`) on mutable destinations.
+  - Dependency-aware topological ordering of module global initializers, with cycle diagnostics.
+
+- Changed
+  - Enforced value semantics across bindings, assignments, function arguments, returns, container insertion, and `if let` extraction so copies remain independent.
+  - Made function parameters mutable copy bindings while preserving caller values.
+  - Enforced explicit imports for `Core` namespaces (`Console`, `Process`), standard modules, and user modules; added private-declaration diagnostics and package-level module conflict detection.
+  - Generalized `Option`/`Result`/`List`/`Map` type compatibility for context-typed `None`, `Err`, `Ok`, and empty collection literals.
+  - Strengthened semantic validation for unknown types, built-in type arity, map key types, map index assignment, const paths, and return-on-all-paths checking.
+  - Updated string interpolation to decode escapes per literal part, preserve embedded NUL bytes, and reject non-scalar interpolated values.
+  - Stopped writing `.Velo/ResolvedDependencies.vl` for invalid projects.
+
+- Fixed
+  - Fixed composite `Option`/`Result` payload cloning and extraction so nested structs and lists preserve independent values.
+  - Fixed `if let` on `Result[Void, E]` values produced by `CoreFileSystem.WriteText` and `CreateDirectory`.
+  - Fixed integer overflow/underflow diagnostics with source locations for arithmetic, negation, division, remainder, and compound assignments.
+  - Fixed empty-map literals represented as `[]` failing semantic validation when a contextual `Map` type is declared.
+  - Fixed duplicate module/declaration handling across files of the same module and entry-point `Main` validation.
+
 ## Velo 0.1
 
 - Added
