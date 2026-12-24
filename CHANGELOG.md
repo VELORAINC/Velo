@@ -4,6 +4,23 @@
 > This is in reverse chronological order, so newer entries are added to the top.
 > Entries are written only when a major, minor, or patch version is closed.
 
+## Velo 0.1.4
+
+- Added
+  - Automated acceptance coverage and reproducible evidence for A01–A17.
+  - A command-line arguments example and build/install documentation.
+
+- Changed
+  - `Check` validates without writing artifacts; native builds record dependency resolution.
+  - The installed CLI includes the runtime sources required to build and test projects.
+
+- Fixed
+  - Library initializer IR, console entry-point selection, empty control-flow blocks, and UTF-8 and interpolation diagnostics.
+  - Manifest syntax validation, recursive local dependency paths, and access to internal library modules.
+  - CLI usage statuses, literal argument forwarding, paths with spaces, and rejection of XoraOS native builds and tests.
+  - Formatting and syntax checks for `Package.vl`, and lint diagnostics for unused `Core` imports and `if let` bindings.
+  - Runtime argument validation, recoverable console and filesystem errors, and numeric parsing range checks.
+
 ## Velo 0.1.3
 
 - Changed
