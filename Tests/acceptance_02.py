@@ -1,6 +1,7 @@
 """Run B01–B15 for Velo 0.2 using the official CLI on Linux x86-64."""
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import platform
@@ -80,6 +81,8 @@ def b04(root):
     call(root, "Check", status=1, contains=("E0350",))
     source(root, "fn Recurse[T](Value: T) { Recurse([Value]); } fn Main() { Recurse(1); }")
     call(root, "Check", status=1, contains=("E0354",))
+    source(root, "fn Expand[T](Value: T) { Expand((Value, Value)); } fn Main() { Expand(1); }")
+    call(root, "Check", status=1, contains=("E0354", "too large"))
 
 
 def library(root, name, declaration, imports="", dependencies=()):
@@ -116,6 +119,31 @@ def b05(root):
     assert "define linkonce_odr double @specialized$" in ir
     assert "declare i64 @v$Tools$Native()" in ir
     assert "define i64 @v$Tools$Native()" not in ir
+
+    archive = tools / "Build/libTools.a"
+    artifact = tools / "Build/Tools.vlm"
+    original_archive = archive.read_bytes()
+    original_module = artifact.read_bytes()
+    assert hashlib.sha256(original_archive).hexdigest().encode() in original_module
+    alternate = root / "Alternate/Tools"
+    library(alternate, "Tools", """
+        export fn Native() => Int { return 8; }
+        export fn Identity[T](Value: T) => T { return Value; }
+    """)
+    verifier = root / "Verifier"
+    manifest(verifier, extra=f'Dependencies {{ {local("Tools", "../Tools")} }};')
+    source(verifier, "fn Main() { Tools.Native(); }", "import Tools;")
+    mismatch = ("E0623", "Tools.vlm", "libTools.a", "same library build")
+    shutil.copyfile(alternate / "Build/libTools.a", archive)
+    call(verifier, "Build", status=1, contains=mismatch)
+    assert not (verifier / "Build").exists()
+    archive.write_bytes(original_archive)
+    shutil.copyfile(alternate / "Build/Tools.vlm", artifact)
+    call(verifier, "Build", status=1, contains=mismatch)
+    assert not (verifier / "Build").exists()
+    artifact.write_bytes(original_module)
+    call(verifier, "Run")
+
     source(client, "fn Main() { Tools.Helper(); }", "import Tools;")
     call(client, "Check", status=1, contains=("E0337", "private"))
 
@@ -145,6 +173,8 @@ def b06(root):
     artifact = shared / "Build/Shared.vlm"
     original = artifact.read_bytes()
     format_offset = len(b"VELOMOD\n")
+    artifact.write_bytes(original[:format_offset] + struct.pack("<Q", 1) + original[format_offset + 8:])
+    call(root / "AppFirst", "Check", status=1, contains=("Shared.vlm", "unsupported format version", "resulting pair"))
     artifact.write_bytes(original[:format_offset] + struct.pack("<Q", 99) + original[format_offset + 8:])
     call(root / "AppFirst", "Build", status=1, contains=("Shared.vlm", "unsupported format version", "Rebuild"))
     target = b"x86_64-pc-linux-gnu"
