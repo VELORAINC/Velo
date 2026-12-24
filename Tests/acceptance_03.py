@@ -297,6 +297,59 @@ def c10(root):
     call(reserved, "Check", status=1, contains=("removed", "Kodiak"))
 
 
+def c11(root):
+    for name, consumer, provider in [("Forward", "A.vl", "Z.vl"), ("Reverse", "Z.vl", "A.vl")]:
+        project = root / name
+        manifest(project)
+        source(project, "fn Main() { CoreTesting.AssertEqual(Stats.Total, 42); }",
+               "import Stats; import CoreTesting;")
+        write(project / "Sources" / consumer, "module Stats; export const Total = Base + 2;")
+        write(project / "Sources" / provider, "module Stats; const Base = 40;")
+        call(project, "Check")
+        call(project, "Run")
+
+    indirect = root / "Indirect"
+    manifest(indirect)
+    source(indirect, "fn Main() { CoreTesting.AssertEqual(Stats.Total, 42); }",
+           "import Stats; import CoreTesting;")
+    write(indirect / "Sources/A.vl", """
+        module Stats;
+        export const Total: Int = Through() + 2;
+        fn Through() => Int { return Read(); }
+    """)
+    write(indirect / "Sources/Z.vl", """
+        module Stats;
+        const Base: Int = 40;
+        fn Read() => Int { return Base; }
+    """)
+    call(indirect, "Run")
+    write(indirect / "Sources/Z.vl", "module Stats; fn Read() => Int { return Total; }")
+    call(indirect, "Run", status=1, contains=("E1010", "Stats.Total", "A.vl"))
+
+    interleaved = root / "Interleaved"
+    manifest(interleaved)
+    source(interleaved, "fn Main() { CoreTesting.AssertEqual(Stats.Total, 42); }",
+           "import Stats; import CoreTesting;")
+    write(interleaved / "Sources/A.vl", """
+        module Stats;
+        const Base = 20;
+        export const Total = Middle + 12;
+    """)
+    write(interleaved / "Sources/B.vl", """
+        module Stats;
+        const Middle = Base + 10;
+        const Independent = False and Later;
+        const Later: Bool = not Independent;
+    """)
+    call(interleaved, "Run")
+    ir = (interleaved / "Build/Intermediate/Demo.ll").read_text()
+    initialization = ir.split("define void @init$Stats()", 1)[1].split("}", 1)[0]
+    assert initialization.index("Stats$Base") < initialization.index("Stats$Middle") < initialization.index("Stats$Total")
+    write(interleaved / "Sources/B.vl", "module Stats; const Middle = Total;")
+    call(interleaved, "Check", status=1, contains=("E0633", "Total -> Middle -> Total"))
+    call(interleaved, "Build", status=1, contains=("E0633", "Total -> Middle -> Total"))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("velo", type=Path)
@@ -317,8 +370,8 @@ def main():
         directory = args.work_dir.resolve()
         directory.mkdir(parents=True)
     failures = []
-    for name in args.cases or [f"C{number:02}" for number in range(1, 11)]:
-        if not re.fullmatch(r"C(?:0[1-9]|10)", name):
+    for name in args.cases or [f"C{number:02}" for number in range(1, 12)]:
+        if not re.fullmatch(r"C(?:0[1-9]|1[01])", name):
             parser.error(f"unknown case: {name}")
         path = directory / name
         path.mkdir()
