@@ -9,14 +9,8 @@
 
 namespace velo {
 
-struct TypeRef {
-    std::string name;
-    std::vector<TypeRef> args;
-    bool isUnknown() const { return name == "<unknown>"; }
-    std::string str() const;
-};
-
 bool typeEq(const TypeRef &a, const TypeRef &b);
+bool contextualTypeCompatible(const TypeRef &expected, const TypeRef &actual);
 
 struct Symbol {
     std::string name;
@@ -32,6 +26,7 @@ struct Symbol {
     bool isExport = false;
     std::string module;
     std::string file;
+    const FunctionDecl *function = nullptr;
 };
 
 struct Scope {
@@ -63,11 +58,15 @@ private:
     std::vector<Scope> scopes_;
     std::map<std::string, Symbol> functions_; // top-level funcs by name (mangled with module)
     std::map<std::string, StructDecl> structs_;
+    std::map<std::string, std::map<std::string, const EnumDecl *>> moduleEnums_;
+    std::map<std::string, const EnumDecl *> enums_;
+    std::map<std::string, std::string> moduleIdentities_;
     std::optional<TypeRef> currentReturn_;
     int loopDepth_ = 0;
     std::string currentModule_;
     std::set<std::string> importedModules_;
     const SourceFile *currentFile_ = nullptr;
+    TypeBindings typeBindings_;
 
     void pushScope();
     void popScope();
@@ -76,12 +75,22 @@ private:
     Symbol *lookupLocal(const std::string &name);
 
     TypeRef resolveType(const TypeNode &tn);
+    TypeRef identifyType(TypeRef type, const std::string &module);
     TypeRef inferExpr(Expr &e);
     void checkStmt(Stmt &s);
     void checkBlock(Block &b);
     void checkFunction(const FunctionDecl &fn);
     void checkStruct(const StructDecl &sd);
     void checkBinding(const BindingStmt &b, bool topLevel);
+    void checkMatch(MatchStmt &statement, const SourceLocation &loc);
+    bool checkMatchPattern(MatchPattern &pattern, const TypeRef &type);
+    std::vector<std::vector<TypeRef>> patternConstructors(const TypeRef &type);
+    std::optional<TypeRef> checkEnumConstruction(Expr &expr, const ExprMember &member,
+                                                 std::vector<ExprPtr> *arguments);
+    std::optional<TypeRef> checkMethodCall(ExprCall &call, ExprMember &member, const SourceLocation &loc);
+    TypeRef checkGenericCall(ExprCall &call, const Symbol &symbol, const SourceLocation &loc);
+    TypeBindings declareTypeParameters(const std::vector<std::string> &parameters, const SourceLocation &loc,
+                                       bool diagnose = true);
 
     bool isNumeric(const TypeRef &t) const;
     bool isBool(const TypeRef &t) const;

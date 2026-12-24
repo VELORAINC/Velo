@@ -1,6 +1,7 @@
 #pragma once
 #include "Compiler/diagnostic.hpp"
 #include <memory>
+#include <map>
 #include <optional>
 #include <string>
 #include <variant>
@@ -8,12 +9,26 @@
 
 namespace velo {
 
+struct TypeRef {
+    std::string name;
+    std::vector<TypeRef> args;
+    std::string identity{};
+    bool isUnknown() const { return name == "<unknown>"; }
+    std::string str() const;
+};
+
 struct TypeNode {
     std::string name;
     std::vector<TypeNode> args;
     SourceLocation loc;
     bool isVoid() const { return name == "Void" && args.empty(); }
 };
+
+using TypeBindings = std::map<std::string, TypeRef>;
+TypeRef typeFromNode(const TypeNode &node, const TypeBindings &bindings = {});
+TypeRef substituteType(const TypeRef &type, const TypeBindings &bindings);
+TypeBindings bindTypeArguments(const std::vector<std::string> &parameters, const std::vector<TypeRef> &arguments);
+bool containsTypeParameter(const TypeRef &type);
 
 struct Expr;
 struct Stmt;
@@ -33,24 +48,45 @@ struct ExprNoneLit {};
 struct ExprName { std::string name; };
 struct ExprUnary { std::string op; ExprPtr operand; }; // "not" or "-"
 struct ExprBinary { std::string op; ExprPtr left; ExprPtr right; };
-struct ExprCall { ExprPtr callee; std::vector<ExprPtr> args; };
+struct ResolvedCall {
+    std::string module;
+    std::string name;
+    std::vector<TypeRef> parameters;
+    TypeRef result;
+    bool hasReceiver = false;
+    std::vector<TypeRef> typeArguments;
+};
+struct ExprCall {
+    ExprPtr callee;
+    std::vector<ExprPtr> args;
+    std::optional<ResolvedCall> resolved;
+    std::vector<TypeNode> typeArguments;
+};
 struct ExprIndex { ExprPtr object; ExprPtr index; };
 struct ExprMember { ExprPtr object; std::string member; };
 struct FieldInit { std::string name; ExprPtr value; SourceLocation loc; };
-struct ExprStructInit { std::string name; std::vector<FieldInit> fields; };
+struct ExprStructInit { std::string name; std::vector<FieldInit> fields; std::vector<TypeNode> typeArguments; };
 struct ExprListLit { std::vector<ExprPtr> elements; };
 struct MapEntry { ExprPtr key; ExprPtr value; };
 struct ExprMapLit { std::vector<MapEntry> entries; };
 struct ExprVariant { std::string variant; // Some/Ok/Err
                      ExprPtr value; };
 struct ExprGroup { ExprPtr inner; };
+struct ExprTuple { std::vector<ExprPtr> elements; };
+
+struct EnumConstruction {
+    TypeRef type;
+    size_t variant;
+    std::vector<TypeRef> parameters;
+};
 
 struct Expr {
     SourceLocation loc;
     std::variant<ExprIntLit, ExprFloatLit, ExprStringLit, ExprCharLit, ExprBoolLit, ExprNoneLit,
                  ExprName, ExprUnary, ExprBinary, ExprCall, ExprIndex, ExprMember,
-                 ExprStructInit, ExprListLit, ExprMapLit, ExprVariant, ExprGroup>
+                 ExprStructInit, ExprListLit, ExprMapLit, ExprVariant, ExprGroup, ExprTuple>
         node;
+    std::optional<EnumConstruction> enumConstruction;
 };
 
 struct BindingStmt {
@@ -90,11 +126,25 @@ struct IfStmt {
 struct WhileStmt { ExprPtr condition; BlockPtr body; };
 struct ForStmt { std::string varName; ExprPtr iterable; BlockPtr body; SourceLocation varLoc; };
 
+struct MatchPattern {
+    enum class Kind { Binding, Wildcard, Tuple, Variant };
+    Kind kind = Kind::Wildcard;
+    SourceLocation loc;
+    std::string qualifier;
+    std::string name;
+    std::vector<MatchPattern> children;
+    TypeRef type;
+    size_t constructor = 0;
+};
+
+struct MatchArm { MatchPattern pattern; BlockPtr body; };
+struct MatchStmt { ExprPtr value; std::vector<MatchArm> arms; };
+
 struct Block { std::vector<StmtPtr> statements; SourceLocation loc; };
 
 struct Stmt {
     SourceLocation loc;
-    std::variant<BindingStmt, ReturnStmt, BreakStmt, ContinueStmt, ExprStmt, IfStmt, WhileStmt, ForStmt> node;
+    std::variant<BindingStmt, ReturnStmt, BreakStmt, ContinueStmt, ExprStmt, IfStmt, WhileStmt, ForStmt, MatchStmt> node;
 };
 
 struct Param { std::string name; TypeNode type; SourceLocation loc; };
@@ -106,6 +156,7 @@ struct FunctionDecl {
     std::optional<TypeNode> returnType; // absent = Void
     BlockPtr body;
     SourceLocation loc;
+    std::vector<std::string> typeParameters;
 };
 
 struct FieldDecl {
@@ -120,7 +171,12 @@ struct StructDecl {
     std::string name;
     std::vector<FieldDecl> fields;
     SourceLocation loc;
+    std::vector<std::shared_ptr<FunctionDecl>> methods;
+    std::vector<std::string> typeParameters;
 };
+
+struct EnumCase { std::string name; std::vector<TypeNode> parameters; SourceLocation loc; };
+struct EnumDecl { bool isExport; std::string name; std::vector<EnumCase> cases; SourceLocation loc; };
 
 struct TestDecl {
     std::string name;
@@ -136,9 +192,14 @@ struct SourceFile {
     std::vector<ImportDecl> imports;
     std::vector<FunctionDecl> functions;
     std::vector<StructDecl> structs;
+    std::vector<EnumDecl> enums;
     std::vector<BindingStmt> bindings; // top-level var/const
     std::vector<TestDecl> tests;
     std::string path;
+    std::string packageName;
+    std::string packageVersion;
+    std::string nativeArchive;
+    bool isDependency = false;
 };
 
 } // namespace velo

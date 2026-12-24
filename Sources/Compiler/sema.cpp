@@ -1,4 +1,5 @@
 #include "Compiler/sema.hpp"
+#include <algorithm>
 #include <sstream>
 #include <cassert>
 #include <cmath>
@@ -8,15 +9,16 @@
 namespace velo {
 
 std::string TypeRef::str() const {
-    if (args.empty()) return name;
-    std::string s = name + "[";
+    if (args.empty()) return name.starts_with("$") ? name.substr(1) : name;
+    std::string s = name == "<tuple>" ? "(" : name + "[";
     for (size_t i = 0; i < args.size(); i++) { if (i) s += ", "; s += args[i].str(); }
-    s += "]";
+    s += name == "<tuple>" ? ")" : "]";
     return s;
 }
 
 bool typeEq(const TypeRef &a, const TypeRef &b) {
     if (a.name != b.name) return false;
+    if (!a.identity.empty() && !b.identity.empty() && a.identity != b.identity) return false;
     if (a.args.size() != b.args.size()) return false;
     for (size_t i = 0; i < a.args.size(); i++) if (!typeEq(a.args[i], b.args[i])) return false;
     return true;
@@ -24,7 +26,8 @@ bool typeEq(const TypeRef &a, const TypeRef &b) {
 
 static bool typesCompatible(const TypeRef &a, const TypeRef &b) {
     if (a.isUnknown() || b.isUnknown()) return true;
-    if (a.name != b.name || a.args.size() != b.args.size()) return false;
+    if (a.name != b.name || a.args.size() != b.args.size() ||
+        (!a.identity.empty() && !b.identity.empty() && a.identity != b.identity)) return false;
     for (size_t i = 0; i < a.args.size(); i++) {
         if (!typesCompatible(a.args[i], b.args[i])) return false;
     }
@@ -116,16 +119,46 @@ static bool isBuiltinTypeName(const std::string &n) {
 }
 
 TypeRef Sema::resolveType(const TypeNode &tn) {
-    TypeRef t;
-    t.name = tn.name;
-    for (auto &a : tn.args) t.args.push_back(resolveType(a));
-    return t;
+    return identifyType(typeFromNode(tn, typeBindings_), currentModule_);
+}
+
+TypeRef Sema::identifyType(TypeRef type, const std::string &module) {
+    for (auto &argument : type.args) argument = identifyType(std::move(argument), module);
+    if (!type.identity.empty()) return type;
+    auto structures = moduleAllStructs.find(module);
+    auto enumerations = moduleEnums_.find(module);
+    if ((structures != moduleAllStructs.end() && structures->second.contains(type.name)) ||
+        (enumerations != moduleEnums_.end() && enumerations->second.contains(type.name))) {
+        type.identity = moduleIdentities_[module];
+        return type;
+    }
+    const auto structure = structs_.find(type.name);
+    const auto enumeration = enums_.find(type.name);
+    if (structure != structs_.end()) {
+        for (const auto &[owner, definitions] : moduleAllStructs) {
+            auto definition = definitions.find(type.name);
+            if (definition != definitions.end() && definition->second.loc.file == structure->second.loc.file) {
+                type.identity = moduleIdentities_[owner];
+                break;
+            }
+        }
+    } else if (enumeration != enums_.end()) {
+        for (const auto &[owner, definitions] : moduleEnums_) {
+            auto definition = definitions.find(type.name);
+            if (definition != definitions.end() && definition->second == enumeration->second) {
+                type.identity = moduleIdentities_[owner];
+                break;
+            }
+        }
+    }
+    return type;
 }
 
 bool Sema::isTypeKnown(const std::string &n) const {
     return n == "Int" || n == "Float" || n == "Bool" || n == "String" || n == "Char" || n == "Void" ||
            n == "List" || n == "Map" || n == "Option" || n == "Result" ||
-           isErrorTypeName(n) || structs_.count(n) || n == "<error>";
+           isErrorTypeName(n) || structs_.count(n) || enums_.count(n) || typeBindings_.contains(n) ||
+           n == "<tuple>" || n == "<error>";
 }
 
 void Sema::validateType(const TypeNode &tn) {
@@ -137,10 +170,30 @@ void Sema::validateType(const TypeNode &tn) {
     else if (tn.name == "Map" && tn.args.size() != 2) diags_.error("E0301", "Map expects 2 type arguments", tn.loc);
     else if (tn.name == "Option" && tn.args.size() != 1) diags_.error("E0301", "Option expects 1 type argument", tn.loc);
     else if (tn.name == "Result" && tn.args.size() != 2) diags_.error("E0301", "Result expects 2 type arguments", tn.loc);
+    else if (enums_.contains(tn.name) && !tn.args.empty()) {
+        diags_.error("E0301", "Enumeration does not take type arguments", tn.loc);
+    }
+    else if (auto structure = structs_.find(tn.name); structure != structs_.end() &&
+             structure->second.typeParameters.size() != tn.args.size()) {
+        diags_.error("E0301", "Incorrect number of type arguments for '" + tn.name + "'", tn.loc);
+    }
+    else if (typeBindings_.contains(tn.name) && !tn.args.empty()) {
+        diags_.error("E0301", "Type parameters do not take type arguments", tn.loc);
+    }
     else if ((tn.name == "Int" || tn.name == "Float" || tn.name == "Bool" || tn.name == "String" || tn.name == "Char" || tn.name == "Void") && !tn.args.empty()) {
         diags_.error("E0301", tn.name + " does not take type arguments", tn.loc);
     }
     for (auto &a : tn.args) validateType(a);
+    if (auto structure = structs_.find(tn.name); structure != structs_.end() && !structure->second.typeParameters.empty()) {
+        for (const auto &argument : tn.args) {
+            if (argument.isVoid()) diags_.error("E0350", "Type arguments must have a value type", argument.loc);
+        }
+    }
+    if (tn.name == "<tuple>") {
+        for (const auto &element : tn.args) {
+            if (element.isVoid()) diags_.error("E0341", "Tuple elements must have a value type", element.loc);
+        }
+    }
     if (tn.name == "Map" && tn.args.size() == 2) {
         const std::string &k = tn.args[0].name;
         if (!(k == "String" || k == "Int" || k == "Float" || k == "Bool" || k == "Char" || k == "<unknown>" || k == "<error>")) {
@@ -186,11 +239,13 @@ bool Sema::checkMutablePath(const Expr &e, const SourceLocation &loc) {
 }
 
 void Sema::registerModule(const SourceFile &sf) {
+    moduleIdentities_[sf.moduleName] = sf.packageName + '\0' + sf.packageVersion + '\0' + sf.moduleName;
     ModuleInfo &mi = modules[sf.moduleName];
     mi.name = sf.moduleName;
     if (mi.file.empty()) mi.file = sf.path;
     for (auto &fn : sf.functions) {
         Symbol s; s.name = fn.name; s.isFunc = true; s.isExport = fn.isExport; s.module = sf.moduleName; s.file = sf.path;
+        s.function = &fn;
         for (auto &p : fn.params) s.paramTypes.push_back(resolveType(p.type));
         if (fn.returnType) s.returnType = resolveType(*fn.returnType); else s.returnType = builtin("Void");
         s.type = s.returnType;
@@ -205,6 +260,22 @@ void Sema::registerModule(const SourceFile &sf) {
             mi.exports[sd.name] = s;
             moduleStructs[sf.moduleName][sd.name] = sd;
         }
+    }
+    for (const auto &enumeration : sf.enums) {
+        auto &registry = moduleEnums_[sf.moduleName];
+        if (!registry.emplace(enumeration.name, &enumeration).second ||
+            mi.members.contains(enumeration.name) || isBuiltinTypeName(enumeration.name)) {
+            diags_.error("E0300", "Redeclaration of '" + enumeration.name + "'", enumeration.loc);
+        }
+        Symbol symbol;
+        symbol.name = enumeration.name;
+        symbol.type = builtin(enumeration.name);
+        symbol.isType = true;
+        symbol.isExport = enumeration.isExport;
+        symbol.module = sf.moduleName;
+        symbol.file = sf.path;
+        mi.members.emplace(enumeration.name, symbol);
+        if (enumeration.isExport) mi.exports.emplace(enumeration.name, symbol);
     }
     for (auto &b : sf.bindings) {
         Symbol s; s.name = b.name; s.isConst = b.isConst; s.isExport = b.isExport; s.module = sf.moduleName; s.file = sf.path;
@@ -224,6 +295,7 @@ void Sema::check(const SourceFile &sf) {
     importedModules_.clear();
     scopes_.clear();
     structs_.clear();
+    enums_ = moduleEnums_[currentModule_];
     pushScope(); // module scope
 
     // preload struct definitions from other files of the same module
@@ -275,11 +347,16 @@ void Sema::check(const SourceFile &sf) {
             continue;
         }
         addModuleSym(imp.name);
+        for (const auto &[name, enumeration] : moduleEnums_[imp.name]) {
+            if (enumeration->isExport && (structs_.contains(name) || !enums_.emplace(name, enumeration).second)) {
+                diags_.error("E0338", "Ambiguous enumeration type '" + name + "'", imp.loc);
+            }
+        }
         // make exported struct types available for annotations and initializers
         auto ms = moduleStructs.find(imp.name);
         if (ms != moduleStructs.end()) {
             for (auto &kv : ms->second) {
-                if (structs_.count(kv.first)) {
+                if (structs_.count(kv.first) || enums_.contains(kv.first)) {
                     diags_.error("E0338", "Ambiguous struct type '" + kv.first + "' from multiple modules", imp.loc);
                 } else {
                     structs_[kv.first] = kv.second;
@@ -308,20 +385,43 @@ void Sema::check(const SourceFile &sf) {
             continue;
         }
         Symbol s; s.name = fn.name; s.isFunc = true; s.isExport = fn.isExport; s.module = currentModule_; s.file = sf.path;
+        s.function = &fn;
+        typeBindings_ = declareTypeParameters(fn.typeParameters, fn.loc);
         for (auto &p : fn.params) { validateType(p.type); s.paramTypes.push_back(resolveType(p.type)); }
         if (fn.returnType) { validateType(*fn.returnType); s.returnType = resolveType(*fn.returnType); } else s.returnType = builtin("Void");
         s.type = s.returnType;
         declare(s, fn.loc);
+        typeBindings_.clear();
     }
 
     // check struct fields
     for (auto &sd : sf.structs) checkStruct(sd);
+    for (const auto &enumeration : sf.enums) {
+        std::set<std::string> names;
+        for (const auto &variant : enumeration.cases) {
+            if (!names.insert(variant.name).second) {
+                diags_.error("E0342", "Duplicate variant '" + variant.name + "'", variant.loc);
+            }
+            for (const auto &parameter : variant.parameters) {
+                validateType(parameter);
+                if (parameter.isVoid()) diags_.error("E0341", "Variant payloads must have a value type", parameter.loc);
+            }
+        }
+    }
 
     // top-level bindings
     for (auto &b : sf.bindings) checkBinding(b, true);
 
     // check functions
-    for (auto &fn : sf.functions) checkFunction(fn);
+    for (auto &fn : sf.functions) {
+        typeBindings_ = declareTypeParameters(fn.typeParameters, fn.loc, false);
+        checkFunction(fn);
+    }
+    for (const auto &structure : sf.structs) {
+        typeBindings_ = declareTypeParameters(structure.typeParameters, structure.loc, false);
+        for (const auto &method : structure.methods) checkFunction(*method);
+    }
+    typeBindings_.clear();
 
     // tests: only in test context, but we still typecheck them
     for (auto &t : sf.tests) {
@@ -338,6 +438,7 @@ void Sema::check(const SourceFile &sf) {
 }
 
 void Sema::checkStruct(const StructDecl &sd) {
+    typeBindings_ = declareTypeParameters(sd.typeParameters, sd.loc);
     std::set<std::string> seen;
     for (auto &f : sd.fields) {
         if (seen.count(f.name)) diags_.error("E0304", "Duplicate field '" + f.name + "' in struct '" + sd.name + "'", f.loc);
@@ -345,6 +446,79 @@ void Sema::checkStruct(const StructDecl &sd) {
         validateType(f.type);
         resolveType(f.type);
     }
+    for (const auto &method : sd.methods) {
+        if (!seen.insert(method->name).second) {
+            diags_.error("E0348", "Name '" + method->name + "' is already used in structure '" + sd.name + "'", method->loc);
+        }
+        auto receiver = builtin(sd.name);
+        for (const auto &parameter : sd.typeParameters) receiver.args.push_back(typeBindings_.at(parameter));
+        if (method->params.empty() || method->params.front().name != "Self" ||
+            !typeEq(resolveType(method->params.front().type), receiver)) {
+            diags_.error("E0349", "Method requires 'Self: " + receiver.str() + "' as its first parameter", method->loc);
+        }
+        if (!method->typeParameters.empty()) diags_.error("E0350", "Methods cannot declare additional type parameters", method->loc);
+        for (const auto &parameter : method->params) validateType(parameter.type);
+        if (method->returnType) validateType(*method->returnType);
+    }
+    typeBindings_.clear();
+}
+
+std::optional<TypeRef> Sema::checkMethodCall(ExprCall &call, ExprMember &member, const SourceLocation &loc) {
+    if (auto *name = std::get_if<ExprName>(&member.object->node)) {
+        const auto *symbol = lookup(name->name);
+        if ((!symbol || symbol->isModule) &&
+            (isBuiltinModuleName(name->name) || name->name == "Console" ||
+             name->name == "Process" || modules.contains(name->name))) return std::nullopt;
+    }
+    auto receiver = inferExpr(*member.object);
+    auto entry = structs_.find(receiver.name);
+    const FunctionDecl *method = nullptr;
+    const StructDecl *structure = nullptr;
+    std::string owner;
+    if (entry != structs_.end()) {
+        structure = &entry->second;
+        for (const auto &decl : structure->methods) {
+            if (decl->name == member.member) { method = decl.get(); break; }
+        }
+        for (const auto &[module, structs] : moduleAllStructs) {
+            auto definition = structs.find(structure->name);
+            if (definition != structs.end() && definition->second.loc.file == structure->loc.file) {
+                owner = module;
+                break;
+            }
+        }
+    }
+    if (!method) {
+        if (!receiver.isUnknown()) diags_.error("E0326", "Type '" + receiver.str() + "' has no method '" + member.member + "'", loc);
+        for (auto &arg : call.args) inferExpr(*arg);
+        return builtin("<unknown>");
+    }
+    if (owner != currentModule_ && (!structure->isExport || !method->isExport)) {
+        diags_.error("E0337", "Method '" + method->name + "' is private", loc);
+    }
+    if (!call.typeArguments.empty()) diags_.error("E0350", "Methods do not take explicit type arguments", loc);
+    if (call.args.size() + 1 != method->params.size()) {
+        diags_.error("E0325", "Incorrect number of arguments for method '" + method->name + "'", loc);
+    }
+    ResolvedCall resolved;
+    resolved.module = owner;
+    resolved.name = structure->name + "$" + method->name;
+    resolved.hasReceiver = true;
+    resolved.typeArguments = receiver.args;
+    const auto bindings = bindTypeArguments(structure->typeParameters, receiver.args);
+    for (const auto &parameter : method->params) resolved.parameters.push_back(typeFromNode(parameter.type, bindings));
+    resolved.result = method->returnType ? identifyType(typeFromNode(*method->returnType, bindings), owner) : builtin("Void");
+    for (size_t i = 0; i < call.args.size(); ++i) {
+        auto actual = inferExpr(*call.args[i]);
+        if (i + 1 < resolved.parameters.size() && !typesCompatible(resolved.parameters[i + 1], actual) &&
+            !emptyCollectionFits(actual, resolved.parameters[i + 1])) {
+            diags_.error("E0305", "Method argument expects '" + resolved.parameters[i + 1].str() +
+                         "' but got '" + actual.str() + "'", call.args[i]->loc);
+        }
+    }
+    auto result = resolved.result;
+    call.resolved = std::move(resolved);
+    return result;
 }
 
 void Sema::checkBinding(const BindingStmt &b, bool topLevel) {
@@ -405,6 +579,10 @@ static bool blockAlwaysReturns(const Block &bl) {
             for (auto &e : ifs->elifs) if (!branchAlwaysReturns(e)) return false;
             return blockAlwaysReturns(*(*ifs->elseBlock));
         }
+        if (auto *match = std::get_if<MatchStmt>(&st.node)) {
+            for (const auto &arm : match->arms) if (!blockAlwaysReturns(*arm.body)) return false;
+            return !match->arms.empty();
+        }
         // plain expression/binding/loop does not guarantee return
         return false;
     }
@@ -458,6 +636,10 @@ static std::string rootName(const Expr &e) {
 }
 
 void Sema::checkStmt(Stmt &s) {
+    if (auto *match = std::get_if<MatchStmt>(&s.node)) {
+        checkMatch(*match, s.loc);
+        return;
+    }
     if (auto *b = std::get_if<BindingStmt>(&s.node)) {
         // local binding
         TypeRef initT = inferExpr(*b->init);
@@ -490,8 +672,7 @@ void Sema::checkStmt(Stmt &s) {
             TypeRef vt = inferExpr(*(*r->value));
             if (currentReturn_->name == "Void") {
                 diags_.error("E0308", "Void function cannot return a value", s.loc);
-            } else if (!vt.isUnknown() && !typesCompatible(vt, *currentReturn_)) {
-                // allow None for Option
+            } else if (!contextualTypeCompatible(*currentReturn_, vt)) {
                 diags_.error("E0308", "Return type mismatch: expected '" + currentReturn_->str() + "' but got '" + vt.str() + "'", s.loc);
             }
         } else {
@@ -636,6 +817,15 @@ static bool parseI64(const std::string &s, int64_t &out) {
 }
 
 TypeRef Sema::inferExpr(Expr &e) {
+    if (auto *tuple = std::get_if<ExprTuple>(&e.node)) {
+        TypeRef type{"<tuple>", {}};
+        for (const auto &element : tuple->elements) {
+            auto member = inferExpr(*element);
+            if (member.name == "Void") diags_.error("E0341", "Tuple elements must have a value type", element->loc);
+            type.args.push_back(std::move(member));
+        }
+        return type;
+    }
     if (auto *il = std::get_if<ExprIntLit>(&e.node)) {
         int64_t v = 0;
         // validate range
@@ -684,6 +874,10 @@ TypeRef Sema::inferExpr(Expr &e) {
         }
         if (sym->isModule) return TypeRef{"<module>", {}};
         if (sym->isFunc) return sym->returnType.name.empty() ? builtin("Void") : sym->returnType;
+        if (sym->type.name == "Void") {
+            diags_.error("E0341", "'" + nm->name + "' does not contain a value", e.loc);
+            return builtin("<unknown>");
+        }
         return sym->type;
     }
     if (auto *un = std::get_if<ExprUnary>(&e.node)) {
@@ -724,6 +918,10 @@ TypeRef Sema::inferExpr(Expr &e) {
             return builtin("Bool");
         }
         if (op == "==" || op == "!=") {
+            if (containsTypeParameter(lt) || containsTypeParameter(rt)) {
+                diags_.error("E0350", "Equality requires types that are known in the generic body", e.loc);
+                return builtin("Bool");
+            }
             if (!lt.isUnknown() && !rt.isUnknown() && !typesCompatible(lt, rt)) {
                 // allow comparing None with Option
                 bool ok = false;
@@ -757,12 +955,21 @@ TypeRef Sema::inferExpr(Expr &e) {
         return builtin("<unknown>");
     }
     if (auto *call = std::get_if<ExprCall>(&e.node)) {
+        if (auto *member = std::get_if<ExprMember>(&call->callee->node)) {
+            if (auto type = checkEnumConstruction(e, *member, &call->args)) {
+                if (!call->typeArguments.empty()) diags_.error("E0350", "Variants do not take type arguments", e.loc);
+                return *type;
+            }
+            if (auto type = checkMethodCall(*call, *member, e.loc)) return *type;
+        }
         // resolve callee
         // cases: name(), module.func(), expr()
         if (auto *nm = std::get_if<ExprName>(&call->callee->node)) {
             Symbol *sym = lookup(nm->name);
             if (!sym) { diags_.error("E0318", "Unknown function '" + nm->name + "'", e.loc); for(auto&a:call->args) inferExpr(*a); return builtin("<unknown>"); }
             if (!sym->isFunc) { diags_.error("E0324", "'" + nm->name + "' is not a function", e.loc); for(auto&a:call->args) inferExpr(*a); return builtin("<unknown>"); }
+            if (sym->function && !sym->function->typeParameters.empty()) return checkGenericCall(*call, *sym, e.loc);
+            if (!call->typeArguments.empty()) diags_.error("E0350", "Function does not take type arguments", e.loc);
             if (call->args.size() != sym->paramTypes.size()) {
                 diags_.error("E0325", "Function '" + nm->name + "' expects " + std::to_string(sym->paramTypes.size()) + " arguments, got " + std::to_string(call->args.size()), e.loc);
             }
@@ -785,6 +992,15 @@ TypeRef Sema::inferExpr(Expr &e) {
             if (auto *mn = std::get_if<ExprName>(&mem->object->node)) {
                 std::string mod = mn->name;
                 std::string fnm = mem->member;
+                auto imported = modules.find(mod);
+                if (imported != modules.end() && importedModules_.contains(mod)) {
+                    auto function = imported->second.exports.find(fnm);
+                    if (function != imported->second.exports.end() && function->second.function &&
+                        !function->second.function->typeParameters.empty()) {
+                        return checkGenericCall(*call, function->second, e.loc);
+                    }
+                }
+                if (!call->typeArguments.empty()) diags_.error("E0350", "Function does not take type arguments", e.loc);
                 // import enforcement
                 if (mod == "Console" || mod == "Process") {
                     if (!importedModules_.count("Core"))
@@ -827,6 +1043,9 @@ TypeRef Sema::inferExpr(Expr &e) {
 
                 // Core
                 if (mod == "Core" && fnm == "ToFloat") return checkArgs({builtin("Int")}, builtin("Float"));
+                if (mod == "Core" && fnm == "ToFloatExact") {
+                    return checkArgs({builtin("Int")}, TypeRef{"Result", {builtin("Float"), builtin("ConversionError")}});
+                }
                 if (mod == "Core" && fnm == "ToInt") return checkArgs({builtin("Float")}, TypeRef{"Result",{builtin("Int"), builtin("ConversionError")}});
                 if (mod == "Core" && fnm == "ToString") {
                     // one arg, multiple accepted types
@@ -855,6 +1074,29 @@ TypeRef Sema::inferExpr(Expr &e) {
                 if (mod == "CoreText" && fnm == "ParseFloat") return checkArgs({builtin("String")}, TypeRef{"Result",{builtin("Float"), builtin("TextError")}});
 
                 // CoreCollections
+                if (mod == "CoreCollections" && (fnm == "Get" || fnm == "Concat")) {
+                    if (call->args.size() != 2) {
+                        diags_.error("E0325", "CoreCollections." + fnm + " expects 2 arguments", e.loc);
+                        for (auto &arg : call->args) inferExpr(*arg);
+                        return builtin("<unknown>");
+                    }
+                    TypeRef left = inferExpr(*call->args[0]);
+                    TypeRef right = inferExpr(*call->args[1]);
+                    if (left.name != "List" || left.args.size() != 1) {
+                        if (!left.isUnknown()) diags_.error("E0305", "Expected a List", call->args[0]->loc);
+                        return builtin("<unknown>");
+                    }
+                    if (fnm == "Get") {
+                        if (!typesCompatible(right, builtin("Int"))) {
+                            diags_.error("E0305", "List index must be Int", call->args[1]->loc);
+                        }
+                        return TypeRef{"Option", {left.args[0]}};
+                    }
+                    if (!typesCompatible(left, right)) {
+                        diags_.error("E0305", "Both lists must have the same element type", call->args[1]->loc);
+                    }
+                    return left.args[0].isUnknown() ? right : left;
+                }
                 if (mod == "CoreCollections" && (fnm == "Length")) {
                     if (call->args.size()!=1) { diags_.error("E0325", "CoreCollections.Length expects 1 argument", e.loc); return builtin("Int"); }
                     TypeRef at = inferExpr(*call->args[0]);
@@ -940,6 +1182,9 @@ TypeRef Sema::inferExpr(Expr &e) {
                 if (mod == "CoreTesting" && fnm == "AssertEqual") {
                     if (call->args.size()!=2) { diags_.error("E0325","CoreTesting.AssertEqual expects 2 arguments", e.loc); for(auto&a:call->args) inferExpr(*a); return builtin("Void"); }
                     TypeRef a = inferExpr(*call->args[0]); TypeRef b = inferExpr(*call->args[1]);
+                    if (containsTypeParameter(a) || containsTypeParameter(b)) {
+                        diags_.error("E0350", "AssertEqual requires types that are known in the generic body", e.loc);
+                    }
                     if (!a.isUnknown() && !b.isUnknown() && !typesCompatible(a,b)) diags_.error("E0305","AssertEqual expects values of the same type", e.loc);
                     return builtin("Void");
                 }
@@ -994,6 +1239,7 @@ TypeRef Sema::inferExpr(Expr &e) {
         return builtin("<unknown>");
     }
     if (auto *mem = std::get_if<ExprMember>(&e.node)) {
+        if (auto type = checkEnumConstruction(e, *mem, nullptr)) return *type;
         // could be module.something or struct field
         if (auto *mn = std::get_if<ExprName>(&mem->object->node)) {
             std::string mod = mn->name;
@@ -1036,8 +1282,9 @@ TypeRef Sema::inferExpr(Expr &e) {
         }
         if (structs_.count(ot.name)) {
             auto &sd = structs_[ot.name];
+            auto bindings = bindTypeArguments(sd.typeParameters, ot.args);
             for (auto &f : sd.fields) {
-                if (f.name == mem->member) return resolveType(f.type);
+                if (f.name == mem->member) return typeFromNode(f.type, bindings);
             }
             diags_.error("E0328", "Struct '" + ot.name + "' has no field '" + mem->member + "'", e.loc);
             return builtin("<unknown>");
@@ -1053,6 +1300,10 @@ TypeRef Sema::inferExpr(Expr &e) {
             return builtin("<unknown>");
         }
         auto &sd = structs_[si->name];
+        TypeNode declared{si->name, si->typeArguments, e.loc};
+        validateType(declared);
+        auto type = resolveType(declared);
+        auto bindings = bindTypeArguments(sd.typeParameters, type.args);
         std::set<std::string> seen;
         for (auto &f : si->fields) {
             if (seen.count(f.name)) diags_.error("E0330", "Duplicate field '" + f.name + "' in initializer", f.loc);
@@ -1061,7 +1312,7 @@ TypeRef Sema::inferExpr(Expr &e) {
             for (auto &sf : sd.fields) {
                 if (sf.name == f.name) {
                     found = true;
-                    TypeRef ft = resolveType(sf.type);
+                    TypeRef ft = typeFromNode(sf.type, bindings);
                     TypeRef vt = inferExpr(*f.value);
                     if (!vt.isUnknown() && !typesCompatible(ft, vt)) {
                         bool ok=false;
@@ -1077,7 +1328,7 @@ TypeRef Sema::inferExpr(Expr &e) {
         for (auto &sf : sd.fields) {
             if (!seen.count(sf.name)) diags_.error("E0331", "Missing field '" + sf.name + "' in initializer of '" + si->name + "'", e.loc);
         }
-        return builtin(si->name);
+        return type;
     }
     if (auto *ll = std::get_if<ExprListLit>(&e.node)) {
         if (ll->elements.empty()) return TypeRef{"List", {builtin("<unknown>")}};

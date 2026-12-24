@@ -62,9 +62,7 @@ Codegen::VarInfo* Codegen::lookupVar(const std::string &name) {
 }
 
 TypeRef Codegen::resolveTypeNode(const TypeNode &tn) {
-    TypeRef t; t.name = tn.name;
-    for (auto &a : tn.args) t.args.push_back(resolveTypeNode(a));
-    return t;
+    return typeFromNode(tn, typeBindings_);
 }
 
 bool Codegen::isValueType(const TypeRef &t) const {
@@ -147,6 +145,9 @@ void Codegen::collectStrings(const Expr &e) {
     if (auto *ml = std::get_if<ExprMapLit>(&e.node)) { for (auto &en : ml->entries) { collectStrings(*en.key); collectStrings(*en.value); } }
     if (auto *v = std::get_if<ExprVariant>(&e.node)) collectStrings(*v->value);
     if (auto *g = std::get_if<ExprGroup>(&e.node)) collectStrings(*g->inner);
+    if (auto *tuple = std::get_if<ExprTuple>(&e.node)) {
+        for (const auto &element : tuple->elements) collectStrings(*element);
+    }
 }
 
 void Codegen::collectStringsInBlock(const Block &b) {
@@ -160,6 +161,10 @@ void Codegen::collectStringsInBlock(const Block &b) {
             if (ifs->elseBlock) collectStringsInBlock(*(*ifs->elseBlock));
         } else if (auto *ws = std::get_if<WhileStmt>(&s.node)) { collectStrings(*ws->condition); collectStringsInBlock(*ws->body); }
         else if (auto *fs = std::get_if<ForStmt>(&s.node)) { collectStrings(*fs->iterable); collectStringsInBlock(*fs->body); }
+        else if (auto *match = std::get_if<MatchStmt>(&s.node)) {
+            collectStrings(*match->value);
+            for (const auto &arm : match->arms) collectStringsInBlock(*arm.body);
+        }
     };
     for (auto &st : b.statements) walkStmt(*st);
 }
@@ -176,6 +181,10 @@ void Codegen::emitRuntimeDecls() {
     out_ << "declare void @velo_runtime_shutdown()\n";
     out_ << "declare i8* @velo_alloc(i64)\n";
     out_ << "declare i8* @velo_alloc_obj(i32, i8*, i8*, i64)\n";
+    out_ << "declare i8* @velo_aggregate_new(i32, i64)\n";
+    out_ << "declare i32 @velo_aggregate_variant(i8*)\n";
+    out_ << "declare i8* @velo_aggregate_get(i8*, i64)\n";
+    out_ << "declare void @velo_aggregate_set(i8*, i64, i8*)\n";
     out_ << "declare i8* @velo_value_clone(i8*)\n";
     out_ << "declare i1 @velo_value_equal(i8*, i8*)\n";
     out_ << "declare %VeloString* @velo_string_from_cstr(i8*)\n";
@@ -200,11 +209,14 @@ void Codegen::emitRuntimeDecls() {
     out_ << "declare %VeloResult* @velo_console_read_line()\n";
     out_ << "declare %VeloList* @velo_process_arguments()\n";
     out_ << "declare double @velo_to_float(i64)\n";
+    out_ << "declare %VeloResult* @velo_to_float_exact(i64)\n";
     out_ << "declare %VeloResult* @velo_to_int(double)\n";
     out_ << "declare %VeloList* @velo_list_new()\n";
     out_ << "declare %VeloList* @velo_list_clone(%VeloList*)\n";
     out_ << "declare void @velo_list_append_inplace(%VeloList*, i8*)\n";
     out_ << "declare %VeloList* @velo_list_append(%VeloList*, i8*)\n";
+    out_ << "declare %VeloList* @velo_list_concat(%VeloList*, %VeloList*)\n";
+    out_ << "declare %VeloOption* @velo_list_get_option(%VeloList*, i64)\n";
     out_ << "declare %VeloList* @velo_list_remove_at(%VeloList*, i64)\n";
     out_ << "declare i64 @velo_list_length(%VeloList*)\n";
     out_ << "declare i8* @velo_list_get(%VeloList*, i64)\n";
@@ -298,6 +310,14 @@ const StructDecl* Codegen::findStruct(const std::string &name) {
         auto it = mit->second.find(name);
         if (it != mit->second.end()) return it->second;
     }
+    if (currentFile_) {
+        for (const auto &import : currentFile_->imports) {
+            auto module = moduleStructs_.find(import.name);
+            if (module == moduleStructs_.end()) continue;
+            auto structure = module->second.find(name);
+            if (structure != module->second.end() && structure->second->isExport) return structure->second;
+        }
+    }
     for (auto &kv : moduleStructs_) {
         auto it = kv.second.find(name);
         if (it != kv.second.end()) return it->second;
@@ -330,6 +350,12 @@ std::string Codegen::equalSymbol(const StructDecl *sd) const {
 // ------------------------------------------------------------------
 
 TypeRef Codegen::inferType(const Expr &e) {
+    if (e.enumConstruction) return e.enumConstruction->type;
+    if (auto *tuple = std::get_if<ExprTuple>(&e.node)) {
+        TypeRef type{"<tuple>", {}};
+        for (const auto &element : tuple->elements) type.args.push_back(inferType(*element));
+        return type;
+    }
     if (std::holds_alternative<ExprIntLit>(e.node)) return TypeRef{"Int", {}};
     if (std::holds_alternative<ExprFloatLit>(e.node)) return TypeRef{"Float", {}};
     if (std::holds_alternative<ExprStringLit>(e.node)) return TypeRef{"String", {}};
@@ -361,6 +387,7 @@ TypeRef Codegen::inferType(const Expr &e) {
         return lt;
     }
     if (auto *c = std::get_if<ExprCall>(&e.node)) {
+        if (c->resolved) return substituteType(c->resolved->result, typeBindings_);
         if (auto *nm = std::get_if<ExprName>(&c->callee->node)) {
             if (const FunctionDecl *fn = findFunction(currentModule_, nm->name)) {
                 if (fn->returnType) return resolveTypeNode(*fn->returnType);
@@ -374,6 +401,7 @@ TypeRef Codegen::inferType(const Expr &e) {
                 if (mod == "Console" && fnm == "ReadLine") return TypeRef{"Result", {TypeRef{"Option", {TypeRef{"String", {}}}}, TypeRef{"IOError", {}}}};
                 if (mod == "Process" && fnm == "Arguments") return TypeRef{"List", {TypeRef{"String", {}}}};
                 if (mod == "Core" && fnm == "ToFloat") return TypeRef{"Float", {}};
+                if (mod == "Core" && fnm == "ToFloatExact") return TypeRef{"Result", {TypeRef{"Float", {}}, TypeRef{"ConversionError", {}}}};
                 if (mod == "Core" && fnm == "ToInt") return TypeRef{"Result", {TypeRef{"Int", {}}, TypeRef{"ConversionError", {}}}};
                 if (mod == "Core" && fnm == "ToString") return TypeRef{"String", {}};
                 if (mod == "CoreText" && fnm == "Length") return TypeRef{"Int", {}};
@@ -383,6 +411,14 @@ TypeRef Codegen::inferType(const Expr &e) {
                 if (mod == "CoreText" && fnm == "ParseInt") return TypeRef{"Result", {TypeRef{"Int", {}}, TypeRef{"TextError", {}}}};
                 if (mod == "CoreText" && fnm == "ParseFloat") return TypeRef{"Result", {TypeRef{"Float", {}}, TypeRef{"TextError", {}}}};
                 if (mod == "CoreCollections" && fnm == "Length") return TypeRef{"Int", {}};
+                if (mod == "CoreCollections" && fnm == "Get" && !c->args.empty()) {
+                    auto list = inferType(*c->args[0]);
+                    if (isList(list)) return TypeRef{"Option", {list.args[0]}};
+                }
+                if (mod == "CoreCollections" && fnm == "Concat" && c->args.size() == 2) {
+                    auto list = inferType(*c->args[0]);
+                    return isList(list) && !list.args[0].isUnknown() ? list : inferType(*c->args[1]);
+                }
                 if (mod == "CoreCollections" && (fnm == "Append" || fnm == "RemoveAt" || fnm == "Insert" || fnm == "Remove")) {
                     if (!c->args.empty()) return inferType(*c->args[0]);
                 }
@@ -423,11 +459,14 @@ TypeRef Codegen::inferType(const Expr &e) {
             if (m->member == "Code" || m->member == "Message") return TypeRef{"String", {}};
         }
         if (const StructDecl *sd = findStruct(ot.name)) {
-            for (auto &f : sd->fields) if (f.name == m->member) return resolveTypeNode(f.type);
+            auto bindings = bindTypeArguments(sd->typeParameters, ot.args);
+            for (auto &f : sd->fields) if (f.name == m->member) return typeFromNode(f.type, bindings);
         }
         return TypeRef{"<unknown>", {}};
     }
-    if (auto *si = std::get_if<ExprStructInit>(&e.node)) return TypeRef{si->name, {}};
+    if (auto *si = std::get_if<ExprStructInit>(&e.node)) {
+        return resolveTypeNode(TypeNode{si->name, si->typeArguments, e.loc});
+    }
     if (auto *ll = std::get_if<ExprListLit>(&e.node)) {
         if (ll->elements.empty()) {
             if (hasExpected_ && expectedType_.name == "List") return expectedType_;
@@ -479,9 +518,7 @@ Codegen::RVal Codegen::emitClone(RVal v, const TypeRef &t) {
     } else if (t.name == "Result") {
         out_ << "  " << r << " = call %VeloResult* @velo_result_clone(%VeloResult* " << v.val << ")\n";
     } else {
-        const StructDecl *sd = findStruct(t.name);
-        if (!sd) return v;
-        out_ << "  " << r << " = call i8* @" << cloneSymbol(sd) << "(i8* " << v.val << ")\n";
+        out_ << "  " << r << " = call i8* @velo_value_clone(i8* " << v.val << ")\n";
     }
     return {r, t};
 }
@@ -692,6 +729,17 @@ Codegen::RVal Codegen::emitBinary(const ExprBinary &b, const SourceLocation &loc
 }
 
 Codegen::RVal Codegen::emitExpr(const Expr &e) {
+    if (e.enumConstruction) {
+        const auto &construction = *e.enumConstruction;
+        if (auto *call = std::get_if<ExprCall>(&e.node)) {
+            return emitAggregate(construction.type, construction.variant, call->args, construction.parameters);
+        }
+        return emitAggregate(construction.type, construction.variant, {}, {});
+    }
+    if (auto *tuple = std::get_if<ExprTuple>(&e.node)) {
+        auto type = hasExpected_ && expectedType_.name == "<tuple>" ? expectedType_ : inferType(e);
+        return emitAggregate(type, 0, tuple->elements, type.args);
+    }
     if (auto *il = std::get_if<ExprIntLit>(&e.node)) {
         if (il->text == "9223372036854775808") return {"-9223372036854775808", TypeRef{"Int", {}}};
         return {il->text, TypeRef{"Int", {}}};
@@ -854,11 +902,17 @@ Codegen::RVal Codegen::emitExpr(const Expr &e) {
             }
         }
         if (const StructDecl *sd = findStruct(obj.type.name)) {
+            auto bindings = bindTypeArguments(sd->typeParameters, obj.type.args);
             int idx = -1; TypeRef ft;
             for (size_t i = 0; i < sd->fields.size(); i++) {
-                if (sd->fields[i].name == mem->member) { idx = (int)i; ft = resolveTypeNode(sd->fields[i].type); break; }
+                if (sd->fields[i].name == mem->member) { idx = (int)i; ft = typeFromNode(sd->fields[i].type, bindings); break; }
             }
             if (idx >= 0) {
+                if (!sd->typeParameters.empty()) {
+                    std::string raw = newTmp();
+                    out_ << "  " << raw << " = call i8* @velo_aggregate_get(i8* " << obj.val << ", i64 " << idx << ")\n";
+                    return emitUnbox(raw, ft);
+                }
                 std::string stName = structTypeName(sd, structKeyFor(sd));
                 std::string typed = newTmp();
                 out_ << "  " << typed << " = bitcast i8* " << obj.val << " to " << stName << "*\n";
@@ -874,6 +928,27 @@ Codegen::RVal Codegen::emitExpr(const Expr &e) {
     if (auto *si = std::get_if<ExprStructInit>(&e.node)) {
         const StructDecl *sd = findStruct(si->name);
         if (!sd) return {"null", TypeRef{si->name, {}}};
+        if (!sd->typeParameters.empty()) {
+            auto type = resolveTypeNode(TypeNode{si->name, si->typeArguments, e.loc});
+            auto bindings = bindTypeArguments(sd->typeParameters, type.args);
+            std::string result = newTmp();
+            out_ << "  " << result << " = call i8* @velo_aggregate_new(i32 0, i64 " << sd->fields.size() << ")\n";
+            auto previousType = expectedType_;
+            bool previouslyExpected = hasExpected_;
+            for (size_t i = 0; i < sd->fields.size(); ++i) {
+                const auto &field = sd->fields[i];
+                auto initializer = std::ranges::find(si->fields, field.name, &FieldInit::name);
+                auto fieldType = typeFromNode(field.type, bindings);
+                expectedType_ = fieldType;
+                hasExpected_ = true;
+                auto value = emitExpr(*initializer->value);
+                auto boxed = emitBox(value, fieldType);
+                out_ << "  call void @velo_aggregate_set(i8* " << result << ", i64 " << i << ", i8* " << boxed.val << ")\n";
+            }
+            expectedType_ = previousType;
+            hasExpected_ = previouslyExpected;
+            return {result, type};
+        }
         std::string stName = structTypeName(sd, structKeyFor(sd));
         std::string szptr = newTmp();
         out_ << "  " << szptr << " = getelementptr " << stName << ", " << stName << "* null, i32 1\n";
@@ -981,6 +1056,41 @@ Codegen::RVal Codegen::emitExpr(const Expr &e) {
 // ------------------------------------------------------------------
 
 Codegen::RVal Codegen::emitCall(const ExprCall &c, const SourceLocation &loc) {
+    if (c.resolved) {
+        auto call = *c.resolved;
+        for (auto &parameter : call.parameters) parameter = substituteType(parameter, typeBindings_);
+        for (auto &argument : call.typeArguments) argument = substituteType(argument, typeBindings_);
+        call.result = substituteType(call.result, typeBindings_);
+        auto symbol = callSymbol(call);
+        std::vector<RVal> arguments;
+        const auto savedType = expectedType_;
+        const bool savedExpected = hasExpected_;
+        for (size_t i = 0; i < call.parameters.size(); ++i) {
+            const auto &parameter = call.parameters[i];
+            const Expr &argument = call.hasReceiver && i == 0
+                ? *std::get<ExprMember>(c.callee->node).object
+                : *c.args[i - call.hasReceiver];
+            expectedType_ = parameter;
+            hasExpected_ = true;
+            auto value = emitExpr(argument);
+            arguments.push_back(emitClone(value, parameter));
+        }
+        expectedType_ = savedType;
+        hasExpected_ = savedExpected;
+        std::string result;
+        out_ << "  ";
+        if (!isPrim(call.result, "Void")) {
+            result = newTmp();
+            out_ << result << " = ";
+        }
+        out_ << "call " << llvmType(call.result) << " @" << symbol << "(";
+        for (size_t i = 0; i < arguments.size(); ++i) {
+            if (i != 0) out_ << ", ";
+            out_ << llvmType(call.parameters[i]) << " " << arguments[i].val;
+        }
+        out_ << ")\n";
+        return {result, call.result};
+    }
     if (auto *mem = std::get_if<ExprMember>(&c.callee->node)) {
         if (auto *mn = std::get_if<ExprName>(&mem->object->node)) {
             std::string mod = mn->name;
@@ -1010,6 +1120,12 @@ Codegen::RVal Codegen::emitCall(const ExprCall &c, const SourceLocation &loc) {
                 out_ << "  " << r << " = call double @velo_to_float(i64 " << a.val << ")\n";
                 return {r, TypeRef{"Float", {}}};
             }
+            if (mod == "Core" && fnm == "ToFloatExact") {
+                RVal a = argEval(0);
+                std::string r = newTmp();
+                out_ << "  " << r << " = call %VeloResult* @velo_to_float_exact(i64 " << a.val << ")\n";
+                return {r, TypeRef{"Result", {TypeRef{"Float", {}}, TypeRef{"ConversionError", {}}}}};
+            }
             if (mod == "Core" && fnm == "ToInt") {
                 RVal a = argEval(0); std::string r = newTmp();
                 out_ << "  " << r << " = call %VeloResult* @velo_to_int(double " << a.val << ")\n";
@@ -1035,6 +1151,20 @@ Codegen::RVal Codegen::emitCall(const ExprCall &c, const SourceLocation &loc) {
             if (mod == "CoreText" && fnm == "ParseInt") { RVal a = argEval(0); std::string r = newTmp(); out_ << "  " << r << " = call %VeloResult* @velo_string_parse_int(%VeloString* " << a.val << ")\n"; return {r, TypeRef{"Result", {TypeRef{"Int", {}}, TypeRef{"TextError", {}}}}}; }
             if (mod == "CoreText" && fnm == "ParseFloat") { RVal a = argEval(0); std::string r = newTmp(); out_ << "  " << r << " = call %VeloResult* @velo_string_parse_float(%VeloString* " << a.val << ")\n"; return {r, TypeRef{"Result", {TypeRef{"Float", {}}, TypeRef{"TextError", {}}}}}; }
 
+            if (mod == "CoreCollections" && fnm == "Get") {
+                RVal list = argEval(0), index = argEval(1);
+                std::string r = newTmp();
+                out_ << "  " << r << " = call %VeloOption* @velo_list_get_option(%VeloList* "
+                     << list.val << ", i64 " << index.val << ")\n";
+                return {r, TypeRef{"Option", {list.type.args[0]}}};
+            }
+            if (mod == "CoreCollections" && fnm == "Concat") {
+                RVal left = argEval(0), right = argEval(1);
+                std::string r = newTmp();
+                out_ << "  " << r << " = call %VeloList* @velo_list_concat(%VeloList* "
+                     << left.val << ", %VeloList* " << right.val << ")\n";
+                return {r, left.type.args[0].isUnknown() ? right.type : left.type};
+            }
             if (mod == "CoreCollections" && fnm == "Length") {
                 RVal a = argEval(0);
                 std::string r = newTmp();
@@ -1262,11 +1392,24 @@ void Codegen::emitAssignment(const Expr &lhs, const std::string &op, const Expr 
         }
         RVal obj = emitExpr(*mem->object);
         if (const StructDecl *sd = findStruct(obj.type.name)) {
+            auto bindings = bindTypeArguments(sd->typeParameters, obj.type.args);
             int idx = -1; TypeRef ft;
             for (size_t i = 0; i < sd->fields.size(); i++) {
-                if (sd->fields[i].name == mem->member) { idx = (int)i; ft = resolveTypeNode(sd->fields[i].type); break; }
+                if (sd->fields[i].name == mem->member) { idx = (int)i; ft = typeFromNode(sd->fields[i].type, bindings); break; }
             }
             if (idx >= 0) {
+                if (!sd->typeParameters.empty()) {
+                    std::string current;
+                    if (op != "=") {
+                        auto raw = newTmp();
+                        out_ << "  " << raw << " = call i8* @velo_aggregate_get(i8* " << obj.val << ", i64 " << idx << ")\n";
+                        current = emitUnbox(raw, ft).val;
+                    }
+                    auto value = computeValue(ft, current);
+                    auto boxed = emitBox(value, ft);
+                    out_ << "  call void @velo_aggregate_set(i8* " << obj.val << ", i64 " << idx << ", i8* " << boxed.val << ")\n";
+                    return;
+                }
                 std::string stName = structTypeName(sd, structKeyFor(sd));
                 std::string typed = newTmp();
                 out_ << "  " << typed << " = bitcast i8* " << obj.val << " to " << stName << "*\n";
@@ -1315,6 +1458,21 @@ void Codegen::emitAssignment(const Expr &lhs, const std::string &op, const Expr 
 }
 
 void Codegen::emitStmt(const Stmt &s) {
+    if (auto *match = std::get_if<MatchStmt>(&s.node)) {
+        RVal value = emitExpr(*match->value);
+        std::string end = newLabel("match.end.");
+        for (const auto &arm : match->arms) {
+            std::string next = newLabel("match.next.");
+            pushScope();
+            emitMatchPattern(arm.pattern, value, next);
+            for (const auto &statement : arm.body->statements) emitStmt(*statement);
+            popScope();
+            out_ << "  br label %" << end << "\n";
+            out_ << next << ":\n";
+        }
+        out_ << "  unreachable\n" << end << ":\n";
+        return;
+    }
     if (auto *b = std::get_if<BindingStmt>(&s.node)) {
         bool prevHas = hasExpected_; TypeRef prevExp = expectedType_;
         bool hasDecl = b->type.has_value();
@@ -1614,7 +1772,7 @@ void Codegen::emitStructHelpers(const std::string &module, const StructDecl &sd)
     out_ << "  ret i1 " << acc << "\n}\n\n";
 }
 
-void Codegen::emitFunction(const FunctionDecl &fn, const SourceFile &sf) {
+void Codegen::emitFunction(const FunctionDecl &fn, const SourceFile &sf, const std::string &symbol, bool specialized) {
     currentModule_ = sf.moduleName;
     currentFile_ = &sf;
     scopes_.clear();
@@ -1622,8 +1780,8 @@ void Codegen::emitFunction(const FunctionDecl &fn, const SourceFile &sf) {
     tmp_ = 0; label_ = 0;
     TypeRef ret = fn.returnType ? resolveTypeNode(*fn.returnType) : TypeRef{"Void", {}};
     currentReturn_ = ret;
-    std::string sym = funcSymbol(sf.moduleName, fn.name);
-    out_ << "define " << llvmType(ret) << " @" << sym << "(";
+    std::string sym = symbol.empty() ? funcSymbol(sf.moduleName, fn.name) : symbol;
+    out_ << "define " << (specialized ? "linkonce_odr " : "") << llvmType(ret) << " @" << sym << "(";
     for (size_t i = 0; i < fn.params.size(); i++) {
         if (i) out_ << ", ";
         TypeRef pt = resolveTypeNode(fn.params[i].type);
@@ -1665,6 +1823,11 @@ void Codegen::emitTestFunction(const TestDecl &td, const SourceFile &sf, int idx
 void Codegen::emitGlobalInitializers() {
     for (auto &mod : moduleOrder_) {
         std::string sym = "init$" + sanitizeSym(mod);
+        const auto &module = moduleFiles_.at(mod);
+        if (externalFile(*module.front())) {
+            out_ << "declare void @" << sym << "()\n";
+            continue;
+        }
         out_ << "@init.done$" << sanitizeSym(mod) << " = internal global i1 false\n";
         out_ << "define void @" << sym << "() {\nentry:\n";
         std::string done = newTmp();
@@ -1781,20 +1944,6 @@ void Codegen::emitMain() {
         out_ << "  ret i32 " << ret1 << "\n}\n";
         return;
     }
-    if (opts_.isLibrary) {
-        // emit global constructors in dependency order
-        std::ostringstream ctors;
-        int n = 0;
-        for (auto &mod : moduleOrder_) {
-            int prio = 100 + n;
-            ctors << (n ? ", " : "") << "{ i32, void ()*, i8* } { i32 " << prio
-                  << ", void ()* @init$" << sanitizeSym(mod) << ", i8* null }";
-            n++;
-        }
-        if (n > 0) {
-            out_ << "@llvm.global_ctors = appending global [" << n << " x { i32, void ()*, i8* }] [" << ctors.str() << "]\n\n";
-        }
-    }
     if (opts_.isLibrary) return;
     const FunctionDecl *mainFn = nullptr; const SourceFile *mainSf = nullptr;
     for (auto *sf : files_) {
@@ -1839,6 +1988,7 @@ std::string Codegen::emitLLVM() {
     tmp_ = 0; label_ = 0; strId_ = 0;
     stringGlobals_.clear(); stringPool_.clear();
     structs_.clear(); structModule_.clear();
+    callables_.clear(); specializations_.clear(); specializationSymbols_.clear(); typeBindings_.clear();
     moduleFuncs_.clear(); moduleStructs_.clear(); moduleGlobals_.clear();
     filesOrder_.clear(); moduleFiles_.clear(); moduleOrder_.clear();
     scopes_.clear(); loopBreakStack_.clear(); loopContStack_.clear();
@@ -1852,8 +2002,15 @@ std::string Codegen::emitLLVM() {
             moduleStructs_[sf->moduleName][s.name] = &s;
             structs_[sanitizeSym(sf->moduleName + "_" + s.name)] = &s;
             structModule_[&s] = sf->moduleName;
+            for (const auto &method : s.methods) {
+                callables_.emplace(std::pair{sf->moduleName, s.name + "$" + method->name},
+                                   Callable{method.get(), sf, &s.typeParameters});
+            }
         }
-        for (auto &fn : sf->functions) moduleFuncs_[sf->moduleName][fn.name] = &fn;
+        for (auto &fn : sf->functions) {
+            moduleFuncs_[sf->moduleName][fn.name] = &fn;
+            callables_.emplace(std::pair{sf->moduleName, fn.name}, Callable{&fn, sf, &fn.typeParameters});
+        }
     }
     // topological order of modules by imports so dependency initializers run first
     {
@@ -1862,7 +2019,8 @@ std::string Codegen::emitLLVM() {
         std::function<bool(const std::string&)> visit = [&](const std::string &m) -> bool {
             if (visited.count(m)) return true;
             if (visiting.count(m)) {
-                diags_.error("E1008", "Cyclic module import dependency involving '" + m + "'", {});
+                diags_.error("E1008", "Cyclic module import dependency involving '" + m + "'",
+                             moduleFiles_.at(m).front()->moduleLoc);
                 return false;
             }
             visiting.insert(m);
@@ -1878,7 +2036,7 @@ std::string Codegen::emitLLVM() {
             topo.push_back(m);
             return true;
         };
-        for (auto &m : moduleOrder_) visit(m);
+        for (auto &m : moduleOrder_) if (!visit(m)) return {};
         moduleOrder_ = topo;
     }
     // infer global types in dependency/source order
@@ -1911,6 +2069,7 @@ std::string Codegen::emitLLVM() {
     // struct type definitions
     for (auto *sf : files_) {
         for (auto &sd : sf->structs) {
+            if (!sd.typeParameters.empty()) continue;
             std::string key = sanitizeSym(sf->moduleName + "_" + sd.name);
             out_ << "%struct." << key << " = type {";
             for (size_t i = 0; i < sd.fields.size(); i++) {
@@ -1926,6 +2085,10 @@ std::string Codegen::emitLLVM() {
     for (auto *sf : files_) {
         for (auto &b : sf->bindings) {
             auto &gi = moduleGlobals_[sf->moduleName][b.name];
+            if (externalFile(*sf)) {
+                out_ << gi.symbol << " = external global " << llvmType(gi.type) << "\n";
+                continue;
+            }
             std::string zero = "zeroinitializer";
             if (isPrim(gi.type, "Int") || isPrim(gi.type, "Char")) zero = "0";
             else if (isPrim(gi.type, "Float")) zero = "0.000000e+00";
@@ -1939,13 +2102,30 @@ std::string Codegen::emitLLVM() {
     // struct clone/equality helper functions
     for (auto *sf : files_) {
         for (auto &sd : sf->structs) {
-            emitStructHelpers(sf->moduleName, sd);
+            if (!sd.typeParameters.empty()) continue;
+            if (externalFile(*sf)) {
+                out_ << "declare i8* @" << cloneSymbol(&sd) << "(i8*)\n";
+                out_ << "declare i1 @" << equalSymbol(&sd) << "(i8*, i8*)\n";
+            } else emitStructHelpers(sf->moduleName, sd);
         }
     }
 
     // functions
     for (auto *sf : files_) {
-        for (auto &fn : sf->functions) emitFunction(fn, *sf);
+        bool external = externalFile(*sf);
+        for (auto &fn : sf->functions) {
+            if (!fn.typeParameters.empty()) continue;
+            if (external) declareFunction(fn, funcSymbol(sf->moduleName, fn.name));
+            else emitFunction(fn, *sf);
+        }
+        for (const auto &structure : sf->structs) {
+            if (!structure.typeParameters.empty()) continue;
+            for (const auto &method : structure.methods) {
+                auto symbol = "method$" + funcSymbol(sf->moduleName, structure.name + "$" + method->name);
+                if (external) declareFunction(*method, symbol);
+                else emitFunction(*method, *sf, symbol);
+            }
+        }
     }
 
     // global initializers
@@ -1953,6 +2133,7 @@ std::string Codegen::emitLLVM() {
 
     // main / test runner
     emitMain();
+    emitSpecializations();
 
     // string constants at the end (allow late registration)
     emitStringConstants();
@@ -1960,6 +2141,20 @@ std::string Codegen::emitLLVM() {
     // target triple
     std::string result = out_.str();
     return "target triple = \"" + opts_.targetTriple + "\"\n\n" + result;
+}
+
+bool Codegen::externalFile(const SourceFile &file) const {
+    return !file.nativeArchive.empty() || (opts_.isLibrary && file.isDependency);
+}
+
+void Codegen::declareFunction(const FunctionDecl &fn, const std::string &symbol) {
+    auto result = fn.returnType ? resolveTypeNode(*fn.returnType) : TypeRef{"Void", {}};
+    out_ << "declare " << llvmType(result) << " @" << symbol << "(";
+    for (size_t i = 0; i < fn.params.size(); ++i) {
+        if (i) out_ << ", ";
+        out_ << llvmType(resolveTypeNode(fn.params[i].type));
+    }
+    out_ << ")\n";
 }
 
 } // namespace velo

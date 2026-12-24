@@ -22,18 +22,34 @@ static void collectNamesExpr(const Expr &e, std::set<std::string> &names) {
     if (auto *n = std::get_if<ExprName>(&e.node)) names.insert(n->name);
     else if (auto *u = std::get_if<ExprUnary>(&e.node)) collectNamesExpr(*u->operand, names);
     else if (auto *b = std::get_if<ExprBinary>(&e.node)) { collectNamesExpr(*b->left,names); collectNamesExpr(*b->right,names); }
-    else if (auto *c = std::get_if<ExprCall>(&e.node)) { collectNamesExpr(*c->callee,names); for(auto &a:c->args) collectNamesExpr(*a,names); }
+    else if (auto *c = std::get_if<ExprCall>(&e.node)) {
+        collectNamesExpr(*c->callee, names);
+        for (const auto &argument : c->args) collectNamesExpr(*argument, names);
+        for (const auto &type : c->typeArguments) collectType(type, names);
+    }
     else if (auto *ix = std::get_if<ExprIndex>(&e.node)) { collectNamesExpr(*ix->object,names); collectNamesExpr(*ix->index,names); }
     else if (auto *m = std::get_if<ExprMember>(&e.node)) {
         if (auto *name = std::get_if<ExprName>(&m->object->node)) names.insert(name->name + ".");
         collectNamesExpr(*m->object,names);
     }
-    else if (auto *si = std::get_if<ExprStructInit>(&e.node)) { names.insert(si->name); for(auto &f:si->fields) collectNamesExpr(*f.value,names); }
+    else if (auto *si = std::get_if<ExprStructInit>(&e.node)) {
+        names.insert(si->name);
+        for (const auto &field : si->fields) collectNamesExpr(*field.value, names);
+        for (const auto &type : si->typeArguments) collectType(type, names);
+    }
+    else if (auto *tuple = std::get_if<ExprTuple>(&e.node)) {
+        for (const auto &element : tuple->elements) collectNamesExpr(*element, names);
+    }
     else if (auto *ll = std::get_if<ExprListLit>(&e.node)) { for(auto &el:ll->elements) collectNamesExpr(*el,names); }
     else if (auto *ml = std::get_if<ExprMapLit>(&e.node)) { for(auto &en:ml->entries){ collectNamesExpr(*en.key,names); collectNamesExpr(*en.value,names);} }
     else if (auto *v = std::get_if<ExprVariant>(&e.node)) collectNamesExpr(*v->value, names);
     else if (auto *g = std::get_if<ExprGroup>(&e.node)) collectNamesExpr(*g->inner, names);
     else if (auto *s = std::get_if<ExprStringLit>(&e.node)) { for (auto &n : s->interpNames) names.insert(n); }
+}
+
+static void collectPatternTypes(const MatchPattern &pattern, std::set<std::string> &names) {
+    if (!pattern.qualifier.empty()) names.insert(pattern.qualifier);
+    for (const auto &child : pattern.children) collectPatternTypes(child, names);
 }
 
 static void collectNamesBlock(const Block &b, std::set<std::string> &names) {
@@ -49,6 +65,13 @@ static void collectNamesBlock(const Block &b, std::set<std::string> &names) {
             wb(ifs->ifBranch); for(auto&e:ifs->elifs) wb(e); if(ifs->elseBlock) collectNamesBlock(*(*ifs->elseBlock),names);
         } else if (auto *ws = std::get_if<WhileStmt>(&s.node)) { collectNamesExpr(*ws->condition,names); collectNamesBlock(*ws->body,names); }
         else if (auto *fs = std::get_if<ForStmt>(&s.node)) { collectNamesExpr(*fs->iterable,names); collectNamesBlock(*fs->body,names); }
+        else if (auto *match = std::get_if<MatchStmt>(&s.node)) {
+            collectNamesExpr(*match->value, names);
+            for (const auto &arm : match->arms) {
+                collectPatternTypes(arm.pattern, names);
+                collectNamesBlock(*arm.body, names);
+            }
+        }
     };
     for (auto &st : b.statements) walk(*st);
 }
@@ -64,13 +87,21 @@ void lintSourceFile(const SourceFile &sf, const std::vector<SourceFile> &project
     };
 
     checkName(sf.moduleName, sf.moduleLoc, "Module");
-    for (auto &fn : sf.functions) {
+    auto checkFunction = [&](const FunctionDecl &fn) {
         checkName(fn.name, fn.loc, "Function");
         for (auto &p : fn.params) checkName(p.name, p.loc, "Parameter");
-    }
+        for (const auto &type : fn.typeParameters) checkName(type, fn.loc, "Type parameter");
+    };
+    for (const auto &fn : sf.functions) checkFunction(fn);
     for (auto &s : sf.structs) {
         checkName(s.name, s.loc, "Struct");
         for (auto &f : s.fields) checkName(f.name, f.loc, "Field");
+        for (const auto &type : s.typeParameters) checkName(type, s.loc, "Type parameter");
+        for (const auto &method : s.methods) checkFunction(*method);
+    }
+    for (const auto &enumeration : sf.enums) {
+        checkName(enumeration.name, enumeration.loc, "Enumeration");
+        for (const auto &variant : enumeration.cases) checkName(variant.name, variant.loc, "Variant");
     }
     for (auto &b : sf.bindings) {
         // top-level binding: allow PascalCase names (spec shows PascalCase)
@@ -80,6 +111,10 @@ void lintSourceFile(const SourceFile &sf, const std::vector<SourceFile> &project
     // Apply the naming rule to local bindings as well, not only declarations at
     // module scope.  Walk nested blocks so a declaration cannot evade linting
     // merely because it is inside an if/loop.
+    std::function<void(const MatchPattern &)> checkPattern = [&](const MatchPattern &pattern) {
+        if (pattern.kind == MatchPattern::Kind::Binding) checkName(pattern.name, pattern.loc, "Binding");
+        for (const auto &child : pattern.children) checkPattern(child);
+    };
     std::function<void(const Block&)> checkLocals = [&](const Block &block) {
         for (auto &st : block.statements) {
             if (auto *bs = std::get_if<BindingStmt>(&st->node)) {
@@ -97,26 +132,43 @@ void lintSourceFile(const SourceFile &sf, const std::vector<SourceFile> &project
             } else if (auto *fs = std::get_if<ForStmt>(&st->node)) {
                 checkName(fs->varName, fs->varLoc, "Binding");
                 checkLocals(*fs->body);
+            } else if (auto *match = std::get_if<MatchStmt>(&st->node)) {
+                for (const auto &arm : match->arms) {
+                    checkPattern(arm.pattern);
+                    checkLocals(*arm.body);
+                }
             }
         }
     };
     for (auto &fn : sf.functions) checkLocals(*fn.body);
+    for (const auto &structure : sf.structs) {
+        for (const auto &method : structure.methods) checkLocals(*method->body);
+    }
     for (auto &t : sf.tests) checkLocals(*t.body);
 
     // collect used names for unused import detection
     std::set<std::string> used;
-    for (auto &fn : sf.functions) collectNamesBlock(*fn.body, used);
     for (auto &b : sf.bindings) {
         if (b.type) collectType(*b.type, used);
         collectNamesExpr(*b.init, used);
     }
     for (auto &t : sf.tests) collectNamesBlock(*t.body, used);
     // also types/struct inits reference names; collect from function signatures and struct fields
-    for (auto &fn : sf.functions) {
+    auto collectFunction = [&](const FunctionDecl &fn) {
+        collectNamesBlock(*fn.body, used);
         for (auto &p : fn.params) collectType(p.type, used);
         if (fn.returnType) collectType(*fn.returnType, used);
+    };
+    for (const auto &fn : sf.functions) collectFunction(fn);
+    for (const auto &structure : sf.structs) {
+        for (const auto &field : structure.fields) collectType(field.type, used);
+        for (const auto &method : structure.methods) collectFunction(*method);
     }
-    for (auto &s : sf.structs) for (auto &f : s.fields) collectType(f.type, used);
+    for (const auto &enumeration : sf.enums) {
+        for (const auto &variant : enumeration.cases) {
+            for (const auto &type : variant.parameters) collectType(type, used);
+        }
+    }
 
     for (auto &imp : sf.imports) {
         bool referenced = used.contains(imp.name + ".");
@@ -128,6 +180,9 @@ void lintSourceFile(const SourceFile &sf, const std::vector<SourceFile> &project
         for (const auto &file : project) {
             if (file.moduleName != imp.name) continue;
             for (const auto &decl : file.structs) {
+                if (decl.isExport && used.contains(decl.name)) referenced = true;
+            }
+            for (const auto &decl : file.enums) {
                 if (decl.isExport && used.contains(decl.name)) referenced = true;
             }
         }

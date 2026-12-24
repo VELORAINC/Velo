@@ -22,10 +22,14 @@ private:
     void synchronizeStmt();
 
     TypeNode parseType();
+    std::vector<TypeNode> parseTypeArguments();
+    std::vector<std::string> parseTypeParameters();
+    size_t typeArgumentsEnd() const;
     BlockPtr parseBlock();
     std::vector<Param> parseParams();
     FunctionDecl parseFunction(bool isExport);
     StructDecl parseStruct(bool isExport);
+    EnumDecl parseEnum(bool isExport);
     BindingStmt parseBinding();
     TestDecl parseTest();
 
@@ -33,6 +37,9 @@ private:
     StmtPtr parseIf();
     StmtPtr parseWhile();
     StmtPtr parseFor();
+    StmtPtr parseMatch();
+    MatchPattern parseMatchPattern();
+    bool startsMatch() const;
     StmtPtr parseReturn();
     StmtPtr parseBindingStmt();
     StmtPtr parseExprOrAssignStmt();
@@ -50,7 +57,7 @@ private:
     ExprPtr parsePostfix();
     ExprPtr parsePrimary();
     ExprPtr parseCollectionOrList();
-    ExprPtr parseStructInitOrName(std::string name, SourceLocation loc);
+    ExprPtr parseStructInitOrName(std::string name, SourceLocation loc, std::vector<TypeNode> arguments = {});
     std::vector<ExprPtr> parseArguments();
 
     // disambiguation helpers

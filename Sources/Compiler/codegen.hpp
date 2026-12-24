@@ -2,6 +2,7 @@
 #include "Compiler/ast.hpp"
 #include "Compiler/sema.hpp"
 #include <string>
+#include <deque>
 #include <map>
 #include <set>
 #include <sstream>
@@ -48,6 +49,17 @@ private:
     std::vector<const SourceFile*> filesOrder_;
     std::map<std::string, std::vector<const SourceFile*>> moduleFiles_;
     std::vector<std::string> moduleOrder_;
+    TypeBindings typeBindings_;
+    struct Callable {
+        const FunctionDecl *declaration;
+        const SourceFile *file;
+        const std::vector<std::string> *typeParameters;
+    };
+    struct Specialization { Callable callable; TypeBindings types; std::string symbol; size_t depth; };
+    std::map<std::pair<std::string, std::string>, Callable> callables_;
+    std::deque<Specialization> specializations_;
+    std::set<std::string> specializationSymbols_;
+    size_t specializationDepth_ = 0;
 
     TypeRef expectedType_;
     bool hasExpected_ = false;
@@ -74,7 +86,12 @@ private:
     void emitStringConstants();
     void emitStructTypes();
     void emitStructHelpers(const std::string &module, const StructDecl &sd);
-    void emitFunction(const FunctionDecl &fn, const SourceFile &sf);
+    void emitFunction(const FunctionDecl &fn, const SourceFile &sf, const std::string &symbol = {},
+                      bool specialized = false);
+    bool externalFile(const SourceFile &file) const;
+    void declareFunction(const FunctionDecl &fn, const std::string &symbol);
+    std::string callSymbol(const ResolvedCall &call);
+    void emitSpecializations();
     void emitTestFunction(const TestDecl &td, const SourceFile &sf, int idx, const std::string &sym);
     void emitGlobalInitializers();
     void emitMain();
@@ -89,6 +106,9 @@ private:
     RVal emitClone(RVal v, const TypeRef &t);
     RVal emitBox(RVal v, const TypeRef &t);
     RVal emitUnbox(const std::string &raw, const TypeRef &t);
+    RVal emitAggregate(const TypeRef &type, size_t variant, const std::vector<ExprPtr> &elements,
+                       const std::vector<TypeRef> &elementTypes);
+    void emitMatchPattern(const MatchPattern &pattern, const RVal &value, const std::string &failure);
     std::string emitBoxed(const std::string &raw, const TypeRef &t);
 
     void emitStmt(const Stmt &s);

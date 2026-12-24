@@ -1,4 +1,5 @@
 #include "Compiler/parser.hpp"
+#include <functional>
 #include <sstream>
 
 namespace velo {
@@ -78,6 +79,8 @@ SourceFile Parser::parseSourceFile() {
             sf.functions.push_back(parseFunction(isExport));
         } else if (at(TokenKind::KwStruct)) {
             sf.structs.push_back(parseStruct(isExport));
+        } else if (at(TokenKind::Identifier) && peek().text == "enum") {
+            sf.enums.push_back(parseEnum(isExport));
         } else if (at(TokenKind::KwVar) || at(TokenKind::KwConst)) {
             BindingStmt b = parseBinding();
             b.isExport = isExport;
@@ -98,21 +101,63 @@ SourceFile Parser::parseSourceFile() {
 TypeNode Parser::parseType() {
     TypeNode t;
     t.loc = peek().loc;
+    if (match(TokenKind::LParen)) {
+        t.name = "<tuple>";
+        t.args.push_back(parseType());
+        expect(TokenKind::Comma, "Expected at least two tuple types");
+        do { t.args.push_back(parseType()); } while (match(TokenKind::Comma));
+        expect(TokenKind::RParen, "Expected ')' after tuple type");
+        return t;
+    }
     if (!expect(TokenKind::Identifier, "Expected type name")) {
         t.name = "<error>";
         return t;
     }
     t.name = prev().text;
-    if (match(TokenKind::LBracket)) {
-        if (!at(TokenKind::RBracket)) {
-            t.args.push_back(parseType());
-            while (match(TokenKind::Comma)) {
-                t.args.push_back(parseType());
-            }
-        }
-        expect(TokenKind::RBracket, "Expected ']' after type arguments");
-    }
+    if (at(TokenKind::LBracket)) t.args = parseTypeArguments();
     return t;
+}
+
+std::vector<TypeNode> Parser::parseTypeArguments() {
+    expect(TokenKind::LBracket, "Expected '[' before type arguments");
+    std::vector<TypeNode> arguments;
+    do { arguments.push_back(parseType()); } while (match(TokenKind::Comma));
+    expect(TokenKind::RBracket, "Expected ']' after type arguments");
+    return arguments;
+}
+
+std::vector<std::string> Parser::parseTypeParameters() {
+    std::vector<std::string> parameters;
+    if (match(TokenKind::LBracket)) {
+        do {
+            if (expect(TokenKind::Identifier, "Expected type parameter name")) parameters.push_back(prev().text);
+        } while (match(TokenKind::Comma));
+        expect(TokenKind::RBracket, "Expected ']' after type parameters");
+    }
+    return parameters;
+}
+
+size_t Parser::typeArgumentsEnd() const {
+    if (!at(TokenKind::LBracket)) return 0;
+    size_t cursor = 0;
+    std::function<bool()> type;
+    auto list = [&](TokenKind open, TokenKind close, size_t minimum) {
+        if (!check(open, cursor++)) return false;
+        size_t count = 0;
+        do {
+            if (!type()) return false;
+            ++count;
+            if (!check(TokenKind::Comma, cursor)) break;
+            ++cursor;
+        } while (true);
+        return count >= minimum && check(close, cursor++);
+    };
+    type = [&] {
+        if (check(TokenKind::LParen, cursor)) return list(TokenKind::LParen, TokenKind::RParen, 2);
+        if (!check(TokenKind::Identifier, cursor++)) return false;
+        return !check(TokenKind::LBracket, cursor) || list(TokenKind::LBracket, TokenKind::RBracket, 1);
+    };
+    return list(TokenKind::LBracket, TokenKind::RBracket, 1) ? cursor : 0;
 }
 
 std::vector<Param> Parser::parseParams() {
@@ -149,6 +194,7 @@ FunctionDecl Parser::parseFunction(bool isExport) {
     fn.loc = peek().loc;
     expect(TokenKind::KwFn, "Expected 'fn'");
     if (expect(TokenKind::Identifier, "Expected function name")) fn.name = prev().text;
+    fn.typeParameters = parseTypeParameters();
     expect(TokenKind::LParen, "Expected '('");
     fn.params = parseParams();
     expect(TokenKind::RParen, "Expected ')'");
@@ -165,8 +211,14 @@ StructDecl Parser::parseStruct(bool isExport) {
     s.loc = peek().loc;
     expect(TokenKind::KwStruct, "Expected 'struct'");
     if (expect(TokenKind::Identifier, "Expected struct name")) s.name = prev().text;
+    s.typeParameters = parseTypeParameters();
     expect(TokenKind::LBrace, "Expected '{'");
     while (!at(TokenKind::RBrace) && !at(TokenKind::End)) {
+        if (at(TokenKind::KwFn) || (at(TokenKind::KwExport) && check(TokenKind::KwFn, 1))) {
+            bool exported = match(TokenKind::KwExport);
+            s.methods.push_back(std::make_shared<FunctionDecl>(parseFunction(exported)));
+            continue;
+        }
         FieldDecl f;
         f.loc = peek().loc;
         if (at(TokenKind::KwVar) || at(TokenKind::KwConst)) {
@@ -184,6 +236,27 @@ StructDecl Parser::parseStruct(bool isExport) {
     }
     expect(TokenKind::RBrace, "Expected '}'");
     return s;
+}
+
+EnumDecl Parser::parseEnum(bool isExport) {
+    EnumDecl declaration{isExport, {}, {}, advance().loc};
+    if (expect(TokenKind::Identifier, "Expected enumeration name")) declaration.name = prev().text;
+    if (!expect(TokenKind::LBrace, "Expected '{' after enumeration name")) return declaration;
+    while (!at(TokenKind::RBrace) && !at(TokenKind::End)) {
+        EnumCase variant;
+        variant.loc = peek().loc;
+        if (!expect(TokenKind::Identifier, "Expected variant name")) { advance(); continue; }
+        variant.name = prev().text;
+        if (match(TokenKind::LParen)) {
+            do { variant.parameters.push_back(parseType()); } while (match(TokenKind::Comma));
+            expect(TokenKind::RParen, "Expected ')' after variant types");
+        }
+        expect(TokenKind::Semicolon, "Expected ';' after variant");
+        declaration.cases.push_back(std::move(variant));
+    }
+    if (declaration.cases.empty()) diags_.error("E0106", "Enumeration requires at least one variant", declaration.loc);
+    expect(TokenKind::RBrace, "Expected '}' after variants");
+    return declaration;
 }
 
 BindingStmt Parser::parseBinding() {
@@ -218,6 +291,7 @@ StmtPtr Parser::parseStatement() {
     if (at(TokenKind::KwWhile)) return parseWhile();
     if (at(TokenKind::KwFor)) return parseFor();
     if (at(TokenKind::KwReturn)) return parseReturn();
+    if (at(TokenKind::Identifier) && peek().text == "match" && startsMatch()) return parseMatch();
     if (at(TokenKind::KwBreak)) {
         auto s = std::make_unique<Stmt>(); s->loc = peek().loc; advance(); s->node = BreakStmt{}; expect(TokenKind::Semicolon, "Expected ';' after 'break'"); return s;
     }
@@ -225,6 +299,83 @@ StmtPtr Parser::parseStatement() {
         auto s = std::make_unique<Stmt>(); s->loc = peek().loc; advance(); s->node = ContinueStmt{}; expect(TokenKind::Semicolon, "Expected ';' after 'continue'"); return s;
     }
     return parseExprOrAssignStmt();
+}
+
+bool Parser::startsMatch() const {
+    // A brace followed by a case arm cannot be an initializer or expression
+    // statement from 0.1. Keep `match(...)`, `match = ...`, etc. as expressions.
+    size_t depth = 0;
+    for (size_t i = 1; ; ++i) {
+        switch (peek(i).kind) {
+            case TokenKind::End: case TokenKind::Semicolon: return false;
+            case TokenKind::LParen: case TokenKind::LBracket: ++depth; break;
+            case TokenKind::RParen: case TokenKind::RBracket:
+                if (depth == 0) return false;
+                --depth;
+                break;
+            case TokenKind::LBrace:
+                if (depth == 0) {
+                    return i > 1 && check(TokenKind::Identifier, i + 1) &&
+                           peek(i + 1).text == "case" && !check(TokenKind::Colon, i + 2);
+                }
+                break;
+            case TokenKind::RBrace:
+                if (depth == 0) return false;
+                break;
+            default: break;
+        }
+    }
+}
+
+StmtPtr Parser::parseMatch() {
+    auto statement = std::make_unique<Stmt>();
+    statement->loc = advance().loc;
+    MatchStmt matchStatement;
+    matchStatement.value = parseExpression(true);
+    expect(TokenKind::LBrace, "Expected '{' before match arms");
+    while (at(TokenKind::Identifier) && peek().text == "case") {
+        advance();
+        auto pattern = parseMatchPattern();
+        matchStatement.arms.push_back({std::move(pattern), parseBlock()});
+    }
+    expect(TokenKind::RBrace, "Expected '}' after match arms");
+    statement->node = std::move(matchStatement);
+    return statement;
+}
+
+MatchPattern Parser::parseMatchPattern() {
+    using Kind = MatchPattern::Kind;
+    MatchPattern pattern;
+    pattern.loc = peek().loc;
+    if (match(TokenKind::LParen)) {
+        pattern.kind = Kind::Tuple;
+        pattern.children.push_back(parseMatchPattern());
+        expect(TokenKind::Comma, "Expected at least two tuple patterns");
+        do { pattern.children.push_back(parseMatchPattern()); } while (match(TokenKind::Comma));
+        expect(TokenKind::RParen, "Expected ')' after tuple pattern");
+        return pattern;
+    }
+    if (match(TokenKind::KwNone)) {
+        pattern.kind = Kind::Variant;
+        pattern.name = "None";
+        return pattern;
+    }
+    if (!expect(TokenKind::Identifier, "Expected a match pattern")) return pattern;
+    pattern.name = prev().text;
+    pattern.kind = pattern.name == "_" ? Kind::Wildcard : Kind::Binding;
+    if (match(TokenKind::Dot)) {
+        pattern.kind = Kind::Variant;
+        pattern.qualifier = std::move(pattern.name);
+        if (expect(TokenKind::Identifier, "Expected variant name")) pattern.name = prev().text;
+    } else if (pattern.name == "Some" || pattern.name == "Ok" || pattern.name == "Err") {
+        pattern.kind = Kind::Variant;
+        if (!at(TokenKind::LParen)) expect(TokenKind::LParen, "Expected '(' after variant");
+    }
+    if (pattern.kind == Kind::Variant && match(TokenKind::LParen)) {
+        do { pattern.children.push_back(parseMatchPattern()); } while (match(TokenKind::Comma));
+        expect(TokenKind::RParen, "Expected ')' after variant pattern");
+    }
+    return pattern;
 }
 
 StmtPtr Parser::parseBindingStmt() {
@@ -448,12 +599,15 @@ ExprPtr Parser::parseUnary() {
 ExprPtr Parser::parsePostfix() {
     auto expr = parsePrimary();
     for (;;) {
-        if (at(TokenKind::LParen)) {
+        size_t end = (std::holds_alternative<ExprName>(expr->node) ||
+                      std::holds_alternative<ExprMember>(expr->node)) ? typeArgumentsEnd() : 0;
+        if (at(TokenKind::LParen) || (end != 0 && check(TokenKind::LParen, end))) {
+            auto types = at(TokenKind::LBracket) ? parseTypeArguments() : std::vector<TypeNode>{};
             SourceLocation loc = peek().loc; advance();
             auto args = parseArguments();
             expect(TokenKind::RParen, "Expected ')' after arguments");
             auto e = std::make_unique<Expr>(); e->loc = loc;
-            e->node = ExprCall{std::move(expr), std::move(args)};
+            e->node = ExprCall{std::move(expr), std::move(args), std::nullopt, std::move(types)};
             expr = std::move(e);
         } else if (at(TokenKind::LBracket)) {
             SourceLocation loc = peek().loc; advance();
@@ -633,12 +787,31 @@ ExprPtr Parser::parsePrimary() {
         if (!beforeBlock_ && at(TokenKind::LBrace) && looksLikeStructInit()) {
             return parseStructInitOrName(name, loc);
         }
+        if (!beforeBlock_ && at(TokenKind::LBracket)) {
+            auto end = typeArgumentsEnd();
+            if (end != 0 && check(TokenKind::LBrace, end) &&
+                (check(TokenKind::RBrace, end + 1) ||
+                 (check(TokenKind::Identifier, end + 1) && check(TokenKind::Colon, end + 2)))) {
+                auto arguments = parseTypeArguments();
+                return parseStructInitOrName(name, loc, std::move(arguments));
+            }
+        }
         auto e = std::make_unique<Expr>(); e->loc = loc; e->node = ExprName{name}; return e;
     }
 
     if (at(TokenKind::LParen)) {
         advance();
         auto inner = parseExpression();
+        if (match(TokenKind::Comma)) {
+            ExprTuple tuple;
+            tuple.elements.push_back(std::move(inner));
+            do { tuple.elements.push_back(parseExpression()); } while (match(TokenKind::Comma));
+            expect(TokenKind::RParen, "Expected ')' after tuple");
+            auto expression = std::make_unique<Expr>();
+            expression->loc = loc;
+            expression->node = std::move(tuple);
+            return expression;
+        }
         expect(TokenKind::RParen, "Expected ')'");
         auto e = std::make_unique<Expr>(); e->loc = loc; e->node = ExprGroup{std::move(inner)}; return e;
     }
@@ -663,7 +836,7 @@ bool Parser::looksLikeStructInit() const {
     return false;
 }
 
-ExprPtr Parser::parseStructInitOrName(std::string name, SourceLocation loc) {
+ExprPtr Parser::parseStructInitOrName(std::string name, SourceLocation loc, std::vector<TypeNode> arguments) {
     expect(TokenKind::LBrace, "Expected '{'");
     std::vector<FieldInit> fields;
     if (!at(TokenKind::RBrace)) {
@@ -679,7 +852,7 @@ ExprPtr Parser::parseStructInitOrName(std::string name, SourceLocation loc) {
     }
     expect(TokenKind::RBrace, "Expected '}'");
     auto e = std::make_unique<Expr>(); e->loc = loc;
-    e->node = ExprStructInit{name, std::move(fields)};
+    e->node = ExprStructInit{name, std::move(fields), std::move(arguments)};
     return e;
 }
 
