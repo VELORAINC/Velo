@@ -12,11 +12,16 @@ static void encodeName(std::string &out, const std::string &name) {
     out += "$";
 }
 
-static void encodeType(std::string &out, const TypeRef &type) {
+static bool encodeType(std::string &out, const TypeRef &type) {
+    // A branching recursive specialization can grow exponentially well before
+    // it reaches the recursion depth limit. Bound the encoded type itself.
+    constexpr size_t maxEncodedSpecialization = 256 * 1024;
     encodeName(out, type.name);
     encodeName(out, type.identity);
     out += std::to_string(type.args.size()) + "$";
-    for (const auto &argument : type.args) encodeType(out, argument);
+    if (out.size() > maxEncodedSpecialization) return false;
+    for (const auto &argument : type.args) if (!encodeType(out, argument)) return false;
+    return true;
 }
 
 std::string Codegen::callSymbol(const ResolvedCall &call) {
@@ -29,7 +34,12 @@ std::string Codegen::callSymbol(const ResolvedCall &call) {
     encodeName(symbol, callable.file->packageVersion);
     encodeName(symbol, call.module);
     encodeName(symbol, call.name);
-    for (const auto &argument : call.typeArguments) encodeType(symbol, argument);
+    for (const auto &argument : call.typeArguments) {
+        if (!encodeType(symbol, argument)) {
+            diags_.error("E0354", "Generic specialization type is too large", callable.declaration->loc);
+            return "invalid$specialization";
+        }
+    }
     if (specializationSymbols_.insert(symbol).second) {
         if (specializationDepth_ >= 128) {
             diags_.error("E0354", "Generic specialization did not converge", callable.declaration->loc);
