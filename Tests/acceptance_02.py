@@ -224,7 +224,7 @@ def b08(root):
            "import Tools; import CoreTesting;")
     call(root, "Run")
     source(root, "fn Main() { var X = Item { Value: 3 }; X.Hidden(); }", "import Tools;")
-    call(root, "Check", status=1, contains=("E0337",))
+    call(root, "Check", status=1, contains=("Hidden", "private"))
     for members, code in [
         ("fn Read(Self: Box) {} fn Read(Self: Box) {}", "E0348"),
         ("var Read: Int; fn Read(Self: Box) {}", "E0348"),
