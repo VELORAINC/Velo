@@ -55,6 +55,7 @@ struct ResolvedCall {
     TypeRef result;
     bool hasReceiver = false;
     std::vector<TypeRef> typeArguments;
+    bool protocolRequirement = false;
 };
 struct ExprCall {
     ExprPtr callee;
@@ -149,6 +150,20 @@ struct Stmt {
 };
 
 struct Param { std::string name; TypeNode type; SourceLocation loc; };
+struct ProtocolRef { std::string name; SourceLocation loc; };
+struct ProtocolConstraint { std::string parameter; ProtocolRef protocol; };
+struct MethodRequirement {
+    std::string name;
+    std::vector<Param> params;
+    std::optional<TypeNode> returnType;
+    SourceLocation loc;
+};
+struct ProtocolDecl {
+    bool isExport = false;
+    std::string name;
+    std::vector<MethodRequirement> requirements;
+    SourceLocation loc;
+};
 
 struct FunctionDecl {
     bool isExport = false;
@@ -158,6 +173,7 @@ struct FunctionDecl {
     BlockPtr body;
     SourceLocation loc;
     std::vector<std::string> typeParameters;
+    std::vector<ProtocolConstraint> constraints;
 };
 
 struct FieldDecl {
@@ -174,6 +190,7 @@ struct StructDecl {
     SourceLocation loc;
     std::vector<std::shared_ptr<FunctionDecl>> methods;
     std::vector<std::string> typeParameters;
+    std::vector<ProtocolRef> conformances;
 };
 
 struct EnumCase { std::string name; std::vector<TypeNode> parameters; SourceLocation loc; };
@@ -198,6 +215,7 @@ struct SourceFile {
     std::vector<FunctionDecl> functions;
     std::vector<StructDecl> structs;
     std::vector<EnumDecl> enums;
+    std::vector<ProtocolDecl> protocols;
     std::vector<BindingStmt> bindings; // top-level var/const
     std::vector<TestDecl> tests;
     std::string path;

@@ -23,13 +23,14 @@ private:
 
     TypeNode parseType();
     std::vector<TypeNode> parseTypeArguments();
-    std::vector<std::string> parseTypeParameters();
+    std::vector<std::string> parseTypeParameters(std::vector<ProtocolConstraint> *constraints = nullptr);
     size_t typeArgumentsEnd() const;
     BlockPtr parseBlock();
     std::vector<Param> parseParams();
     FunctionDecl parseFunction(bool isExport);
     StructDecl parseStruct(bool isExport);
     EnumDecl parseEnum(bool isExport);
+    ProtocolDecl parseProtocol(bool isExport);
     BindingStmt parseBinding();
     TestDecl parseTest();
 

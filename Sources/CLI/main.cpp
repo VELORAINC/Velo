@@ -47,7 +47,7 @@ static bool writeFile(const fs::path &p, const std::string &s) {
 
 static void printUsage() {
     std::cout <<
-"Velo 0.3\n"
+"Velo 0.4\n"
 "Usage:\n"
 "  Velo New <Name> -Console|-Library\n"
 "  Velo Check\n"
@@ -205,6 +205,7 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
     for (const auto *sf : *order) sema.registerModule(*sf);
     if (diags.hasErrors()) return false;
     for (const auto *sf : *order) sema.registerSignatures(*sf);
+    sema.validateProtocols(*order);
     for (size_t first = 0; first < order->size();) {
         std::vector<const SourceFile *> files;
         const auto &module = (*order)[first]->moduleId();
@@ -270,7 +271,7 @@ static int cmdNew(const std::vector<std::string> &args) {
     std::ostringstream m;
     m << "import PackageTool;\n\npackage {\n";
     m << "    Name: \"" << name << "\",\n";
-    m << "    Version: \"0.3\",\n";
+    m << "    Version: \"0.4\",\n";
     m << "    Type: \"" << type << "\",\n";
     if (type == "Console") m << "    EntryPoint: \"Sources/Main.vl\",\n";
     else m << "    PublicModule: \"" << name << "\",\n";

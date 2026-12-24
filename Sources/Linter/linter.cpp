@@ -24,6 +24,7 @@ static void collectNamesExpr(const Expr &e, std::set<std::string> &names) {
     else if (auto *b = std::get_if<ExprBinary>(&e.node)) { collectNamesExpr(*b->left,names); collectNamesExpr(*b->right,names); }
     else if (auto *c = std::get_if<ExprCall>(&e.node)) {
         collectNamesExpr(*c->callee, names);
+        if (auto *name = std::get_if<ExprName>(&c->callee->node)) names.insert(name->name + "()");
         for (const auto &argument : c->args) collectNamesExpr(*argument, names);
         for (const auto &type : c->typeArguments) collectType(type, names);
     }
@@ -103,6 +104,13 @@ void lintSourceFile(const SourceFile &sf, const std::vector<SourceFile> &project
         checkName(enumeration.name, enumeration.loc, "Enumeration");
         for (const auto &variant : enumeration.cases) checkName(variant.name, variant.loc, "Variant");
     }
+    for (const auto &protocol : sf.protocols) {
+        checkName(protocol.name, protocol.loc, "Protocol");
+        for (const auto &requirement : protocol.requirements) {
+            checkName(requirement.name, requirement.loc, "Method requirement");
+            for (const auto &parameter : requirement.params) checkName(parameter.name, parameter.loc, "Parameter");
+        }
+    }
     for (auto &b : sf.bindings) {
         // top-level binding: allow PascalCase names (spec shows PascalCase)
         checkName(b.name, b.loc, "Binding");
@@ -158,15 +166,23 @@ void lintSourceFile(const SourceFile &sf, const std::vector<SourceFile> &project
         collectNamesBlock(*fn.body, used);
         for (auto &p : fn.params) collectType(p.type, used);
         if (fn.returnType) collectType(*fn.returnType, used);
+        for (const auto &constraint : fn.constraints) used.insert(constraint.protocol.name);
     };
     for (const auto &fn : sf.functions) collectFunction(fn);
     for (const auto &structure : sf.structs) {
+        for (const auto &conformance : structure.conformances) used.insert(conformance.name);
         for (const auto &field : structure.fields) collectType(field.type, used);
         for (const auto &method : structure.methods) collectFunction(*method);
     }
     for (const auto &enumeration : sf.enums) {
         for (const auto &variant : enumeration.cases) {
             for (const auto &type : variant.parameters) collectType(type, used);
+        }
+    }
+    for (const auto &protocol : sf.protocols) {
+        for (const auto &requirement : protocol.requirements) {
+            for (const auto &parameter : requirement.params) collectType(parameter.type, used);
+            if (requirement.returnType) collectType(*requirement.returnType, used);
         }
     }
 
@@ -184,6 +200,12 @@ void lintSourceFile(const SourceFile &sf, const std::vector<SourceFile> &project
             }
             for (const auto &decl : file.enums) {
                 if (decl.isExport && used.contains(decl.name)) referenced = true;
+            }
+            for (const auto &protocol : file.protocols) {
+                if (protocol.isExport && used.contains(protocol.name)) referenced = true;
+            }
+            for (const auto &function : file.functions) {
+                if (function.isExport && !function.constraints.empty() && used.contains(function.name + "()")) referenced = true;
             }
         }
         if (!referenced) {

@@ -86,6 +86,7 @@ TypeRef Sema::checkGenericCall(ExprCall &call, const Symbol &symbol, const Sourc
         return builtin("<unknown>");
     }
     TypeBindings bindings;
+    std::map<std::string, SourceLocation> argumentLocations;
     if (!call.typeArguments.empty()) {
         if (call.typeArguments.size() != function.typeParameters.size()) {
             diags_.error("E0351", "Write all type arguments for '" + function.name + "'", loc);
@@ -99,12 +100,16 @@ TypeRef Sema::checkGenericCall(ExprCall &call, const Symbol &symbol, const Sourc
                 return builtin("<unknown>");
             }
             bindings.emplace(function.typeParameters[i], std::move(type));
+            argumentLocations.emplace(function.typeParameters[i], call.typeArguments[i].loc);
         }
     } else {
         for (size_t i = 0; i < actual.size(); ++i) {
             if (!inferTypeArguments(typeFromNode(function.params[i].type), actual[i], function.typeParameters, bindings)) {
                 diags_.error("E0352", "Conflicting type deduction for '" + function.name + "'", call.args[i]->loc);
                 return builtin("<unknown>");
+            }
+            for (const auto &parameter : function.typeParameters) {
+                if (bindings.contains(parameter)) argumentLocations.try_emplace(parameter, call.args[i]->loc);
             }
         }
     }
@@ -120,6 +125,15 @@ TypeRef Sema::checkGenericCall(ExprCall &call, const Symbol &symbol, const Sourc
         if (binding->second.name == "Void") {
             diags_.error("E0350", "Type arguments must have a value type", loc);
             return builtin("<unknown>");
+        }
+        binding->second = identifyType(binding->second, currentModule_, currentFile_);
+        if (auto requirements = functionConstraints_.find(&function); requirements != functionConstraints_.end()) {
+            if (auto requirement = requirements->second.find(name); requirement != requirements->second.end()) {
+                if (const auto *protocol = requirement->second; protocol && !satisfiesProtocol(binding->second, *protocol)) {
+                    diags_.error("E0405", "Function '" + function.name + "' requires '" + binding->second.str() +
+                                 "' to adopt protocol '" + protocol->declaration->name + "'", argumentLocations.at(name));
+                }
+            }
         }
         resolved.typeArguments.push_back(binding->second);
     }

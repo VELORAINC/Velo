@@ -1,5 +1,6 @@
 #include "Compiler/parser.hpp"
 #include <functional>
+#include <map>
 #include <sstream>
 
 namespace velo {
@@ -77,6 +78,8 @@ SourceFile Parser::parseSourceFile() {
         if (at(TokenKind::KwExport)) { isExport = true; advance(); loc = prev().loc; }
         if (at(TokenKind::KwFn)) {
             sf.functions.push_back(parseFunction(isExport));
+        } else if (at(TokenKind::Identifier) && peek().text == "protocol") {
+            sf.protocols.push_back(parseProtocol(isExport));
         } else if (at(TokenKind::KwStruct)) {
             sf.structs.push_back(parseStruct(isExport));
         } else if (at(TokenKind::Identifier) && peek().text == "enum") {
@@ -126,11 +129,19 @@ std::vector<TypeNode> Parser::parseTypeArguments() {
     return arguments;
 }
 
-std::vector<std::string> Parser::parseTypeParameters() {
+std::vector<std::string> Parser::parseTypeParameters(std::vector<ProtocolConstraint> *constraints) {
     std::vector<std::string> parameters;
     if (match(TokenKind::LBracket)) {
         do {
-            if (expect(TokenKind::Identifier, "Expected type parameter name")) parameters.push_back(prev().text);
+            if (!expect(TokenKind::Identifier, "Expected type parameter name")) break;
+            parameters.push_back(prev().text);
+            if (match(TokenKind::Colon)) {
+                const auto location = peek().loc;
+                if (expect(TokenKind::Identifier, "Expected protocol name after ':'")) {
+                    if (constraints) constraints->push_back({parameters.back(), {prev().text, location}});
+                    else diags_.error("E0402", "Protocol constraints are only supported on generic functions", location);
+                }
+            }
         } while (match(TokenKind::Comma));
         expect(TokenKind::RBracket, "Expected ']' after type parameters");
     }
@@ -194,7 +205,7 @@ FunctionDecl Parser::parseFunction(bool isExport) {
     fn.loc = peek().loc;
     expect(TokenKind::KwFn, "Expected 'fn'");
     if (expect(TokenKind::Identifier, "Expected function name")) fn.name = prev().text;
-    fn.typeParameters = parseTypeParameters();
+    fn.typeParameters = parseTypeParameters(&fn.constraints);
     expect(TokenKind::LParen, "Expected '('");
     fn.params = parseParams();
     expect(TokenKind::RParen, "Expected ')'");
@@ -212,6 +223,13 @@ StructDecl Parser::parseStruct(bool isExport) {
     expect(TokenKind::KwStruct, "Expected 'struct'");
     if (expect(TokenKind::Identifier, "Expected struct name")) s.name = prev().text;
     s.typeParameters = parseTypeParameters();
+    if (match(TokenKind::Colon)) {
+        do {
+            const auto location = peek().loc;
+            if (!expect(TokenKind::Identifier, "Expected protocol name in conformance list")) break;
+            s.conformances.push_back({prev().text, location});
+        } while (match(TokenKind::Comma));
+    }
     expect(TokenKind::LBrace, "Expected '{'");
     while (!at(TokenKind::RBrace) && !at(TokenKind::End)) {
         if (at(TokenKind::KwFn) || (at(TokenKind::KwExport) && check(TokenKind::KwFn, 1))) {
@@ -236,6 +254,55 @@ StructDecl Parser::parseStruct(bool isExport) {
     }
     expect(TokenKind::RBrace, "Expected '}'");
     return s;
+}
+
+ProtocolDecl Parser::parseProtocol(bool isExport) {
+    ProtocolDecl protocol;
+    protocol.isExport = isExport;
+    protocol.loc = advance().loc;
+    if (expect(TokenKind::Identifier, "Expected protocol name")) protocol.name = prev().text;
+    if (!expect(TokenKind::LBrace, "Expected '{' before protocol requirements")) return protocol;
+    std::map<std::string, SourceLocation> names;
+    while (!at(TokenKind::End) && !at(TokenKind::RBrace)) {
+        if (!match(TokenKind::KwFn)) {
+            diags_.error("E0402", "Only method requirements are allowed in a protocol", peek().loc);
+            if (at(TokenKind::LBrace)) parseBlock();
+            else advance();
+            continue;
+        }
+        MethodRequirement requirement;
+        requirement.loc = peek().loc;
+        if (expect(TokenKind::Identifier, "Expected method requirement name")) requirement.name = prev().text;
+        if (at(TokenKind::LBracket)) {
+            diags_.error("E0402", "Method requirements do not take type parameters", peek().loc);
+            parseTypeParameters();
+        }
+        expect(TokenKind::LParen, "Expected '(' in method requirement");
+        requirement.params = parseParams();
+        expect(TokenKind::RParen, "Expected ')' after method requirement parameters");
+        if (match(TokenKind::Arrow)) requirement.returnType = parseType();
+        if (!requirement.params.empty() && requirement.params.front().name == "Self") {
+            diags_.error("E0402", "A method requirement must omit the explicit receiver", requirement.params.front().loc);
+        }
+        if (at(TokenKind::LBrace)) {
+            diags_.error("E0402", "A method requirement cannot have a body", peek().loc);
+            parseBlock();
+            match(TokenKind::Semicolon);
+        } else {
+            expect(TokenKind::Semicolon, "Expected ';' after method requirement");
+        }
+        if (auto [first, inserted] = names.emplace(requirement.name, requirement.loc); !inserted) {
+            const auto &loc = first->second;
+            diags_.error("E0402", "Duplicate method requirement '" + requirement.name + "'", requirement.loc,
+                        "First declared at " + loc.file + ":" + std::to_string(loc.line) + ":" + std::to_string(loc.column));
+        }
+        protocol.requirements.push_back(std::move(requirement));
+    }
+    if (protocol.requirements.empty()) {
+        diags_.error("E0402", "Protocol must declare at least one method requirement", protocol.loc);
+    }
+    expect(TokenKind::RBrace, "Expected '}' after protocol requirements");
+    return protocol;
 }
 
 EnumDecl Parser::parseEnum(bool isExport) {

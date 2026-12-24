@@ -1052,6 +1052,17 @@ Codegen::RVal Codegen::emitCall(const ExprCall &c, const SourceLocation &loc) {
         for (auto &parameter : call.parameters) parameter = substituteType(parameter, typeBindings_);
         for (auto &argument : call.typeArguments) argument = substituteType(argument, typeBindings_);
         call.result = substituteType(call.result, typeBindings_);
+        if (call.protocolRequirement) {
+            const auto &receiver = call.parameters.front();
+            auto separator = receiver.identity.rfind('\0');
+            if (separator == std::string::npos) {
+                diags_.error("E1000", "Required method has no concrete receiver: '" + receiver.str() + "'", loc);
+                return {"0", call.result};
+            }
+            call.module = receiver.identity.substr(separator + 1);
+            call.name = receiver.name + "$" + call.name;
+            call.typeArguments = receiver.args;
+        }
         auto symbol = callSymbol(call);
         std::vector<RVal> arguments;
         const auto savedType = expectedType_;

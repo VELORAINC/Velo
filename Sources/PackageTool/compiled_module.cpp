@@ -18,7 +18,7 @@ namespace velo {
 namespace {
 
 constexpr char magic[] = "VELOMOD\n";
-constexpr size_t formatVersion = 4; // guarded native initialization of individual global bindings
+constexpr size_t formatVersion = 5; // protocol requirements, conformances and generic constraints
 constexpr size_t maxItems = 1'000'000;
 constexpr size_t maxString = 16'000'000;
 
@@ -32,6 +32,10 @@ struct Header {
     std::string publicModule;
     std::vector<DependencyIdentity> dependencies;
     std::string archiveDigest;
+};
+
+struct IncompatibleModule : std::runtime_error {
+    using std::runtime_error::runtime_error;
 };
 
 std::string archiveSHA256(const std::filesystem::path &archive) {
@@ -184,15 +188,19 @@ private:
     template<class T> void record(T &n) {
         using U = std::remove_cv_t<T>;
         if constexpr (std::is_same_v<U, Header>) fields(n.format, n.compiler, n.target, n.package, n.version, n.publicModule, n.dependencies, n.archiveDigest);
-        else if constexpr (std::is_same_v<U, SourceFile>) fields(n.path, n.moduleName, n.moduleLoc, n.imports, n.functions, n.structs, n.enums, n.bindings);
+        else if constexpr (std::is_same_v<U, SourceFile>) fields(n.path, n.moduleName, n.moduleLoc, n.imports, n.functions, n.structs, n.enums, n.bindings, n.protocols);
         else if constexpr (std::is_same_v<U, SourceLocation>) {
             fields(n.file, n.line, n.column);
             if constexpr (Reading) n.file = locationFile_;
         }
         else if constexpr (std::is_same_v<U, TypeNode>) fields(n.name, n.args, n.loc);
         else if constexpr (std::is_same_v<U, ImportDecl>) fields(n.name, n.loc);
-        else if constexpr (std::is_same_v<U, FunctionDecl>) fields(n.isExport, n.name, n.params, n.returnType, n.body, n.loc, n.typeParameters);
-        else if constexpr (std::is_same_v<U, StructDecl>) fields(n.isExport, n.name, n.fields, n.loc, n.methods, n.typeParameters);
+        else if constexpr (std::is_same_v<U, FunctionDecl>) fields(n.isExport, n.name, n.params, n.returnType, n.body, n.loc, n.typeParameters, n.constraints);
+        else if constexpr (std::is_same_v<U, StructDecl>) fields(n.isExport, n.name, n.fields, n.loc, n.methods, n.typeParameters, n.conformances);
+        else if constexpr (std::is_same_v<U, ProtocolRef>) fields(n.name, n.loc);
+        else if constexpr (std::is_same_v<U, ProtocolConstraint>) fields(n.parameter, n.protocol);
+        else if constexpr (std::is_same_v<U, MethodRequirement>) fields(n.name, n.params, n.returnType, n.loc);
+        else if constexpr (std::is_same_v<U, ProtocolDecl>) fields(n.isExport, n.name, n.requirements, n.loc);
         else if constexpr (std::is_same_v<U, FieldDecl>) fields(n.isConst, n.name, n.type, n.loc);
         else if constexpr (std::is_same_v<U, EnumDecl>) fields(n.isExport, n.name, n.cases, n.loc);
         else if constexpr (std::is_same_v<U, EnumCase>) fields(n.name, n.parameters, n.loc);
@@ -289,15 +297,15 @@ bool readCompiledModule(const std::filesystem::path &artifact, const ResolvedDep
         std::ifstream input(artifact, std::ios::binary);
         char signature[sizeof(magic) - 1]{};
         input.read(signature, sizeof(signature));
-        if (std::string(signature, sizeof(signature)) != magic) throw std::runtime_error("unrecognized format");
+        if (std::string(signature, sizeof(signature)) != magic) throw IncompatibleModule("unrecognized format");
         Archive<true> archive(input);
         Header header;
         archive.value(header.format);
-        if (header.format != formatVersion) throw std::runtime_error("unsupported format version");
+        if (header.format != formatVersion) throw IncompatibleModule("unsupported format version");
         archive.fields(header.compiler, header.target, header.package, header.version,
                        header.publicModule, header.dependencies, header.archiveDigest);
-        if (header.compiler != compilerVersion) throw std::runtime_error("compiler version differs");
-        if (header.target != nativeTarget) throw std::runtime_error("target differs");
+        if (header.compiler != compilerVersion) throw IncompatibleModule("compiler version differs");
+        if (header.target != nativeTarget) throw IncompatibleModule("target differs");
         if (header.package != dependency.name || header.version != dependency.version ||
             header.publicModule != dependency.publicModule) throw std::runtime_error("package identity differs");
         auto available = identities(resolution);
@@ -332,6 +340,12 @@ bool readCompiledModule(const std::filesystem::path &artifact, const ResolvedDep
             files.push_back(std::move(parsed[i]));
         }
         return true;
+    } catch (const IncompatibleModule &error) {
+        diagnostics.error("E0409", "Incompatible compiled module: " + std::string(error.what()),
+                          {artifact.string(), 1, 1},
+                          "Rebuild the library for " + std::string(nativeTarget) + " with Velo " + compilerVersion +
+                          " and use the resulting pair.");
+        return false;
     } catch (const std::exception &error) {
         diagnostics.error("E0621", "Incompatible compiled module: " + std::string(error.what()),
                           {artifact.string(), 1, 1}, "Rebuild the library that produced this artifact and use the resulting pair.");

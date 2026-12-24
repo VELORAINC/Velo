@@ -23,6 +23,7 @@ add_library(velo_compiler STATIC
   Sources/Compiler/sema.cpp
   Sources/Compiler/generics.cpp
   Sources/Compiler/global_init.cpp
+  Sources/Compiler/protocols.cpp
   Sources/Compiler/generics_codegen.cpp
   Sources/Compiler/match.cpp
   Sources/Compiler/match_codegen.cpp

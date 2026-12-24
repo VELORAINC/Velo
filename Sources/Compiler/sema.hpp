@@ -20,6 +20,7 @@ struct Symbol {
     bool isParam = false;
     bool isType = false;
     bool isModule = false;
+    bool isProtocol = false;
     // for functions
     std::vector<TypeRef> paramTypes;
     TypeRef returnType;
@@ -46,6 +47,7 @@ public:
     void check(const SourceFile &sf);
     void registerModule(const SourceFile &sf);
     void registerSignatures(const SourceFile &sf);
+    void validateProtocols(const std::vector<SourceFile *> &files);
     void checkGlobal(const SourceFile &file, const BindingStmt &binding);
     // for codegen queries
     std::map<std::string, ModuleInfo> modules;
@@ -69,6 +71,19 @@ private:
     std::set<std::string> importedModules_;
     const SourceFile *currentFile_ = nullptr;
     TypeBindings typeBindings_;
+    struct MethodSignature { std::vector<TypeRef> parameters; TypeRef result; };
+    struct ProtocolInfo {
+        const SourceFile *file;
+        const ProtocolDecl *declaration;
+        std::map<std::string, MethodSignature> requirements{};
+        bool valid = true;
+    };
+    using Constraints = std::map<std::string, const ProtocolInfo *>;
+    std::map<std::pair<std::string, std::string>, ProtocolInfo> protocols_;
+    std::map<const FunctionDecl *, Constraints> functionConstraints_;
+    std::map<std::pair<std::string, std::string>, std::set<const ProtocolInfo *>> conformances_;
+    std::map<std::pair<std::string, std::string>, std::set<std::string>> unresolvedConformances_;
+    Constraints activeConstraints_;
 
     void pushScope();
     void popScope();
@@ -91,6 +106,12 @@ private:
                                                  std::vector<ExprPtr> *arguments);
     std::optional<TypeRef> checkMethodCall(ExprCall &call, ExprMember &member, const SourceLocation &loc);
     TypeRef checkGenericCall(ExprCall &call, const Symbol &symbol, const SourceLocation &loc);
+    const ProtocolInfo *resolveProtocol(const ProtocolRef &reference, const SourceFile &file,
+                                        const StructDecl *adopter = nullptr);
+    void checkConformances(const SourceFile &file, const StructDecl &structure);
+    TypeRef checkProtocolMethod(ExprCall &call, const ExprMember &member, const TypeRef &receiver,
+                                const SourceLocation &loc);
+    bool satisfiesProtocol(const TypeRef &type, const ProtocolInfo &protocol);
     TypeBindings declareTypeParameters(const std::vector<std::string> &parameters, const SourceLocation &loc,
                                        bool diagnose = true);
 

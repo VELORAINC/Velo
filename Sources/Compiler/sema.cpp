@@ -313,6 +313,17 @@ void Sema::registerModule(const SourceFile &sf) {
         Symbol s; s.name = b.name; s.isConst = b.isConst; s.isExport = b.isExport; s.module = key; s.file = sf.path;
         addMember(s, b.loc);
     }
+    for (const auto &protocol : sf.protocols) {
+        Symbol symbol;
+        symbol.name = protocol.name;
+        symbol.isProtocol = true;
+        symbol.isExport = protocol.isExport;
+        symbol.module = key;
+        symbol.file = sf.path;
+        if (addMember(symbol, protocol.loc)) {
+            protocols_.emplace(std::pair{key, protocol.name}, ProtocolInfo{&sf, &protocol});
+        }
+    }
 }
 
 void Sema::registerSignatures(const SourceFile &sf) {
@@ -343,6 +354,7 @@ void Sema::prepareFile(const SourceFile &sf, bool reportImports) {
     currentModule_ = sf.moduleId();
     importedModules_.clear();
     typeBindings_.clear();
+    activeConstraints_.clear();
     scopes_.clear();
     structs_ = moduleAllStructs[currentModule_];
     enums_ = moduleEnums_[currentModule_];
@@ -499,6 +511,7 @@ std::optional<TypeRef> Sema::checkMethodCall(ExprCall &call, ExprMember &member,
              name->name == "Process" || moduleNames_.contains(name->name))) return std::nullopt;
     }
     auto receiver = inferExpr(*member.object);
+    if (receiver.name.starts_with("$")) return checkProtocolMethod(call, member, receiver, loc);
     auto entry = structs_.find(receiver.name);
     const FunctionDecl *method = nullptr;
     const StructDecl *structure = nullptr;
@@ -522,7 +535,11 @@ std::optional<TypeRef> Sema::checkMethodCall(ExprCall &call, ExprMember &member,
         return builtin("<unknown>");
     }
     if (owner != currentModule_ && (!structure->isExport || !method->isExport)) {
-        diags_.error("E0337", "Method '" + method->name + "' is private", loc);
+        const auto &decl = method->loc;
+        diags_.error("E0408", "Method '" + method->name + "' from module '" +
+                      sourceByPath_.at(structure->loc.file)->moduleName + "' is private", loc,
+                      "Declared at " + decl.file + ":" + std::to_string(decl.line) + ":" + std::to_string(decl.column) +
+                      ". Use a public protocol requirement or export the method.");
     }
     if (!call.typeArguments.empty()) diags_.error("E0350", "Methods do not take explicit type arguments", loc);
     if (call.args.size() + 1 != method->params.size()) {
@@ -617,6 +634,9 @@ static bool blockAlwaysReturns(const Block &bl) {
 }
 
 void Sema::checkFunction(const FunctionDecl &fn) {
+    if (auto constraints = functionConstraints_.find(&fn); constraints != functionConstraints_.end()) {
+        activeConstraints_ = constraints->second;
+    }
     pushScope();
     std::set<std::string> seen;
     for (auto &p : fn.params) {
@@ -637,6 +657,7 @@ void Sema::checkFunction(const FunctionDecl &fn) {
     }
     currentReturn_ = prevRet;
     popScope();
+    activeConstraints_.clear();
 }
 
 void Sema::checkBlock(Block &b) {
@@ -900,6 +921,10 @@ TypeRef Sema::inferExpr(Expr &e) {
             return builtin("<unknown>");
         }
         if (sym->isModule) return TypeRef{"<module>", {}};
+        if (sym->isProtocol) {
+            diags_.error("E0339", "Protocol '" + nm->name + "' is not a value type", e.loc);
+            return builtin("<unknown>");
+        }
         if (sym->isFunc) return sym->returnType.name.empty() ? builtin("Void") : sym->returnType;
         if (sym->type.name == "Void") {
             diags_.error("E0341", "'" + nm->name + "' does not contain a value", e.loc);
@@ -993,6 +1018,20 @@ TypeRef Sema::inferExpr(Expr &e) {
         // cases: name(), module.func(), expr()
         if (auto *nm = std::get_if<ExprName>(&call->callee->node)) {
             Symbol *sym = lookup(nm->name);
+            if (!sym) {
+                for (const auto &import : currentFile_->imports) {
+                    auto owner = modules.find(currentFile_->importId(import.name));
+                    if (owner == modules.end()) continue;
+                    auto candidate = owner->second.exports.find(nm->name);
+                    if (candidate == owner->second.exports.end() || !candidate->second.function ||
+                        candidate->second.function->constraints.empty()) continue;
+                    if (sym && sym != &candidate->second) {
+                        diags_.error("E0338", "Ambiguous restricted function '" + nm->name + "'", e.loc);
+                        return builtin("<unknown>");
+                    }
+                    sym = &candidate->second;
+                }
+            }
             if (!sym) { diags_.error("E0318", "Unknown function '" + nm->name + "'", e.loc); for(auto&a:call->args) inferExpr(*a); return builtin("<unknown>"); }
             if (!sym->isFunc) { diags_.error("E0324", "'" + nm->name + "' is not a function", e.loc); for(auto&a:call->args) inferExpr(*a); return builtin("<unknown>"); }
             if (sym->function && !sym->function->typeParameters.empty()) return checkGenericCall(*call, *sym, e.loc);
@@ -1288,7 +1327,13 @@ TypeRef Sema::inferExpr(Expr &e) {
                     auto mit = modules.find(currentFile_->importId(mod));
                     if (mit != modules.end()) {
                         auto fit = mit->second.exports.find(mem->member);
-                        if (fit != mit->second.exports.end()) return fit->second.type;
+                        if (fit != mit->second.exports.end()) {
+                            if (fit->second.isProtocol) {
+                                diags_.error("E0339", "Protocol '" + mem->member + "' is not a value type", e.loc);
+                                return builtin("<unknown>");
+                            }
+                            return fit->second.type;
+                        }
                         auto priv = mit->second.members.find(mem->member);
                         if (priv != mit->second.members.end()) {
                             diags_.error("E0337", "Declaration '" + mem->member + "' in module '" + mod + "' is private", e.loc,
@@ -1313,7 +1358,10 @@ TypeRef Sema::inferExpr(Expr &e) {
             auto &sd = structs_[ot.name];
             auto bindings = bindTypeArguments(sd.typeParameters, ot.args);
             for (auto &f : sd.fields) {
-                if (f.name == mem->member) return typeFromNode(f.type, bindings);
+                if (f.name == mem->member) {
+                    const auto *owner = sourceByPath_.at(sd.loc.file);
+                    return identifyType(typeFromNode(f.type, bindings), owner->moduleId(), owner);
+                }
             }
             diags_.error("E0328", "Struct '" + ot.name + "' has no field '" + mem->member + "'", e.loc);
             return builtin("<unknown>");
