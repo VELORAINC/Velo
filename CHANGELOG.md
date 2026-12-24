@@ -4,6 +4,23 @@
 > This is in reverse chronological order, so newer entries are added to the top.
 > Entries are written only when a major, minor, or patch version is closed.
 
+## Velo 0.2
+
+- Added
+  - Generic functions and structures, explicit and inferred type arguments, and compile-time specialization.
+  - Value-receiver methods, enumerations, tuples, and exhaustive `match` with nested patterns.
+  - `Core.ToFloatExact`, `CoreCollections.Get`, and `CoreCollections.Concat`.
+  - Compiled `.vlm` modules alongside static libraries, allowing consumers to generate new specializations without library source files.
+  - Acceptance coverage for B01–B15, including the full A01–A17 regression suite.
+
+- Changed
+  - Native executables initialize library modules after initializing the runtime.
+  - `Check` validates reachable specializations without writing build artifacts.
+
+- Fixed
+  - Accept map literals `[]` when a return type supplies the map type.
+  - Report cyclic module initializers with a source location during `Check` and `Build`.
+
 ## Velo 0.1.4
 
 - Added
