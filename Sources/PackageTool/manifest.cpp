@@ -63,11 +63,25 @@ bool ManifestParser::parseBool() {
 }
 
 std::string ManifestParser::parseVersionRef() {
-    // v1.0 or v1.0.0
     skipWsComments();
+    const auto start = loc();
     std::string s;
-    if (peek()=='v') s+=get(); else { diags_.error("E0404","Expected version starting with 'v'", loc()); return s; }
-    while(isdigit((unsigned char)peek()) || peek()=='.') s+=get();
+    if (peek() == 'v') s += get();
+    auto digits = [&] {
+        size_t begin = s.size();
+        while (isdigit(static_cast<unsigned char>(peek()))) s += get();
+        return s.size() != begin;
+    };
+    bool valid = !s.empty() && digits() && peek() == '.';
+    if (valid) {
+        s += get();
+        valid = digits();
+        if (valid && peek() == '.') {
+            s += get();
+            valid = digits();
+        }
+    }
+    if (!valid) diags_.error("E0404", "Expected a version of the form v1.0 or v1.0.0", start);
     return s;
 }
 
@@ -82,6 +96,12 @@ std::optional<Manifest> ManifestParser::parse() {
     skipWsComments();
     if (parseIdent() != "package") { diags_.error("E0406", "Expected 'package' block", loc()); return std::nullopt; }
     expectChar('{', "Expected '{' after package");
+    auto nextSetting = [&] {
+        skipWsComments();
+        if (peek() == ',') { get(); return true; }
+        if (peek() != '}') diags_.error("E0400", "Expected ',' or '}' after setting", loc());
+        return false;
+    };
 
     auto parseScalar = [&](const std::string &key)->void{
         if (key=="Name") { if(m.hasName) diags_.error("E0407","Duplicate field 'Name'",loc()); m.name=parseString(); m.hasName=true; }
@@ -156,16 +176,15 @@ std::optional<Manifest> ManifestParser::parse() {
                         // local dep: Version: "x", Path: "y"
                         bool hasV=false, hasP=false;
                         while(true) {
-                            skipWsComments(); if (peek()=='}') { get(); break; }
+                            skipWsComments(); if (peek()=='}' || eof()) break;
                             std::string k = parseIdent();
                             expectChar(':', "Expected ':'");
                             if (k=="Version") { if(hasV) diags_.error("E0407","Duplicate Version in local dependency",loc()); dep.version=parseString(); hasV=true; }
                             else if (k=="Path") { if(hasP) diags_.error("E0407","Duplicate Path in local dependency",loc()); dep.path=parseString(); hasP=true; }
                             else { diags_.error("E0408","Unknown local dependency field '"+k+"'",loc()); if(peek()=='"') parseString(); else parseIdent(); }
-                            skipWsComments();
-                            if (peek()==',') { get(); continue; }
-                            if (peek()=='}') { get(); break; }
+                            if (!nextSetting()) break;
                         }
+                        expectChar('}', "Expected '}' after local dependency");
                         dep.isLocal = true;
                         if (!hasV || !hasP) diags_.error("E0410", "Local dependency requires Version and Path", dep.loc);
                     } else {
@@ -184,7 +203,7 @@ std::optional<Manifest> ManifestParser::parse() {
             m.hasBuild=true;
             expectChar('{', "Expected '{'");
             while(true) {
-                skipWsComments(); if (peek()=='}'){ get(); break; }
+                skipWsComments(); if (peek()=='}' || eof()) break;
                 std::string k = parseIdent(); expectChar(':',"Expected ':'");
                 if (k=="Optimization") { if(m.build.hasOptimization) diags_.error("E0407","Duplicate Build.Optimization",loc()); m.build.optimization=parseString(); m.build.hasOptimization=true; }
                 else if (k=="OutputDirectory") { if(m.build.hasOutputDirectory) diags_.error("E0407","Duplicate Build.OutputDirectory",loc()); m.build.outputDirectory=parseString(); m.build.hasOutputDirectory=true; }
@@ -192,34 +211,34 @@ std::optional<Manifest> ManifestParser::parse() {
                 else if (k=="Warnings") { if(m.build.hasWarnings) diags_.error("E0407","Duplicate Build.Warnings",loc()); m.build.warnings=parseString(); m.build.hasWarnings=true; }
                 else if (k=="TreatWarningsAsErrors") { if(m.build.hasTreatWarningsAsErrors) diags_.error("E0407","Duplicate Build.TreatWarningsAsErrors",loc()); m.build.treatWarningsAsErrors=parseBool(); m.build.hasTreatWarningsAsErrors=true; }
                 else { diags_.error("E0408","Unknown Build field '"+k+"'",loc()); if(peek()=='"') parseString(); else if(peek()=='T'||peek()=='F') parseBool(); else parseIdent(); }
-                skipWsComments(); if (peek()==',') { get(); continue; }
-                if (peek()=='}') { get(); break; }
+                if (!nextSetting()) break;
             }
+            expectChar('}', "Expected '}' after Build settings");
             expectChar(';', "Expected ';' after Build section");
         } else if (key == "Tests") {
             if (m.hasTests) diags_.error("E0407","Duplicate section 'Tests'",loc());
             m.hasTests=true;
             expectChar('{', "Expected '{'");
             while(true) {
-                skipWsComments(); if (peek()=='}'){ get(); break; }
+                skipWsComments(); if (peek()=='}' || eof()) break;
                 std::string k = parseIdent(); expectChar(':',"Expected ':'");
                 if (k=="Directory") { if(m.tests.hasDirectory) diags_.error("E0407","Duplicate Tests.Directory",loc()); m.tests.directory=parseString(); m.tests.hasDirectory=true; }
                 else if (k=="Enabled") { if(m.tests.hasEnabled) diags_.error("E0407","Duplicate Tests.Enabled",loc()); m.tests.enabled=parseBool(); m.tests.hasEnabled=true; }
                 else { diags_.error("E0408","Unknown Tests field '"+k+"'",loc()); if(peek()=='"') parseString(); else if(peek()=='T'||peek()=='F') parseBool(); else parseIdent(); }
-                skipWsComments(); if (peek()==',') { get(); continue; }
-                if (peek()=='}') { get(); break; }
+                if (!nextSetting()) break;
             }
+            expectChar('}', "Expected '}' after Tests settings");
             expectChar(';', "Expected ';' after Tests section");
         } else {
             // scalar
             expectChar(':', "Expected ':' after field name");
             parseScalar(key);
-            skipWsComments();
-            if (peek()==',') get();
-            // scalar fields in the example are comma-separated inside package; allow optional comma
+            nextSetting();
         }
     }
     expectChar(';', "Expected ';' after package block");
+    skipWsComments();
+    if (!eof()) diags_.error("E0409", "Unexpected content after package block", loc());
     return m;
 }
 

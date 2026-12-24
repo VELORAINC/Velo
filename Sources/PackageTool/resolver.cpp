@@ -12,7 +12,8 @@ static bool isSdkModule(const std::string &name) {
     return name=="Core"||name=="CoreText"||name=="CoreCollections"||name=="CoreFileSystem"||name=="CoreMath"||name=="CoreErrors"||name=="CoreTesting";
 }
 
-ResolveResult resolveDependencies(const Manifest &m, const std::string &projectDir, DiagnosticEngine &diags) {
+ResolveResult resolveDependencies(const Manifest &m, const std::string &projectDir,
+                                  DiagnosticEngine &diags, bool includeDev) {
     ResolveResult r;
     r.ok = true;
     std::set<std::string> visiting;
@@ -21,9 +22,8 @@ ResolveResult resolveDependencies(const Manifest &m, const std::string &projectD
     std::function<bool(const std::string&, const std::vector<ManifestDependency>&, std::vector<ResolvedDependency>&)> walk;
     walk = [&](const std::string &ctx, const std::vector<ManifestDependency> &deps, std::vector<ResolvedDependency> &out)->bool{
         for (auto &d : deps) {
-            if (isSdkModule(d.name)) {
-                // SDK modules are provided by toolchain; version must look like vX.Y
-                out.push_back({d.name, d.version, "", false});
+            if (!d.isLocal && isSdkModule(d.name)) {
+                out.push_back({d.name, d.version, "", false, {}});
                 continue;
             }
             if (!d.isLocal) {
@@ -31,10 +31,10 @@ ResolveResult resolveDependencies(const Manifest &m, const std::string &projectD
                     "Use an SDK module (Core, CoreText, CoreCollections, CoreFileSystem, CoreMath, CoreErrors, CoreTesting) or a local dependency.");
                 r.ok=false; return false;
             }
-            fs::path depPath = fs::path(projectDir) / d.path;
+            fs::path depPath = fs::path(ctx) / d.path;
             std::error_code ec;
             depPath = fs::weakly_canonical(depPath, ec);
-            if (ec) depPath = fs::absolute(fs::path(projectDir) / d.path);
+            if (ec) depPath = fs::absolute(fs::path(ctx) / d.path);
             auto manifestPath = depPath / "Package.vl";
             if (!fs::exists(manifestPath)) {
                 diags.error("E0501", "Dependency '" + d.name + "' not found at '" + depPath.string() + "'", d.loc);
@@ -55,6 +55,10 @@ ResolveResult resolveDependencies(const Manifest &m, const std::string &projectD
                 diags.error("E0503", "Dependency name mismatch: expected '" + d.name + "' but found '" + dm->name + "'", d.loc);
                 r.ok=false; return false;
             }
+            if (dm->type != "Library") {
+                diags.error("E0502", "Local dependency '" + d.name + "' must be a Library", d.loc);
+                r.ok = false; return false;
+            }
             // version check (simple string equality for 0.1 local deps)
             if (!d.version.empty() && d.version != dm->version) {
                 diags.error("E0504", "Dependency version mismatch for '" + d.name + "': expected '" + d.version + "' but found '" + dm->version + "'", d.loc);
@@ -67,9 +71,9 @@ ResolveResult resolveDependencies(const Manifest &m, const std::string &projectD
             }
             if (resolved.count(key)) continue;
             visiting.insert(key);
-            out.push_back({dm->name, dm->version, depPath.string(), true});
+            out.push_back({dm->name, dm->version, depPath.string(), true, dm->publicModule});
             // recurse
-            if (!walk(d.name, dm->dependencies, out)) return false;
+            if (!walk(depPath.string(), dm->dependencies, out)) return false;
             visiting.erase(key);
             resolved.insert(key);
         }
@@ -77,9 +81,8 @@ ResolveResult resolveDependencies(const Manifest &m, const std::string &projectD
     };
 
     std::vector<ResolvedDependency> out;
-    walk(m.name, m.dependencies, out);
-    // include dev deps too? dev deps are for tests; resolve them as well
-    walk(m.name, m.devDependencies, out);
+    walk(projectDir, m.dependencies, out);
+    if (includeDev) walk(projectDir, m.devDependencies, out);
     // dedupe
     std::vector<ResolvedDependency> uniq;
     std::set<std::string> seen;

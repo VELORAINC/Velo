@@ -11,6 +11,7 @@ struct ResolvedDependency {
     std::string version;
     std::string path; // resolved absolute/local path
     bool isLocal = false;
+    std::string publicModule;
 };
 
 struct ResolveResult {
@@ -18,7 +19,8 @@ struct ResolveResult {
     bool ok = false;
 };
 
-ResolveResult resolveDependencies(const Manifest &m, const std::string &projectDir, DiagnosticEngine &diags);
+ResolveResult resolveDependencies(const Manifest &m, const std::string &projectDir,
+                                  DiagnosticEngine &diags, bool includeDev = false);
 bool writeResolvedDependencies(const std::string &projectDir, const ResolveResult &r, DiagnosticEngine &diags);
 
 } // namespace velo
