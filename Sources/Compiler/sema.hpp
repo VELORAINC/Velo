@@ -31,6 +31,7 @@ struct Symbol {
     TypeRef returnType;
     bool isExport = false;
     std::string module;
+    std::string file;
 };
 
 struct Scope {
@@ -40,6 +41,7 @@ struct Scope {
 struct ModuleInfo {
     std::string name;
     std::map<std::string, Symbol> exports;
+    std::map<std::string, Symbol> members; // all declarations (public and private)
     std::string file;
 };
 
@@ -53,6 +55,8 @@ public:
 
     // for codegen queries
     std::map<std::string, ModuleInfo> modules;
+    std::map<std::string, std::map<std::string, StructDecl>> moduleStructs;
+    std::map<std::string, std::map<std::string, StructDecl>> moduleAllStructs;
 
 private:
     DiagnosticEngine &diags_;
@@ -85,6 +89,9 @@ private:
     bool isInt(const TypeRef &t) const;
     bool isFloat(const TypeRef &t) const;
     TypeRef builtin(const std::string &n);
+    void validateType(const TypeNode &tn);
+    bool checkMutablePath(const Expr &e, const SourceLocation &loc);
+    bool isTypeKnown(const std::string &n) const;
 };
 
 } // namespace velo

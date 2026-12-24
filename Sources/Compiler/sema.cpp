@@ -22,6 +22,56 @@ bool typeEq(const TypeRef &a, const TypeRef &b) {
     return true;
 }
 
+static bool typesCompatible(const TypeRef &a, const TypeRef &b) {
+    if (a.isUnknown() || b.isUnknown()) return true;
+    if (a.name != b.name || a.args.size() != b.args.size()) return false;
+    for (size_t i = 0; i < a.args.size(); i++) {
+        if (!typesCompatible(a.args[i], b.args[i])) return false;
+    }
+    return true;
+}
+
+static bool isBlankCollection(const TypeRef &t) {
+    if (t.name == "List" && t.args.size() == 1 && t.args[0].isUnknown()) return true;
+    if (t.name == "Map" && t.args.size() == 2 && t.args[0].isUnknown() && t.args[1].isUnknown()) return true;
+    return false;
+}
+static bool emptyCollectionFits(const TypeRef &actual, const TypeRef &expected) {
+    return isBlankCollection(actual) && (expected.name == "List" || expected.name == "Map");
+}
+static bool isErrorTypeName(const std::string &n) {
+    return n == "IOError" || n == "ConversionError" || n == "TextError" || n == "MathError";
+}
+static bool isBuiltinModuleName(const std::string &n) {
+    return n == "Core" || n == "CoreText" || n == "CoreCollections" ||
+           n == "CoreFileSystem" || n == "CoreMath" || n == "CoreErrors" ||
+           n == "CoreTesting";
+}
+static TypeRef simpleInferType(const Expr &e) {
+    if (std::holds_alternative<ExprIntLit>(e.node)) return TypeRef{"Int", {}};
+    if (std::holds_alternative<ExprFloatLit>(e.node)) return TypeRef{"Float", {}};
+    if (std::holds_alternative<ExprStringLit>(e.node)) return TypeRef{"String", {}};
+    if (std::holds_alternative<ExprCharLit>(e.node)) return TypeRef{"Char", {}};
+    if (std::holds_alternative<ExprBoolLit>(e.node)) return TypeRef{"Bool", {}};
+    if (std::holds_alternative<ExprNoneLit>(e.node)) return TypeRef{"Option", {TypeRef{"<unknown>", {}}}};
+    if (auto *v = std::get_if<ExprVariant>(&e.node)) {
+        TypeRef inner = simpleInferType(*v->value);
+        if (v->variant == "Some") return TypeRef{"Option", {inner}};
+        if (v->variant == "Ok") return TypeRef{"Result", {inner, TypeRef{"<unknown>", {}}}};
+        if (v->variant == "Err") return TypeRef{"Result", {TypeRef{"<unknown>", {}}, inner}};
+    }
+    if (auto *si = std::get_if<ExprStructInit>(&e.node)) return TypeRef{si->name, {}};
+    if (auto *ll = std::get_if<ExprListLit>(&e.node)) {
+        if (ll->elements.empty()) return TypeRef{"List", {TypeRef{"<unknown>", {}}}};
+        return TypeRef{"List", {simpleInferType(*ll->elements[0])}};
+    }
+    if (auto *ml = std::get_if<ExprMapLit>(&e.node)) {
+        if (ml->entries.empty()) return TypeRef{"Map", {TypeRef{"<unknown>", {}}, TypeRef{"<unknown>", {}}}};
+        return TypeRef{"Map", {simpleInferType(*ml->entries[0].key), simpleInferType(*ml->entries[0].value)}};
+    }
+    return TypeRef{"<unknown>", {}};
+}
+
 Sema::Sema(DiagnosticEngine &diags) : diags_(diags) {}
 
 void Sema::pushScope() { scopes_.push_back({}); }
@@ -69,56 +119,99 @@ TypeRef Sema::resolveType(const TypeNode &tn) {
     TypeRef t;
     t.name = tn.name;
     for (auto &a : tn.args) t.args.push_back(resolveType(a));
-    // basic validation
-    if (t.name == "List") {
-        if (t.args.size() != 1) diags_.error("E0301", "List expects 1 type argument", tn.loc);
-    } else if (t.name == "Map") {
-        if (t.args.size() != 2) diags_.error("E0301", "Map expects 2 type arguments", tn.loc);
-    } else if (t.name == "Option") {
-        if (t.args.size() != 1) diags_.error("E0301", "Option expects 1 type argument", tn.loc);
-    } else if (t.name == "Result") {
-        if (t.args.size() != 2) diags_.error("E0301", "Result expects 2 type arguments", tn.loc);
-    } else if (isBuiltinTypeName(t.name)) {
-        if (!t.args.empty()) diags_.error("E0301", t.name + " does not take type arguments", tn.loc);
-    } else {
-        // user struct or unknown
-        if (!structs_.count(t.name)) {
-            // may be declared later? but we do two passes
-            // allow unknown for now; checked in second pass
-        }
-    }
     return t;
 }
 
-void Sema::registerModule(const SourceFile &sf) {
-    ModuleInfo mi;
-    mi.name = sf.moduleName;
-    mi.file = sf.path;
-    // register functions/structs/bindings as exports
-    for (auto &fn : sf.functions) {
-        if (fn.isExport) {
-            Symbol s; s.name = fn.name; s.isFunc = true; s.isExport = true; s.module = sf.moduleName;
-            for (auto &p : fn.params) s.paramTypes.push_back(resolveType(p.type));
-            if (fn.returnType) s.returnType = resolveType(*fn.returnType); else s.returnType = builtin("Void");
-            mi.exports[fn.name] = s;
+bool Sema::isTypeKnown(const std::string &n) const {
+    return n == "Int" || n == "Float" || n == "Bool" || n == "String" || n == "Char" || n == "Void" ||
+           n == "List" || n == "Map" || n == "Option" || n == "Result" ||
+           isErrorTypeName(n) || structs_.count(n) || n == "<error>";
+}
+
+void Sema::validateType(const TypeNode &tn) {
+    if (!isTypeKnown(tn.name)) {
+        diags_.error("E0339", "Unknown type '" + tn.name + "'", tn.loc);
+        return;
+    }
+    if (tn.name == "List" && tn.args.size() != 1) diags_.error("E0301", "List expects 1 type argument", tn.loc);
+    else if (tn.name == "Map" && tn.args.size() != 2) diags_.error("E0301", "Map expects 2 type arguments", tn.loc);
+    else if (tn.name == "Option" && tn.args.size() != 1) diags_.error("E0301", "Option expects 1 type argument", tn.loc);
+    else if (tn.name == "Result" && tn.args.size() != 2) diags_.error("E0301", "Result expects 2 type arguments", tn.loc);
+    else if ((tn.name == "Int" || tn.name == "Float" || tn.name == "Bool" || tn.name == "String" || tn.name == "Char" || tn.name == "Void") && !tn.args.empty()) {
+        diags_.error("E0301", tn.name + " does not take type arguments", tn.loc);
+    }
+    for (auto &a : tn.args) validateType(a);
+    if (tn.name == "Map" && tn.args.size() == 2) {
+        const std::string &k = tn.args[0].name;
+        if (!(k == "String" || k == "Int" || k == "Float" || k == "Bool" || k == "Char" || k == "<unknown>" || k == "<error>")) {
+            diags_.error("E0340", "Map key type must be String, Int, Float, Bool or Char", tn.loc);
         }
     }
+}
+
+bool Sema::checkMutablePath(const Expr &e, const SourceLocation &loc) {
+    if (auto *n = std::get_if<ExprName>(&e.node)) {
+        Symbol *sym = lookup(n->name);
+        if (sym && sym->isConst) {
+            diags_.error("E0311", "Cannot assign to const '" + n->name + "'", loc);
+            return false;
+        }
+        return true;
+    }
+    if (auto *m = std::get_if<ExprMember>(&e.node)) {
+        if (auto *mn = std::get_if<ExprName>(&m->object->node)) {
+            auto mit = modules.find(mn->name);
+            if (mit != modules.end()) {
+                auto f = mit->second.members.find(m->member);
+                if (f != mit->second.members.end() && f->second.isConst)
+                    diags_.error("E0311", "Cannot assign to const '" + mn->name + "." + m->member + "'", loc);
+                return true;
+            }
+        }
+        TypeRef ot = inferExpr(*m->object);
+        if (structs_.count(ot.name)) {
+            for (auto &f : structs_[ot.name].fields) {
+                if (f.name == m->member && f.isConst) {
+                    diags_.error("E0311", "Cannot assign to const field '" + m->member + "'", loc);
+                    return false;
+                }
+            }
+        }
+        return checkMutablePath(*m->object, loc);
+    }
+    if (auto *ix = std::get_if<ExprIndex>(&e.node)) {
+        return checkMutablePath(*ix->object, loc);
+    }
+    return true;
+}
+
+void Sema::registerModule(const SourceFile &sf) {
+    ModuleInfo &mi = modules[sf.moduleName];
+    mi.name = sf.moduleName;
+    if (mi.file.empty()) mi.file = sf.path;
+    for (auto &fn : sf.functions) {
+        Symbol s; s.name = fn.name; s.isFunc = true; s.isExport = fn.isExport; s.module = sf.moduleName; s.file = sf.path;
+        for (auto &p : fn.params) s.paramTypes.push_back(resolveType(p.type));
+        if (fn.returnType) s.returnType = resolveType(*fn.returnType); else s.returnType = builtin("Void");
+        s.type = s.returnType;
+        mi.members[fn.name] = s;
+        if (fn.isExport) mi.exports[fn.name] = s;
+    }
     for (auto &sd : sf.structs) {
+        Symbol s; s.name = sd.name; s.isType = true; s.isExport = sd.isExport; s.module = sf.moduleName; s.file = sf.path; s.type = builtin(sd.name);
+        mi.members[sd.name] = s;
+        moduleAllStructs[sf.moduleName][sd.name] = sd;
         if (sd.isExport) {
-            Symbol s; s.name = sd.name; s.isType = true; s.isExport = true; s.module = sf.moduleName; s.type = builtin(sd.name);
             mi.exports[sd.name] = s;
+            moduleStructs[sf.moduleName][sd.name] = sd;
         }
     }
     for (auto &b : sf.bindings) {
-        if (b.isExport) {
-            Symbol s; s.name = b.name; s.isConst = b.isConst; s.isExport = true; s.module = sf.moduleName;
-            // type resolved later
-            mi.exports[b.name] = s;
-        }
+        Symbol s; s.name = b.name; s.isConst = b.isConst; s.isExport = b.isExport; s.module = sf.moduleName; s.file = sf.path;
+        s.type = b.type ? resolveType(*b.type) : simpleInferType(*b.init);
+        mi.members[b.name] = s;
+        if (b.isExport) mi.exports[b.name] = s;
     }
-    // also register non-exported for same-module visibility
-    // but exports map is for cross-module; we keep module-level in separate place
-    modules[sf.moduleName] = mi;
 }
 
 void Sema::resolveImports(SourceFile &sf) {
@@ -133,24 +226,31 @@ void Sema::check(const SourceFile &sf) {
     structs_.clear();
     pushScope(); // module scope
 
+    // preload struct definitions from other files of the same module
+    {
+        auto ms = moduleAllStructs.find(currentModule_);
+        if (ms != moduleAllStructs.end()) {
+            for (auto &kv : ms->second) {
+                if (kv.second.loc.file != sf.path) structs_[kv.first] = kv.second;
+            }
+        }
+    }
+
     // collect struct defs in this file
     for (auto &sd : sf.structs) {
         if (structs_.count(sd.name)) {
             diags_.error("E0302", "Duplicate struct '" + sd.name + "'", sd.loc);
         }
         structs_[sd.name] = sd;
-        Symbol s; s.name = sd.name; s.isType = true; s.type = builtin(sd.name); s.module = currentModule_; s.isExport = sd.isExport;
+        Symbol s; s.name = sd.name; s.isType = true; s.type = builtin(sd.name); s.module = currentModule_; s.isExport = sd.isExport; s.file = sf.path;
         declare(s, sd.loc);
     }
 
-    // preload builtin namespaces (Console, Process, Core, CoreText etc) as module symbols
-    // We model module namespaces as symbols with isModule=true
     auto addModuleSym = [&](const std::string &name){
+        if (lookupLocal(name)) return;
         Symbol s; s.name = name; s.isModule = true; s.type = builtin("<module>");
         declare(s, {});
     };
-    // built-in modules are always available as names if imported - but "import" makes them accessible.
-    // Also Core is a module name.
 
     // Handle imports
     std::set<std::string> seenImports;
@@ -160,41 +260,56 @@ void Sema::check(const SourceFile &sf) {
             continue;
         }
         seenImports.insert(imp.name);
-        importedModules_.insert(imp.name);
-
-        // built-in std modules
-        if (imp.name == "Core" || imp.name == "CoreText" || imp.name == "CoreCollections" ||
-            imp.name == "CoreFileSystem" || imp.name == "CoreMath" || imp.name == "CoreErrors" ||
-            imp.name == "CoreTesting") {
-            addModuleSym(imp.name);
-            continue;
-        }
-        // PackageTool is only in Package.vl - treat as special
         if (imp.name == "PackageTool") {
+            diags_.error("E0334", "'PackageTool' can only be imported in Package.vl", imp.loc);
+            continue;
+        }
+        importedModules_.insert(imp.name);
+        if (isBuiltinModuleName(imp.name)) {
             addModuleSym(imp.name);
             continue;
         }
-        // user modules from same package or dependencies
         auto it = modules.find(imp.name);
         if (it == modules.end()) {
-            // maybe a module in same compilation (registered later) - allow, will be resolved
-            addModuleSym(imp.name);
+            diags_.error("E0333", "Module '" + imp.name + "' not found", imp.loc);
             continue;
         }
-        // import exports into scope
-        for (auto &kv : it->second.exports) {
-            Symbol s = kv.second;
-            // make it accessible as Module.name via module symbol, and also we need name resolution
-            // spec: import CoreText; then CoreText.Trim(...) so module symbol is enough
-        }
         addModuleSym(imp.name);
+        // make exported struct types available for annotations and initializers
+        auto ms = moduleStructs.find(imp.name);
+        if (ms != moduleStructs.end()) {
+            for (auto &kv : ms->second) {
+                if (structs_.count(kv.first)) {
+                    diags_.error("E0338", "Ambiguous struct type '" + kv.first + "' from multiple modules", imp.loc);
+                } else {
+                    structs_[kv.first] = kv.second;
+                }
+            }
+        }
     }
 
-    // register top-level functions (forward declarations)
+    // preload declarations from other files of the same module
+    auto selfIt = modules.find(currentModule_);
+    if (selfIt != modules.end()) {
+        for (auto &kv : selfIt->second.members) {
+            const Symbol &s = kv.second;
+            if (s.file == sf.path) continue;
+            if (!lookupLocal(s.name)) {
+                Symbol copy = s;
+                scopes_.back().symbols[copy.name] = copy;
+            }
+        }
+    }
+
+    // register top-level functions (forward declarations) before checking bindings/functions
     for (auto &fn : sf.functions) {
-        Symbol s; s.name = fn.name; s.isFunc = true; s.isExport = fn.isExport; s.module = currentModule_;
-        for (auto &p : fn.params) s.paramTypes.push_back(resolveType(p.type));
-        if (fn.returnType) s.returnType = resolveType(*fn.returnType); else s.returnType = builtin("Void");
+        if (lookupLocal(fn.name)) {
+            diags_.error("E0300", "Redeclaration of '" + fn.name + "'", fn.loc);
+            continue;
+        }
+        Symbol s; s.name = fn.name; s.isFunc = true; s.isExport = fn.isExport; s.module = currentModule_; s.file = sf.path;
+        for (auto &p : fn.params) { validateType(p.type); s.paramTypes.push_back(resolveType(p.type)); }
+        if (fn.returnType) { validateType(*fn.returnType); s.returnType = resolveType(*fn.returnType); } else s.returnType = builtin("Void");
         s.type = s.returnType;
         declare(s, fn.loc);
     }
@@ -227,6 +342,7 @@ void Sema::checkStruct(const StructDecl &sd) {
     for (auto &f : sd.fields) {
         if (seen.count(f.name)) diags_.error("E0304", "Duplicate field '" + f.name + "' in struct '" + sd.name + "'", f.loc);
         seen.insert(f.name);
+        validateType(f.type);
         resolveType(f.type);
     }
 }
@@ -235,11 +351,12 @@ void Sema::checkBinding(const BindingStmt &b, bool topLevel) {
     TypeRef initT = inferExpr(*b.init);
     TypeRef declT = initT;
     if (b.type) {
+        validateType(*b.type);
         declT = resolveType(*b.type);
-        if (!initT.isUnknown() && !declT.isUnknown() && !typeEq(initT, declT)) {
+        if (!initT.isUnknown() && !declT.isUnknown() && !typesCompatible(initT, declT)) {
             // allow empty list/map literal typed by context: initT may be List[<unknown>] / Map[<unknown>,<unknown>]
             bool ok = false;
-            if (initT.name == "List" && declT.name == "List" && initT.args.size() == 1 && initT.args[0].isUnknown()) ok = true;
+            if (emptyCollectionFits(initT, declT)) ok = true;
             if (initT.name == "Map" && declT.name == "Map" && initT.args.size() == 2 && initT.args[0].isUnknown() && initT.args[1].isUnknown()) ok = true;
             if (!ok) {
                 diags_.error("E0305", "Type mismatch: expected '" + declT.str() + "' but got '" + initT.str() + "'", b.init->loc);
@@ -272,37 +389,44 @@ void Sema::checkBinding(const BindingStmt &b, bool topLevel) {
     }
 }
 
+static bool blockAlwaysReturns(const Block &bl);
+
+static bool branchAlwaysReturns(const IfBranch &br) {
+    return blockAlwaysReturns(*br.block);
+}
+
+static bool blockAlwaysReturns(const Block &bl) {
+    for (auto it = bl.statements.rbegin(); it != bl.statements.rend(); ++it) {
+        const Stmt &st = **it;
+        if (std::holds_alternative<ReturnStmt>(st.node)) return true;
+        if (auto *ifs = std::get_if<IfStmt>(&st.node)) {
+            if (!ifs->elseBlock) return false;
+            if (!branchAlwaysReturns(ifs->ifBranch)) return false;
+            for (auto &e : ifs->elifs) if (!branchAlwaysReturns(e)) return false;
+            return blockAlwaysReturns(*(*ifs->elseBlock));
+        }
+        // plain expression/binding/loop does not guarantee return
+        return false;
+    }
+    return false;
+}
+
 void Sema::checkFunction(const FunctionDecl &fn) {
     pushScope();
     std::set<std::string> seen;
     for (auto &p : fn.params) {
         if (seen.count(p.name)) diags_.error("E0304", "Duplicate parameter '" + p.name + "'", p.loc);
         seen.insert(p.name);
-        Symbol s; s.name = p.name; s.type = resolveType(p.type); s.isConst = false; s.isParam = true;
+        Symbol s; s.name = p.name; s.type = resolveType(p.type); s.isConst = false; s.isParam = false; s.file = currentFile_ ? currentFile_->path : "";
         declare(s, p.loc);
     }
-    TypeRef ret = fn.returnType ? resolveType(*fn.returnType) : builtin("Void");
+    TypeRef ret = builtin("Void");
+    if (fn.returnType) { ret = resolveType(*fn.returnType); }
     auto prevRet = currentReturn_;
     currentReturn_ = ret;
     checkBlock(*fn.body);
-    // simple check: non-void function must have return on all paths? We do a basic check
-    if (ret.name != "Void") {
-        // conservative: require at least one return
-        bool hasReturn = false;
-        std::function<void(const Block&)> scan = [&](const Block &bl){
-            for (auto &st : bl.statements) {
-                if (std::holds_alternative<ReturnStmt>(st->node)) hasReturn = true;
-                if (auto *ifs = std::get_if<IfStmt>(&st->node)) {
-                    scan(*ifs->ifBranch.block);
-                    for (auto &e : ifs->elifs) scan(*e.block);
-                    if (ifs->elseBlock) scan(*(*ifs->elseBlock));
-                }
-                if (auto *ws = std::get_if<WhileStmt>(&st->node)) scan(*ws->body);
-                if (auto *fs = std::get_if<ForStmt>(&st->node)) scan(*fs->body);
-            }
-        };
-        scan(*fn.body);
-        if (!hasReturn) {
+    if (ret.name != "Void" && !ret.isUnknown()) {
+        if (!blockAlwaysReturns(*fn.body)) {
             diags_.error("E0307", "Function '" + fn.name + "' may not return a value on all paths", fn.loc);
         }
     }
@@ -339,11 +463,12 @@ void Sema::checkStmt(Stmt &s) {
         TypeRef initT = inferExpr(*b->init);
         TypeRef declT = initT;
         if (b->type) {
+            validateType(*b->type);
             declT = resolveType(*b->type);
             bool ok = false;
-            if (initT.name == "List" && declT.name == "List" && initT.args.size()==1 && initT.args[0].isUnknown()) ok = true;
+            if (emptyCollectionFits(initT, declT)) ok = true;
             if (initT.name == "Map" && declT.name == "Map" && initT.args.size()==2 && initT.args[0].isUnknown() && initT.args[1].isUnknown()) ok = true;
-            if (!ok && !initT.isUnknown() && !declT.isUnknown() && !typeEq(initT, declT)) {
+            if (!ok && !initT.isUnknown() && !declT.isUnknown() && !typesCompatible(initT, declT)) {
                 diags_.error("E0305", "Type mismatch: expected '" + declT.str() + "' but got '" + initT.str() + "'", b->init->loc);
             }
         } else {
@@ -365,7 +490,7 @@ void Sema::checkStmt(Stmt &s) {
             TypeRef vt = inferExpr(*(*r->value));
             if (currentReturn_->name == "Void") {
                 diags_.error("E0308", "Void function cannot return a value", s.loc);
-            } else if (!vt.isUnknown() && !typeEq(vt, *currentReturn_)) {
+            } else if (!vt.isUnknown() && !typesCompatible(vt, *currentReturn_)) {
                 // allow None for Option
                 diags_.error("E0308", "Return type mismatch: expected '" + currentReturn_->str() + "' but got '" + vt.str() + "'", s.loc);
             }
@@ -387,46 +512,24 @@ void Sema::checkStmt(Stmt &s) {
             if (!isAssignableExpr(*es->expr)) {
                 diags_.error("E0310", "Left side of assignment is not assignable", es->expr->loc);
             }
-            // check constness
-            if (auto *nm = std::get_if<ExprName>(&es->expr->node)) {
-                Symbol *sym = lookup(nm->name);
-                if (sym && (sym->isConst || (sym->isParam))) {
-                    // params are immutable bindings in Velo? spec doesn't say mutable params; treat as immutable
-                    if (sym->isConst) diags_.error("E0311", "Cannot assign to const '" + nm->name + "'", es->expr->loc);
-                    else diags_.error("E0311", "Cannot assign to parameter '" + nm->name + "'", es->expr->loc);
-                }
-            }
-            if (auto *mem = std::get_if<ExprMember>(&es->expr->node)) {
-                // check field mutability
-                TypeRef ot = inferExpr(*mem->object);
-                if (auto *sd = structs_.count(ot.name) ? &structs_[ot.name] : nullptr) {
-                    for (auto &f : sd->fields) {
-                        if (f.name == mem->member && f.isConst) {
-                            diags_.error("E0311", "Cannot assign to const field '" + mem->member + "'", es->expr->loc);
-                        }
-                    }
-                }
-                // also root must not be const binding
-                std::string rn = rootName(*mem->object);
-                if (!rn.empty()) {
-                    Symbol *sym = lookup(rn);
-                    if (sym && sym->isConst) diags_.error("E0311", "Cannot modify field of const '" + rn + "'", es->expr->loc);
-                    if (sym && sym->isParam) diags_.error("E0311", "Cannot modify field of parameter '" + rn + "'", es->expr->loc);
-                }
-            }
+            bool invalidMapTarget = false;
             if (auto *ix = std::get_if<ExprIndex>(&es->expr->node)) {
-                std::string rn = rootName(*ix->object);
-                if (!rn.empty()) {
-                    Symbol *sym = lookup(rn);
-                    if (sym && sym->isConst) diags_.error("E0311", "Cannot modify const '" + rn + "'", es->expr->loc);
-                    if (sym && sym->isParam) diags_.error("E0311", "Cannot modify parameter '" + rn + "'", es->expr->loc);
+                TypeRef ot = inferExpr(*ix->object);
+                if (ot.name == "Map") {
+                    diags_.error("E0310", "Map lookup returns Option and cannot be used as an assignment target", es->expr->loc,
+                                 "Use CoreCollections.Insert to update a map value.");
+                    invalidMapTarget = true;
                 }
             }
+            checkMutablePath(*es->expr, es->expr->loc);
             TypeRef rt = inferExpr(*(*es->rhs));
+            if (invalidMapTarget) {
+                return;
+            }
             if (*es->assignOp == "=") {
-                if (!lt.isUnknown() && !rt.isUnknown() && !typeEq(lt, rt)) {
+                if (!lt.isUnknown() && !rt.isUnknown() && !typesCompatible(lt, rt)) {
                     bool ok = false;
-                    if (lt.name=="List" && rt.name=="List" && rt.args.size()==1 && rt.args[0].isUnknown()) ok=true;
+                    if (emptyCollectionFits(rt, lt)) ok=true;
                     if (lt.name=="Map" && rt.name=="Map" && rt.args.size()==2 && rt.args[0].isUnknown()) ok=true;
                     if (!ok) diags_.error("E0305", "Type mismatch in assignment: '" + lt.str() + "' vs '" + rt.str() + "'", s.loc);
                 }
@@ -435,7 +538,7 @@ void Sema::checkStmt(Stmt &s) {
                 if (lt.name != "Int" && lt.name != "Float") {
                     // allow string +=? spec only lists numeric compound ops
                     diags_.error("E0312", "Compound assignment requires numeric type", s.loc);
-                } else if (!typeEq(lt, rt) && !rt.isUnknown()) {
+                } else if (!typesCompatible(lt, rt) && !rt.isUnknown()) {
                     diags_.error("E0305", "Type mismatch in compound assignment: '" + lt.str() + "' vs '" + rt.str() + "'", s.loc);
                 }
                 if (*es->assignOp == "%=" && lt.name != "Int") {
@@ -549,7 +652,19 @@ TypeRef Sema::inferExpr(Expr &e) {
         if (sl->hasInterp) {
             for (auto &name : sl->interpNames) {
                 Symbol *sym = lookup(name);
-                if (!sym) diags_.error("E0317", "Unknown identifier in string interpolation: '" + name + "'", e.loc);
+                if (!sym) {
+                    diags_.error("E0317", "Unknown identifier in string interpolation: '" + name + "'", e.loc);
+                    continue;
+                }
+                if (sym->isConst == false && sym->isFunc) {
+                    diags_.error("E0332", "Cannot interpolate function '" + name + "' in a string", e.loc);
+                    continue;
+                }
+                const std::string &tn = sym->type.name;
+                if (!(tn == "Int" || tn == "Float" || tn == "Bool" || tn == "Char" || tn == "String" || sym->type.isUnknown())) {
+                    diags_.error("E0332", "Cannot interpolate value of type '" + sym->type.str() + "' in a string", e.loc,
+                                 "Convert it explicitly with Core.ToString first.");
+                }
             }
         }
         return builtin("String");
@@ -572,27 +687,30 @@ TypeRef Sema::inferExpr(Expr &e) {
         return sym->type;
     }
     if (auto *un = std::get_if<ExprUnary>(&e.node)) {
-        TypeRef ot = inferExpr(*un->operand);
         if (un->op == "not") {
+            TypeRef ot = inferExpr(*un->operand);
             if (!ot.isUnknown() && ot.name != "Bool") diags_.error("E0319", "'not' requires Bool", e.loc);
             return builtin("Bool");
         }
         if (un->op == "-") {
-            // special case: -9223372036854775808
             if (auto *il = std::get_if<ExprIntLit>(&un->operand->node)) {
-                // check min int
                 std::string txt = il->text;
                 if (txt == "9223372036854775808") {
                     return builtin("Int");
                 }
                 __int128 val = 0;
                 for (char c : txt) val = val*10 + (c-'0');
-                if (val > (__int128)9223372036854775807ULL) diags_.error("E0316", "Integer literal out of range for Int", e.loc);
+                if (val > (__int128)9223372036854775807ULL) {
+                    diags_.error("E0316", "Integer literal out of range for Int", e.loc);
+                    return builtin("Int");
+                }
                 return builtin("Int");
             }
+            TypeRef ot = inferExpr(*un->operand);
             if (!ot.isUnknown() && ot.name != "Int" && ot.name != "Float") diags_.error("E0319", "Unary '-' requires numeric type", e.loc);
             return ot;
         }
+        inferExpr(*un->operand);
         return builtin("<unknown>");
     }
     if (auto *bin = std::get_if<ExprBinary>(&e.node)) {
@@ -606,7 +724,7 @@ TypeRef Sema::inferExpr(Expr &e) {
             return builtin("Bool");
         }
         if (op == "==" || op == "!=") {
-            if (!lt.isUnknown() && !rt.isUnknown() && !typeEq(lt, rt)) {
+            if (!lt.isUnknown() && !rt.isUnknown() && !typesCompatible(lt, rt)) {
                 // allow comparing None with Option
                 bool ok = false;
                 if (lt.name=="Option" && rt.name=="Option") {
@@ -650,10 +768,10 @@ TypeRef Sema::inferExpr(Expr &e) {
             }
             for (size_t i=0;i<call->args.size() && i<sym->paramTypes.size();i++) {
                 TypeRef at = inferExpr(*call->args[i]);
-                if (!at.isUnknown() && !sym->paramTypes[i].isUnknown() && !typeEq(at, sym->paramTypes[i])) {
+                if (!at.isUnknown() && !sym->paramTypes[i].isUnknown() && !typesCompatible(at, sym->paramTypes[i])) {
                     // allow empty collection literal
                     bool ok=false;
-                    if (sym->paramTypes[i].name=="List" && at.name=="List" && at.args.size()==1 && at.args[0].isUnknown()) ok=true;
+                    if (emptyCollectionFits(at, sym->paramTypes[i])) ok=true;
                     if (sym->paramTypes[i].name=="Map" && at.name=="Map" && at.args.size()==2 && at.args[0].isUnknown()) ok=true;
                     if (sym->paramTypes[i].name=="Option" && at.name=="Option" && at.args.size()==1 && at.args[0].isUnknown()) ok=true;
                     if (!ok) diags_.error("E0305", "Argument " + std::to_string(i+1) + " of '" + nm->name + "' expects '" + sym->paramTypes[i].str() + "' but got '" + at.str() + "'", call->args[i]->loc);
@@ -667,6 +785,17 @@ TypeRef Sema::inferExpr(Expr &e) {
             if (auto *mn = std::get_if<ExprName>(&mem->object->node)) {
                 std::string mod = mn->name;
                 std::string fnm = mem->member;
+                // import enforcement
+                if (mod == "Console" || mod == "Process") {
+                    if (!importedModules_.count("Core"))
+                        diags_.error("E0335", "Module 'Core' must be imported to use '" + mod + "." + fnm + "'", e.loc);
+                } else if (isBuiltinModuleName(mod)) {
+                    if (!importedModules_.count(mod))
+                        diags_.error("E0335", "Module '" + mod + "' must be imported to use '" + mod + "." + fnm + "'", e.loc);
+                } else {
+                    if (!importedModules_.count(mod))
+                        diags_.error("E0335", "Module '" + mod + "' must be imported to use '" + mod + "." + fnm + "'", e.loc);
+                }
                 // handle built-ins
                 auto checkArgs = [&](const std::vector<TypeRef>& params, const TypeRef& ret)->TypeRef{
                     if (call->args.size() != params.size()) {
@@ -685,9 +814,9 @@ TypeRef Sema::inferExpr(Expr &e) {
                                 diags_.error("E0305", "CoreMath.Abs expects Int or Float", call->args[i]->loc);
                             continue;
                         }
-                        if (!at.isUnknown() && !params[i].isUnknown() && !typeEq(at, params[i])) {
+                        if (!at.isUnknown() && !params[i].isUnknown() && !typesCompatible(at, params[i])) {
                             bool ok=false;
-                            if (params[i].name=="List" && at.name=="List" && at.args.size()==1 && at.args[0].isUnknown()) ok=true;
+                            if (emptyCollectionFits(at, params[i])) ok=true;
                             if (params[i].name=="Map" && at.name=="Map" && at.args.size()==2 && at.args[0].isUnknown()) ok=true;
                             if (!ok) diags_.error("E0305", "Argument " + std::to_string(i+1) + " of '" + mod + "." + fnm + "' expects '" + params[i].str() + "' but got '" + at.str() + "'", call->args[i]->loc);
                         }
@@ -736,7 +865,7 @@ TypeRef Sema::inferExpr(Expr &e) {
                     if (call->args.size()!=2) { diags_.error("E0325", "CoreCollections.Append expects 2 arguments", e.loc); for(auto&a:call->args) inferExpr(*a); return builtin("<unknown>"); }
                     TypeRef lt = inferExpr(*call->args[0]);
                     TypeRef vt = inferExpr(*call->args[1]);
-                    if (lt.name=="List" && lt.args.size()==1 && !vt.isUnknown() && !lt.args[0].isUnknown() && !typeEq(lt.args[0], vt))
+                    if (lt.name=="List" && lt.args.size()==1 && !vt.isUnknown() && !lt.args[0].isUnknown() && !typesCompatible(lt.args[0], vt))
                         diags_.error("E0305", "Append value type mismatch", call->args[1]->loc);
                     if (!lt.isUnknown() && lt.name!="List") diags_.error("E0305", "CoreCollections.Append expects a List", call->args[0]->loc);
                     return lt.isUnknown()?TypeRef{"List",{vt}}:lt;
@@ -755,8 +884,8 @@ TypeRef Sema::inferExpr(Expr &e) {
                     TypeRef kt = inferExpr(*call->args[1]);
                     TypeRef vt = inferExpr(*call->args[2]);
                     if (mt.name=="Map" && mt.args.size()==2) {
-                        if (!kt.isUnknown() && !mt.args[0].isUnknown() && !typeEq(mt.args[0], kt)) diags_.error("E0305", "Map key type mismatch", call->args[1]->loc);
-                        if (!vt.isUnknown() && !mt.args[1].isUnknown() && !typeEq(mt.args[1], vt)) diags_.error("E0305", "Map value type mismatch", call->args[2]->loc);
+                        if (!kt.isUnknown() && !mt.args[0].isUnknown() && !typesCompatible(mt.args[0], kt)) diags_.error("E0305", "Map key type mismatch", call->args[1]->loc);
+                        if (!vt.isUnknown() && !mt.args[1].isUnknown() && !typesCompatible(mt.args[1], vt)) diags_.error("E0305", "Map value type mismatch", call->args[2]->loc);
                     } else if (!mt.isUnknown()) diags_.error("E0305", "CoreCollections.Insert expects a Map", call->args[0]->loc);
                     return mt;
                 }
@@ -765,7 +894,7 @@ TypeRef Sema::inferExpr(Expr &e) {
                     TypeRef mt = inferExpr(*call->args[0]);
                     TypeRef kt = inferExpr(*call->args[1]);
                     if (mt.name=="Map" && mt.args.size()==2) {
-                        if (!kt.isUnknown() && !mt.args[0].isUnknown() && !typeEq(mt.args[0], kt)) diags_.error("E0305", "Map key type mismatch", call->args[1]->loc);
+                        if (!kt.isUnknown() && !mt.args[0].isUnknown() && !typesCompatible(mt.args[0], kt)) diags_.error("E0305", "Map key type mismatch", call->args[1]->loc);
                     } else if (!mt.isUnknown()) diags_.error("E0305", "CoreCollections.Remove expects a Map", call->args[0]->loc);
                     return mt;
                 }
@@ -774,7 +903,7 @@ TypeRef Sema::inferExpr(Expr &e) {
                     TypeRef mt = inferExpr(*call->args[0]);
                     TypeRef kt = inferExpr(*call->args[1]);
                     if (mt.name=="Map" && mt.args.size()==2) {
-                        if (!kt.isUnknown() && !mt.args[0].isUnknown() && !typeEq(mt.args[0], kt)) diags_.error("E0305", "Map key type mismatch", call->args[1]->loc);
+                        if (!kt.isUnknown() && !mt.args[0].isUnknown() && !typesCompatible(mt.args[0], kt)) diags_.error("E0305", "Map key type mismatch", call->args[1]->loc);
                     } else if (!mt.isUnknown()) diags_.error("E0305", "CoreCollections.ContainsKey expects a Map", call->args[0]->loc);
                     return builtin("Bool");
                 }
@@ -811,7 +940,7 @@ TypeRef Sema::inferExpr(Expr &e) {
                 if (mod == "CoreTesting" && fnm == "AssertEqual") {
                     if (call->args.size()!=2) { diags_.error("E0325","CoreTesting.AssertEqual expects 2 arguments", e.loc); for(auto&a:call->args) inferExpr(*a); return builtin("Void"); }
                     TypeRef a = inferExpr(*call->args[0]); TypeRef b = inferExpr(*call->args[1]);
-                    if (!a.isUnknown() && !b.isUnknown() && !typeEq(a,b)) diags_.error("E0305","AssertEqual expects values of the same type", e.loc);
+                    if (!a.isUnknown() && !b.isUnknown() && !typesCompatible(a,b)) diags_.error("E0305","AssertEqual expects values of the same type", e.loc);
                     return builtin("Void");
                 }
 
@@ -825,11 +954,18 @@ TypeRef Sema::inferExpr(Expr &e) {
                             diags_.error("E0325", mod+"."+fnm+" expects "+std::to_string(fs.paramTypes.size())+" arguments", e.loc);
                         for (size_t i=0;i<call->args.size() && i<fs.paramTypes.size();i++) {
                             TypeRef at = inferExpr(*call->args[i]);
-                            if (!at.isUnknown() && !fs.paramTypes[i].isUnknown() && !typeEq(at, fs.paramTypes[i]))
+                            if (!at.isUnknown() && !fs.paramTypes[i].isUnknown() && !typesCompatible(at, fs.paramTypes[i]))
                                 diags_.error("E0305","Argument type mismatch for "+mod+"."+fnm, call->args[i]->loc);
                         }
                         for (size_t i=fs.paramTypes.size(); i<call->args.size(); i++) inferExpr(*call->args[i]);
                         return fs.returnType;
+                    }
+                    auto priv = mit->second.members.find(fnm);
+                    if (priv != mit->second.members.end()) {
+                        diags_.error("E0337", "Declaration '" + fnm + "' in module '" + mod + "' is private", e.loc,
+                                     "Mark it with 'export' in its module to use it from another module.");
+                        for (auto &a : call->args) inferExpr(*a);
+                        return builtin("<unknown>");
                     }
                 }
 
@@ -851,7 +987,7 @@ TypeRef Sema::inferExpr(Expr &e) {
             return ot.args[0];
         }
         if (ot.name == "Map" && ot.args.size()==2) {
-            if (!it.isUnknown() && !ot.args[0].isUnknown() && !typeEq(it, ot.args[0])) diags_.error("E0327", "Map key type mismatch", ix->index->loc);
+            if (!it.isUnknown() && !ot.args[0].isUnknown() && !typesCompatible(it, ot.args[0])) diags_.error("E0327", "Map key type mismatch", ix->index->loc);
             return TypeRef{"Option", {ot.args[1]}};
         }
         if (!ot.isUnknown()) diags_.error("E0327", "Indexing requires a List or Map", e.loc);
@@ -860,23 +996,44 @@ TypeRef Sema::inferExpr(Expr &e) {
     if (auto *mem = std::get_if<ExprMember>(&e.node)) {
         // could be module.something or struct field
         if (auto *mn = std::get_if<ExprName>(&mem->object->node)) {
-            // module constant/namespace? e.g. no built-in constants. could be imported module symbol.
-            auto mit = modules.find(mn->name);
-            if (mit != modules.end()) {
-                auto fit = mit->second.exports.find(mem->member);
-                if (fit != mit->second.exports.end()) return fit->second.type;
-                // not found in exports
-            }
-            // if it's a known module symbol but no field
-            Symbol *ms = lookup(mn->name);
-            if (ms && ms->isModule) {
-                // built-in namespace members handled at call-time; as value not supported except maybe not needed
-                // but allow unknown
+            std::string mod = mn->name;
+            Symbol *ms = lookup(mod);
+            bool isModulePrefix = (ms && ms->isModule) || isBuiltinModuleName(mod) || mod == "Console" || mod == "Process" || modules.count(mod);
+            if (isModulePrefix) {
+                if (mod == "Console" || mod == "Process") {
+                    if (!importedModules_.count("Core"))
+                        diags_.error("E0335", "Module 'Core' must be imported to use '" + mod + "." + mem->member + "'", e.loc);
+                } else if (isBuiltinModuleName(mod)) {
+                    if (!importedModules_.count(mod))
+                        diags_.error("E0335", "Module '" + mod + "' must be imported to use '" + mod + "." + mem->member + "'", e.loc);
+                    return builtin("<unknown>");
+                } else {
+                    if (!importedModules_.count(mod))
+                        diags_.error("E0335", "Module '" + mod + "' must be imported to use '" + mod + "." + mem->member + "'", e.loc);
+                    auto mit = modules.find(mod);
+                    if (mit != modules.end()) {
+                        auto fit = mit->second.exports.find(mem->member);
+                        if (fit != mit->second.exports.end()) return fit->second.type;
+                        auto priv = mit->second.members.find(mem->member);
+                        if (priv != mit->second.members.end()) {
+                            diags_.error("E0337", "Declaration '" + mem->member + "' in module '" + mod + "' is private", e.loc,
+                                         "Mark it with 'export' in its module to use it from another module.");
+                            return builtin("<unknown>");
+                        }
+                        diags_.error("E0328", "Module '" + mod + "' has no export '" + mem->member + "'", e.loc);
+                        return builtin("<unknown>");
+                    }
+                }
                 return builtin("<unknown>");
             }
         }
         TypeRef ot = inferExpr(*mem->object);
         if (ot.name == "<module>") return builtin("<unknown>");
+        if (isErrorTypeName(ot.name)) {
+            if (mem->member == "Code" || mem->member == "Message") return builtin("String");
+            diags_.error("E0328", "Error type '" + ot.name + "' has no member '" + mem->member + "'", e.loc);
+            return builtin("<unknown>");
+        }
         if (structs_.count(ot.name)) {
             auto &sd = structs_[ot.name];
             for (auto &f : sd.fields) {
@@ -906,9 +1063,9 @@ TypeRef Sema::inferExpr(Expr &e) {
                     found = true;
                     TypeRef ft = resolveType(sf.type);
                     TypeRef vt = inferExpr(*f.value);
-                    if (!vt.isUnknown() && !typeEq(ft, vt)) {
+                    if (!vt.isUnknown() && !typesCompatible(ft, vt)) {
                         bool ok=false;
-                        if (ft.name=="List" && vt.name=="List" && vt.args.size()==1 && vt.args[0].isUnknown()) ok=true;
+                        if (emptyCollectionFits(vt, ft)) ok=true;
                         if (ft.name=="Map" && vt.name=="Map" && vt.args.size()==2 && vt.args[0].isUnknown()) ok=true;
                         if (!ok) diags_.error("E0305", "Field '" + f.name + "' expects '" + ft.str() + "' but got '" + vt.str() + "'", f.value->loc);
                     }
@@ -927,7 +1084,7 @@ TypeRef Sema::inferExpr(Expr &e) {
         TypeRef first = inferExpr(*ll->elements[0]);
         for (size_t i=1;i<ll->elements.size();i++) {
             TypeRef t = inferExpr(*ll->elements[i]);
-            if (!t.isUnknown() && !first.isUnknown() && !typeEq(first, t)) {
+            if (!t.isUnknown() && !first.isUnknown() && !typesCompatible(first, t)) {
                 diags_.error("E0305", "List elements must have the same type", ll->elements[i]->loc);
             }
         }
@@ -940,8 +1097,8 @@ TypeRef Sema::inferExpr(Expr &e) {
         for (size_t i=1;i<ml->entries.size();i++) {
             TypeRef k = inferExpr(*ml->entries[i].key);
             TypeRef v = inferExpr(*ml->entries[i].value);
-            if (!k.isUnknown() && !kt.isUnknown() && !typeEq(kt,k)) diags_.error("E0305", "Map key type mismatch", ml->entries[i].key->loc);
-            if (!v.isUnknown() && !vt.isUnknown() && !typeEq(vt,v)) diags_.error("E0305", "Map value type mismatch", ml->entries[i].value->loc);
+            if (!k.isUnknown() && !kt.isUnknown() && !typesCompatible(kt,k)) diags_.error("E0305", "Map key type mismatch", ml->entries[i].key->loc);
+            if (!v.isUnknown() && !vt.isUnknown() && !typesCompatible(vt,v)) diags_.error("E0305", "Map value type mismatch", ml->entries[i].value->loc);
         }
         return TypeRef{"Map", {kt, vt}};
     }

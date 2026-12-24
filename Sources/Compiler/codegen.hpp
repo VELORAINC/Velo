@@ -5,13 +5,16 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <vector>
 
 namespace velo {
 
 struct CodegenOptions {
     std::string targetTriple = "x86_64-pc-linux-gnu";
     bool isLibrary = false;
+    bool isTestRunner = false;
     std::string moduleName;
+    std::string entryPoint;
 };
 
 class Codegen {
@@ -27,25 +30,30 @@ private:
     int tmp_ = 0;
     int label_ = 0;
     int strId_ = 0;
-    std::map<std::string, std::string> stringGlobals_; // value -> global name
-    std::vector<std::pair<std::string,std::string>> stringPool_; // name, value
+    std::map<std::string, std::string> stringGlobals_;
+    std::vector<std::pair<std::string,std::string>> stringPool_;
 
-    // type mapping helpers
     std::string llvmType(const TypeRef &t);
-    std::string llvmTypeName(const TypeRef &t); // for mangling
+    std::string llvmTypeName(const TypeRef &t);
     bool isValueType(const TypeRef &t) const;
-    std::string boxFunc(const TypeRef &t) const;
-    std::string unboxFunc(const TypeRef &t) const;
 
     struct VarInfo { std::string ptr; TypeRef type; bool isConst=false; };
     std::vector<std::map<std::string, VarInfo>> scopes_;
-    std::map<std::string, const FunctionDecl*> funcs_;
-    std::map<std::string, const StructDecl*> structs_;
-    std::map<std::string, TypeRef> funcReturnTypes_;
-    std::map<std::string, std::vector<TypeRef>> funcParamTypes_;
+    std::map<std::string, const StructDecl*> structs_;      // module$name
+    std::map<const StructDecl*, std::string> structModule_;  // decl -> module
+    std::map<std::string, std::map<std::string, const FunctionDecl*>> moduleFuncs_;
+    std::map<std::string, std::map<std::string, const StructDecl*>> moduleStructs_;
+    struct GlobalInfo { std::string symbol; TypeRef type; bool isConst=false; bool isExport=false; };
+    std::map<std::string, std::map<std::string, GlobalInfo>> moduleGlobals_;
+    std::vector<const SourceFile*> filesOrder_;
+    std::map<std::string, std::vector<const SourceFile*>> moduleFiles_;
+    std::vector<std::string> moduleOrder_;
 
-    // sema info built locally
-    std::map<std::string, Symbol> globalSyms_;
+    TypeRef expectedType_;
+    bool hasExpected_ = false;
+    TypeRef currentReturn_;
+    std::string currentModule_;
+    const SourceFile *currentFile_ = nullptr;
 
     void pushScope();
     void popScope();
@@ -54,42 +62,48 @@ private:
 
     std::string newTmp();
     std::string newLabel(const std::string &base);
-
     std::string emitStringConst(const std::string &val);
+    std::string emitCStr(const std::string &val);
+    void emitLocationArgs(const SourceLocation &loc, std::string &fileVal, std::string &lineVal, std::string &colVal);
+    std::string emitPanicCall(const std::string &kind, const std::string &msg, const SourceLocation &loc, const std::string &extraI64 = "");
+
     void collectStrings(const Expr &e);
     void collectStringsInBlock(const Block &b);
 
     void emitRuntimeDecls();
-    void emitGlobals();
-    std::string mangle(const std::string &module, const std::string &name);
-    std::string funcSymbol(const std::string &module, const std::string &name, const SourceFile *sf);
+    void emitStringConstants();
+    void emitStructTypes();
+    void emitStructHelpers(const std::string &module, const StructDecl &sd);
+    void emitFunction(const FunctionDecl &fn, const SourceFile &sf);
+    void emitTestFunction(const TestDecl &td, const SourceFile &sf, int idx, const std::string &sym);
+    void emitGlobalInitializers();
+    void emitMain();
 
-    // expression emission: returns llvm value name and sets type
     struct RVal { std::string val; TypeRef type; };
     RVal emitExpr(const Expr &e);
     RVal emitCall(const ExprCall &c, const SourceLocation &loc);
     RVal emitBinary(const ExprBinary &b, const SourceLocation &loc);
     RVal emitUnary(const ExprUnary &u, const SourceLocation &loc);
+    RVal emitArith(const std::string &op, RVal l, RVal r, const SourceLocation &loc);
+    RVal emitCompare(const std::string &op, RVal l, RVal r, const SourceLocation &loc);
+    RVal emitClone(RVal v, const TypeRef &t);
+    RVal emitBox(RVal v, const TypeRef &t);
+    RVal emitUnbox(const std::string &raw, const TypeRef &t);
+    std::string emitBoxed(const std::string &raw, const TypeRef &t);
 
     void emitStmt(const Stmt &s);
     void emitBlock(const Block &b);
+    void emitAssignment(const Expr &lhs, const std::string &op, const Expr &rhs, const SourceLocation &loc);
 
-    void emitFunction(const FunctionDecl &fn, const SourceFile &sf);
-    void emitTest(const TestDecl &td, const SourceFile &sf, int idx);
-
-    // helpers
-    TypeRef inferType(const Expr &e); // lightweight type inference for codegen
+    TypeRef inferType(const Expr &e);
     TypeRef resolveTypeNode(const TypeNode &tn);
-    TypeRef typeOfName(const std::string &name);
     const StructDecl* findStruct(const std::string &name);
-
-    std::string currentModule_;
-    std::map<std::string, const SourceFile*> moduleFiles_;
-    // for imported module symbol resolution
-    std::map<std::string, std::map<std::string, const FunctionDecl*>> moduleFuncs_;
-    std::map<std::string, std::map<std::string, const StructDecl*>> moduleStructs_;
-    std::map<std::string, std::map<std::string, TypeRef>> moduleGlobals_;
-    std::map<std::string, std::map<std::string, std::string>> moduleGlobalSyms_; // module->name->llvm global
+    std::string structKeyFor(const StructDecl *sd) const;
+    std::string cloneSymbol(const StructDecl *sd) const;
+    std::string equalSymbol(const StructDecl *sd) const;
+    const FunctionDecl* findFunction(const std::string &module, const std::string &name);
+    std::string funcSymbol(const std::string &module, const std::string &name) const;
+    std::string globalSymbol(const std::string &module, const std::string &name) const;
 
     std::vector<std::string> loopBreakStack_;
     std::vector<std::string> loopContStack_;

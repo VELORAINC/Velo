@@ -483,35 +483,95 @@ std::vector<ExprPtr> Parser::parseArguments() {
     return args;
 }
 
+static void decodeEscapePart(const std::string &in, std::string &out) {
+    for (size_t i = 0; i < in.size(); i++) {
+        char c = in[i];
+        if (c != '\\') { out.push_back(c); continue; }
+        if (i + 1 >= in.size()) break;
+        char n = in[++i];
+        switch (n) {
+            case 'n': out.push_back('\n'); break;
+            case 'r': out.push_back('\r'); break;
+            case 't': out.push_back('\t'); break;
+            case '\\': out.push_back('\\'); break;
+            case '"': out.push_back('"'); break;
+            case '\'': out.push_back('\''); break;
+            case 'u': {
+                if (i + 1 < in.size() && in[i + 1] == '{') {
+                    i += 2;
+                    uint32_t cp = 0;
+                    while (i < in.size() && in[i] != '}') {
+                        char h = in[i++];
+                        uint32_t v = (h >= '0' && h <= '9') ? (uint32_t)(h - '0') :
+                                     (h >= 'a' && h <= 'f') ? (uint32_t)(10 + h - 'a') :
+                                     (h >= 'A' && h <= 'F') ? (uint32_t)(10 + h - 'A') : 0;
+                        cp = cp * 16 + v;
+                    }
+                    if (cp <= 0x7F) out.push_back((char)cp);
+                    else if (cp <= 0x7FF) {
+                        out.push_back((char)(0xC0 | ((cp >> 6) & 0x1F)));
+                        out.push_back((char)(0x80 | (cp & 0x3F)));
+                    } else if (cp <= 0xFFFF) {
+                        out.push_back((char)(0xE0 | ((cp >> 12) & 0x0F)));
+                        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+                        out.push_back((char)(0x80 | (cp & 0x3F)));
+                    } else {
+                        out.push_back((char)(0xF0 | ((cp >> 18) & 0x07)));
+                        out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+                        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+                        out.push_back((char)(0x80 | (cp & 0x3F)));
+                    }
+                }
+                break;
+            }
+            default: out.push_back(n); break;
+        }
+    }
+}
+
 static void parseStringInterpolations(ExprStringLit &lit) {
-    // scan raw for {Identifier} and {{ / }}
+    // Scan raw literal, respecting escapes while recognizing {Identifier}, {{ and }}.
     const std::string &r = lit.raw;
     std::string current;
+    auto flushPart = [&]() {
+        std::string decoded;
+        decodeEscapePart(current, decoded);
+        lit.parts.push_back(decoded);
+        current.clear();
+    };
     for (size_t i = 0; i < r.size(); i++) {
-        if (r[i] == '{') {
-            if (i + 1 < r.size() && r[i + 1] == '{') {
-                current += '{'; i++; continue;
-            }
-            // parse identifier until }
-            size_t j = i + 1;
-            std::string name;
-            while (j < r.size() && r[j] != '}') { name += r[j++]; }
-            if (j < r.size() && r[j] == '}' && !name.empty()) {
-                // validate identifier
-                bool ok = true;
-                if (!( (name[0]>='A'&&name[0]<='Z')||(name[0]>='a'&&name[0]<='z')||name[0]=='_')) ok = false;
-                for (char c : name) if (!((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_')) ok=false;
-                if (ok) {
-                    lit.hasInterp = true;
-                    lit.interpPositions.push_back(lit.parts.size());
-                    lit.parts.push_back(current);
-                    lit.interpNames.push_back(name);
-                    current.clear();
+        if (r[i] == '\\') {
+            if (i + 1 < r.size() && r[i + 1] == 'u' && i + 2 < r.size() && r[i + 2] == '{') {
+                size_t j = i + 3;
+                while (j < r.size() && r[j] != '}') j++;
+                if (j < r.size()) {
+                    current.append(r, i, j - i + 1);
                     i = j;
                     continue;
                 }
             }
-            // not a simple identifier interpolation, keep as literal
+            current += r[i];
+            if (i + 1 < r.size()) { current += r[++i]; }
+            continue;
+        }
+        if (r[i] == '{') {
+            if (i + 1 < r.size() && r[i + 1] == '{') { current += '{'; i++; continue; }
+            size_t j = i + 1;
+            std::string name;
+            while (j < r.size() && r[j] != '}') { name += r[j++]; }
+            bool ok = !name.empty();
+            if (ok) {
+                if (!((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z') || name[0] == '_')) ok = false;
+                for (char c : name) if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) ok = false;
+            }
+            if (j < r.size() && r[j] == '}' && ok) {
+                lit.hasInterp = true;
+                lit.interpPositions.push_back(lit.parts.size());
+                flushPart();
+                lit.interpNames.push_back(name);
+                i = j;
+                continue;
+            }
             current += r[i];
         } else if (r[i] == '}') {
             if (i + 1 < r.size() && r[i + 1] == '}') { current += '}'; i++; continue; }
@@ -520,7 +580,7 @@ static void parseStringInterpolations(ExprStringLit &lit) {
             current += r[i];
         }
     }
-    lit.parts.push_back(current);
+    flushPart();
 }
 
 ExprPtr Parser::parsePrimary() {
