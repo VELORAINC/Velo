@@ -1,0 +1,7 @@
+AGENTS.MD
+AGENTS.md
+build/
+.Velo/
+*.o
+*.a
+*.ll
