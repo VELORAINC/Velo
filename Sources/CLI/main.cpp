@@ -85,7 +85,8 @@ static std::vector<fs::path> collectVeloFiles(const fs::path &dir) {
 
 static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, DiagnosticEngine &diags,
                                  std::vector<SourceFile> &outFiles, bool forTest=false,
-                                 ResolveResult *resolved=nullptr) {
+                                 ResolveResult *resolved=nullptr,
+                                 std::vector<LibraryDirectoryLock> *linkLocks=nullptr) {
     // resolve dependencies
     ResolveResult rr = resolveDependencies(m, projectDir.string(), diags, forTest);
     if (!rr.ok) return false;
@@ -97,6 +98,8 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
 
     std::vector<fs::path> depSourceFiles;
     std::vector<SourceFile> depFilesAst;
+    std::vector<LibraryDirectoryLock> locks;
+    std::set<fs::path> lockedDirectories;
     std::map<std::string, std::string> fileOrigin;
     for (auto &d : rr.deps) {
         if (!d.isLocal) continue;
@@ -106,13 +109,20 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
             fs::path output = fs::path(d.path) / d.outputDirectory;
             fs::path artifact = output / (d.name + ".vlm");
             fs::path archive = output / ("lib" + d.name + ".a");
-            size_t previous = depFilesAst.size();
-            if (!readCompiledModule(artifact, d, rr, depFilesAst, diags)) return false;
-            if (!fs::is_regular_file(archive)) {
-                diags.error("E0622", "Compiled module requires its native library '" + archive.string() + "'",
-                            {artifact.string(), 1, 1}, "Rebuild the library and distribute both artifacts.");
+            if (!fs::is_directory(output)) {
+                diags.error("E0621", "Compiled module '" + artifact.string() + "' not found",
+                            {artifact.string(), 1, 1}, "Build the library and distribute the resulting pair.");
                 return false;
             }
+            if (lockedDirectories.insert(fs::canonical(output)).second) {
+                locks.emplace_back(output, false);
+                if (!locks.back()) {
+                    diags.error("E0621", "Could not lock library directory '" + output.string() + "'", {artifact.string(), 1, 1});
+                    return false;
+                }
+            }
+            size_t previous = depFilesAst.size();
+            if (!readCompiledModule(artifact, d, rr, depFilesAst, diags)) return false;
             for (size_t i = previous; i < depFilesAst.size(); ++i) {
                 fileOrigin[depFilesAst[i].path] = d.path;
                 depFilesAst[i].nativeArchive = archive.string();
@@ -267,6 +277,7 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
         for (auto &sf : *files) outFiles.push_back(std::move(sf));
     }
     if (resolved) *resolved = std::move(rr);
+    if (linkLocks) *linkLocks = std::move(locks);
     return true;
 }
 
@@ -406,7 +417,9 @@ static int buildProject(const fs::path &projectDir, bool forRun, std::string &ou
 
     std::vector<SourceFile> files;
     ResolveResult resolution;
-    if (!parseAndCheckProject(projectDir, *m, diags, files, false, &resolution)) { diags.printAll(); return 1; }
+    std::vector<LibraryDirectoryLock> linkLocks;
+    if (!parseAndCheckProject(projectDir, *m, diags, files, false, &resolution,
+                              m->type == "Library" ? nullptr : &linkLocks)) { diags.printAll(); return 1; }
 
     // codegen
     CodegenOptions opts;
@@ -423,6 +436,14 @@ static int buildProject(const fs::path &projectDir, bool forRun, std::string &ou
     fs::path interDir = projectDir / m->build.intermediateDirectory;
     fs::create_directories(buildDir);
     fs::create_directories(interDir);
+    std::optional<LibraryDirectoryLock> outputLock;
+    if (m->type == "Library") {
+        outputLock.emplace(buildDir, true);
+        if (!*outputLock) {
+            std::cerr << "error E0620: Could not lock library directory '" << buildDir.string() << "'\n";
+            return 1;
+        }
+    }
     fs::path irPath = interDir / (m->name + ".ll");
     if (!writeFile(irPath, ir)) { std::cerr << "error E0605: Could not write IR file\n"; return 1; }
 
@@ -442,19 +463,23 @@ static int buildProject(const fs::path &projectDir, bool forRun, std::string &ou
     }
     if (m->type == "Library") {
         fs::path libPath = buildDir / ("lib" + m->name + ".a");
-        fs::path stagedModule = interDir / (m->name + ".vlm.pending");
-        if (!writeCompiledModule(stagedModule, *m, resolution, files, diags)) {
-            diags.printAll();
-            return 1;
-        }
-        if (runProcess({"ar", "rcs", libPath.string(), objPath.string(), rtObj.string()}) != 0) {
+        fs::path stagedArchive = buildDir / (".lib" + m->name + ".a.pending");
+        fs::path stagedModule = buildDir / ("." + m->name + ".vlm.pending");
+        std::error_code installError;
+        fs::remove(stagedArchive, installError);
+        if (installError ||
+            runProcess({"ar", "rcs", stagedArchive.string(), objPath.string(), rtObj.string()}) != 0) {
             std::cerr << "error E0609: Failed to create static library\n";
             return 1;
         }
-        std::error_code installError;
-        fs::rename(stagedModule, buildDir / (m->name + ".vlm"), installError);
+        if (!writeCompiledModule(stagedModule, stagedArchive, *m, resolution, files, diags)) {
+            diags.printAll();
+            return 1;
+        }
+        fs::rename(stagedArchive, libPath, installError);
+        if (!installError) fs::rename(stagedModule, buildDir / (m->name + ".vlm"), installError);
         if (installError) {
-            std::cerr << "error E0620: Could not install compiled module: " << installError.message() << "\n";
+            std::cerr << "error E0620: Could not install library artifacts: " << installError.message() << "\n";
             return 1;
         }
         std::cout << "Built library: " << libPath.string() << "\n";
@@ -497,7 +522,8 @@ static int cmdTest(const fs::path &projectDir) {
     if (!hasExecutableTarget(*m)) return 1;
     std::vector<SourceFile> files;
     ResolveResult resolution;
-    if (!parseAndCheckProject(projectDir, *m, diags, files, true, &resolution)) {
+    std::vector<LibraryDirectoryLock> linkLocks;
+    if (!parseAndCheckProject(projectDir, *m, diags, files, true, &resolution, &linkLocks)) {
         diags.printAll();
         return 1;
     }
@@ -612,8 +638,10 @@ static int cmdLint(const fs::path &projectDir) {
         if (!dependency.isLocal) continue;
         const auto root = fs::path(dependency.path);
         if (collectVeloFiles(root / "Sources").empty()) {
-            readCompiledModule(root / dependency.outputDirectory / (dependency.name + ".vlm"),
-                               dependency, resolution, files, dependencyDiags);
+            const auto output = root / dependency.outputDirectory;
+            LibraryDirectoryLock lock(output, false);
+            if (lock) readCompiledModule(output / (dependency.name + ".vlm"),
+                                         dependency, resolution, files, dependencyDiags);
         } else {
             parseFiles(root / "Sources", dependencyDiags);
         }
@@ -653,7 +681,8 @@ static int cmdDoctor() {
     std::cout << "clang: " << (has("clang")?"ok":"missing") << "\n";
     std::cout << "cc: " << (has("cc")?"ok":"missing") << "\n";
     std::cout << "ar: " << (has("ar")?"ok":"missing") << "\n";
-    return (has("clang") && has("cc") && has("ar")) ? 0 : 1;
+    std::cout << "sha256sum: " << (has("sha256sum")?"ok":"missing") << "\n";
+    return (has("clang") && has("cc") && has("ar") && has("sha256sum")) ? 0 : 1;
 }
 
 int main(int argc, char **argv) {

@@ -1,15 +1,24 @@
 #include "PackageTool/compiled_module.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
+#include <fcntl.h>
 #include <fstream>
+#include <spawn.h>
 #include <stdexcept>
+#include <sys/file.h>
+#include <sys/wait.h>
 #include <type_traits>
+#include <unistd.h>
+#include <utility>
+
+extern char **environ;
 
 namespace velo {
 namespace {
 
 constexpr char magic[] = "VELOMOD\n";
-constexpr size_t formatVersion = 1;
+constexpr size_t formatVersion = 2;
 constexpr size_t maxItems = 1'000'000;
 constexpr size_t maxString = 16'000'000;
 
@@ -22,7 +31,54 @@ struct Header {
     std::string version;
     std::string publicModule;
     std::vector<DependencyIdentity> dependencies;
+    std::string archiveDigest;
 };
+
+std::string archiveSHA256(const std::filesystem::path &archive) {
+    // Give the established SHA-256 tool the archive on stdin so names containing
+    // spaces, newlines or leading dashes cannot affect the output format.
+    int output[2];
+    if (pipe2(output, O_CLOEXEC) != 0) throw std::runtime_error("could not open SHA-256 output pipe");
+    posix_spawn_file_actions_t actions;
+    int result = posix_spawn_file_actions_init(&actions);
+    if (result == 0) {
+        result = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, archive.c_str(), O_RDONLY, 0);
+        if (result == 0) result = posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO);
+    } else {
+        close(output[0]);
+        close(output[1]);
+        throw std::runtime_error("could not initialize SHA-256 process");
+    }
+    pid_t child;
+    char command[] = "sha256sum";
+    char *argv[] = {command, nullptr};
+    if (result == 0) result = posix_spawnp(&child, command, &actions, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(output[1]);
+    if (result != 0) {
+        close(output[0]);
+        throw std::runtime_error("could not run sha256sum on '" + archive.string() + "'");
+    }
+    std::string line;
+    char buffer[128];
+    for (;;) {
+        ssize_t bytes = read(output[0], buffer, sizeof(buffer));
+        if (bytes == -1 && errno == EINTR) continue;
+        if (bytes <= 0) break;
+        if (line.size() <= sizeof(buffer)) line.append(buffer, static_cast<size_t>(bytes));
+    }
+    close(output[0]);
+    int status;
+    pid_t waited;
+    do { waited = waitpid(child, &status, 0); } while (waited == -1 && errno == EINTR);
+    constexpr size_t sha256HexLength = 64;
+    if (waited == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+        line.size() != sha256HexLength + 4 || line.substr(sha256HexLength) != "  -\n" ||
+        line.find_first_not_of("0123456789abcdef") != sha256HexLength) {
+        throw std::runtime_error("could not compute SHA-256 of '" + archive.string() + "'");
+    }
+    return line.substr(0, sha256HexLength);
+}
 
 std::vector<DependencyIdentity> identities(const ResolveResult &resolution) {
     std::vector<DependencyIdentity> entries;
@@ -127,7 +183,7 @@ private:
 
     template<class T> void record(T &n) {
         using U = std::remove_cv_t<T>;
-        if constexpr (std::is_same_v<U, Header>) fields(n.format, n.compiler, n.target, n.package, n.version, n.publicModule, n.dependencies);
+        if constexpr (std::is_same_v<U, Header>) fields(n.format, n.compiler, n.target, n.package, n.version, n.publicModule, n.dependencies, n.archiveDigest);
         else if constexpr (std::is_same_v<U, SourceFile>) fields(n.path, n.moduleName, n.moduleLoc, n.imports, n.functions, n.structs, n.enums, n.bindings);
         else if constexpr (std::is_same_v<U, SourceLocation>) {
             fields(n.file, n.line, n.column);
@@ -180,10 +236,30 @@ private:
 
 } // namespace
 
-bool writeCompiledModule(const std::filesystem::path &artifact, const Manifest &manifest,
+LibraryDirectoryLock::LibraryDirectoryLock(const std::filesystem::path &directory, bool exclusive)
+    : fd_(open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)) {
+    if (fd_ < 0) return;
+    int result;
+    do { result = flock(fd_, exclusive ? LOCK_EX : LOCK_SH); } while (result == -1 && errno == EINTR);
+    if (result == -1) {
+        close(fd_);
+        fd_ = -1;
+    }
+}
+
+LibraryDirectoryLock::~LibraryDirectoryLock() {
+    if (fd_ >= 0) close(fd_);
+}
+
+LibraryDirectoryLock::LibraryDirectoryLock(LibraryDirectoryLock &&other) noexcept
+    : fd_(std::exchange(other.fd_, -1)) {}
+
+bool writeCompiledModule(const std::filesystem::path &artifact, const std::filesystem::path &nativeArchive,
+                         const Manifest &manifest,
                          const ResolveResult &resolution, const std::vector<SourceFile> &files,
                          DiagnosticEngine &diagnostics) {
     try {
+        auto digest = archiveSHA256(nativeArchive);
         std::ofstream output(artifact, std::ios::binary);
         output.write(magic, sizeof(magic) - 1);
         Archive<false> archive(output);
@@ -192,6 +268,7 @@ bool writeCompiledModule(const std::filesystem::path &artifact, const Manifest &
         header.version = manifest.version;
         header.publicModule = manifest.publicModule;
         header.dependencies = identities(resolution);
+        header.archiveDigest = std::move(digest);
         auto count = static_cast<size_t>(std::ranges::count_if(files, [](const auto &file) { return !file.isDependency; }));
         archive.fields(header, count);
         for (const auto &file : files) if (!file.isDependency) archive.value(file);
@@ -217,7 +294,8 @@ bool readCompiledModule(const std::filesystem::path &artifact, const ResolvedDep
         Header header;
         archive.value(header.format);
         if (header.format != formatVersion) throw std::runtime_error("unsupported format version");
-        archive.fields(header.compiler, header.target, header.package, header.version, header.publicModule, header.dependencies);
+        archive.fields(header.compiler, header.target, header.package, header.version,
+                       header.publicModule, header.dependencies, header.archiveDigest);
         if (header.compiler != compilerVersion) throw std::runtime_error("compiler version differs");
         if (header.target != nativeTarget) throw std::runtime_error("target differs");
         if (header.package != dependency.name || header.version != dependency.version ||
@@ -225,6 +303,18 @@ bool readCompiledModule(const std::filesystem::path &artifact, const ResolvedDep
         auto available = identities(resolution);
         for (const auto &required : header.dependencies) {
             if (std::ranges::find(available, required) == available.end()) throw std::runtime_error("resolved dependencies differ");
+        }
+        auto nativeArchive = artifact.parent_path() / ("lib" + dependency.name + ".a");
+        if (!std::filesystem::is_regular_file(nativeArchive)) {
+            diagnostics.error("E0622", "Compiled module requires native archive '" + nativeArchive.string() + "'",
+                              {artifact.string(), 1, 1}, "Rebuild or recover both files from the same library build.");
+            return false;
+        }
+        if (header.archiveDigest != archiveSHA256(nativeArchive)) {
+            diagnostics.error("E0623", "Compiled module '" + artifact.string() + "' does not match native archive '" +
+                              nativeArchive.string() + "'", {artifact.string(), 1, 1},
+                              "Rebuild or recover both files from the same library build.");
+            return false;
         }
         size_t count = 0;
         archive.value(count);
@@ -244,7 +334,7 @@ bool readCompiledModule(const std::filesystem::path &artifact, const ResolvedDep
         return true;
     } catch (const std::exception &error) {
         diagnostics.error("E0621", "Incompatible compiled module: " + std::string(error.what()),
-                          {artifact.string(), 1, 1}, "Rebuild the library that produced this artifact.");
+                          {artifact.string(), 1, 1}, "Rebuild the library that produced this artifact and use the resulting pair.");
         return false;
     }
 }
