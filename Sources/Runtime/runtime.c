@@ -67,6 +67,33 @@ void* velo_alloc_obj(int32_t tag, void* clone_fn, void* equal_fn, size_t size) {
     return base + sizeof(VeloObjHeader);
 }
 
+typedef struct {
+    int32_t variant;
+    int64_t count;
+    void *items[];
+} VeloAggregate;
+
+void* velo_aggregate_new(int32_t variant, int64_t count) {
+    if (count < 0 || (uint64_t)count > (SIZE_MAX - sizeof(VeloAggregate)) / sizeof(void*)) oom_fatal();
+    VeloAggregate *aggregate = velo_alloc_obj(VELO_OBJ_AGGREGATE, NULL, NULL,
+                                             sizeof(VeloAggregate) + (size_t)count * sizeof(void*));
+    aggregate->variant = variant;
+    aggregate->count = count;
+    return aggregate;
+}
+
+int32_t velo_aggregate_variant(const void *value) {
+    return ((const VeloAggregate*)value)->variant;
+}
+
+void* velo_aggregate_get(const void *value, int64_t index) {
+    return ((const VeloAggregate*)value)->items[index];
+}
+
+void velo_aggregate_set(void *value, int64_t index, void *item) {
+    ((VeloAggregate*)value)->items[index] = item;
+}
+
 static VeloObjHeader* obj_header(void *p) {
     return ((VeloObjHeader*)p) - 1;
 }
@@ -360,6 +387,12 @@ void* velo_value_clone(void* value) {
             return velo_option_clone((VeloOption*)value);
         case VELO_OBJ_RESULT:
             return velo_result_clone((VeloResult*)value);
+        case VELO_OBJ_AGGREGATE: {
+            VeloAggregate *source = value;
+            VeloAggregate *copy = velo_aggregate_new(source->variant, source->count);
+            for (int64_t i = 0; i < source->count; ++i) copy->items[i] = velo_value_clone(source->items[i]);
+            return copy;
+        }
         case VELO_OBJ_ERROR: {
             VeloError *src = (VeloError*)value;
             VeloError *dst = (VeloError*)velo_alloc_obj(VELO_OBJ_ERROR, NULL, error_equal, sizeof(VeloError));
@@ -424,6 +457,14 @@ bool velo_value_equal(void* a, void* b) {
             VeloResult *x = (VeloResult*)a, *y = (VeloResult*)b;
             if (x->tag != y->tag) return false;
             return velo_value_equal(x->payload, y->payload);
+        }
+        case VELO_OBJ_AGGREGATE: {
+            VeloAggregate *x = a, *y = b;
+            if (x->variant != y->variant || x->count != y->count) return false;
+            for (int64_t i = 0; i < x->count; ++i) {
+                if (!velo_value_equal(x->items[i], y->items[i])) return false;
+            }
+            return true;
         }
         case VELO_OBJ_ERROR:
             return error_equal(a, b);
@@ -506,6 +547,19 @@ VeloList* velo_list_append(VeloList *l, void *value) {
     VeloList *n = velo_list_clone(l);
     velo_list_append_inplace(n, velo_value_clone(value));
     return n;
+}
+
+VeloList* velo_list_concat(VeloList *left, VeloList *right) {
+    VeloList *out = velo_list_clone(left);
+    for (int64_t i = 0; i < right->len; ++i) {
+        velo_list_append_inplace(out, velo_value_clone(right->items[i]));
+    }
+    return out;
+}
+
+VeloOption* velo_list_get_option(VeloList *list, int64_t index) {
+    if (index < 0 || index >= list->len) return velo_option_none();
+    return velo_option_some(velo_value_clone(list->items[index]));
 }
 
 VeloList* velo_list_remove_at(VeloList *l, int64_t index) {
@@ -753,6 +807,14 @@ VeloList* velo_process_arguments(void) {
 /* ------------------------------------------------------------------ */
 
 double velo_to_float(int64_t v) { return (double)v; }
+
+VeloResult* velo_to_float_exact(int64_t v) {
+    double converted = velo_to_float(v);
+    if (converted >= 0x1p63 || (int64_t)converted != v) {
+        return make_error_result("PrecisionLoss", "Integer cannot be represented exactly as Float");
+    }
+    return velo_result_ok(velo_box_float(converted));
+}
 
 VeloResult* velo_to_int(double v) {
     if (isnan(v) || isinf(v)) return make_error_result("NonFinite", "Value is not finite");

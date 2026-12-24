@@ -22,7 +22,8 @@ enum {
     VELO_OBJ_STRUCT = 8,
     VELO_OBJ_OPTION = 9,
     VELO_OBJ_RESULT = 10,
-    VELO_OBJ_ERROR = 11
+    VELO_OBJ_ERROR = 11,
+    VELO_OBJ_AGGREGATE = 12
 };
 
 typedef struct VeloString { char *data; int64_t len; int64_t cap; } VeloString;
@@ -43,6 +44,10 @@ void velo_runtime_shutdown(void);
 /* managed heap helpers (internal ABI between generated IR and runtime) */
 void* velo_alloc(size_t size);
 void* velo_alloc_obj(int32_t tag, void* clone_fn, void* equal_fn, size_t size);
+void* velo_aggregate_new(int32_t variant, int64_t count);
+int32_t velo_aggregate_variant(const void *aggregate);
+void* velo_aggregate_get(const void *aggregate, int64_t index);
+void velo_aggregate_set(void *aggregate, int64_t index, void *value);
 void* velo_value_clone(void* value);
 bool velo_value_equal(void* a, void* b);
 
@@ -74,6 +79,7 @@ VeloList* velo_process_arguments(void);
 
 /* conversions */
 double velo_to_float(int64_t v);
+VeloResult* velo_to_float_exact(int64_t v);
 VeloResult* velo_to_int(double v);
 
 /* collections */
@@ -81,6 +87,8 @@ VeloList* velo_list_new(void);
 VeloList* velo_list_clone(VeloList *l);
 void velo_list_append_inplace(VeloList *l, void *value);
 VeloList* velo_list_append(VeloList *l, void *value);
+VeloList* velo_list_concat(VeloList *left, VeloList *right);
+VeloOption* velo_list_get_option(VeloList *list, int64_t index);
 VeloList* velo_list_remove_at(VeloList *l, int64_t index);
 int64_t velo_list_length(VeloList *l);
 void* velo_list_get(VeloList *l, int64_t index);
