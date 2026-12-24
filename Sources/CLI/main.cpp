@@ -16,6 +16,7 @@
 #include <string>
 #include <algorithm>
 #include <set>
+#include <map>
 
 namespace fs = std::filesystem;
 using namespace velo;
@@ -52,7 +53,7 @@ static void printUsage() {
 "  Velo Help\n";
 }
 
-static int cmdVersion() { std::cout << "Velo 0.1.0\n"; return 0; }
+static int cmdVersion() { std::cout << "Velo 0.1.1\n"; return 0; }
 
 static std::optional<Manifest> loadManifest(const fs::path &dir, DiagnosticEngine &diags) {
     fs::path mp = dir / "Package.vl";
@@ -77,37 +78,41 @@ static std::vector<fs::path> collectVeloFiles(const fs::path &dir) {
 
 static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, DiagnosticEngine &diags,
                                  std::vector<SourceFile> &outFiles, bool forTest=false) {
-    // resolve deps
+    // resolve dependencies
     ResolveResult rr = resolveDependencies(m, projectDir.string(), diags);
     if (!rr.ok) return false;
-    writeResolvedDependencies(projectDir.string(), rr, diags);
 
-    // collect source files
+    // collect source files and record their package origin for module conflict checks
     std::vector<fs::path> sourceFiles = collectVeloFiles(projectDir / "Sources");
     std::vector<fs::path> testFiles;
     if (forTest) testFiles = collectVeloFiles(projectDir / m.tests.directory);
 
-    // also collect source files from local dependencies (Sources/)
     std::vector<fs::path> depSourceFiles;
+    std::map<std::string, std::string> fileOrigin;
     for (auto &d : rr.deps) {
-        if (d.isLocal) {
-            auto depFiles = collectVeloFiles(fs::path(d.path) / "Sources");
-            depSourceFiles.insert(depSourceFiles.end(), depFiles.begin(), depFiles.end());
+        if (!d.isLocal) continue;
+        fs::path depSrc = fs::path(d.path) / "Sources";
+        auto depFiles = collectVeloFiles(depSrc);
+        for (auto &p : depFiles) {
+            depSourceFiles.push_back(p);
+            fileOrigin[p.string()] = d.path;
         }
     }
+    for (auto &p : sourceFiles) fileOrigin[p.string()] = "__project__";
+    for (auto &p : testFiles) fileOrigin[p.string()] = "__project__";
 
-    auto parseFiles = [&](const std::vector<fs::path> &files, std::vector<SourceFile> &dst, bool allowTests){
+    auto parseFiles = [&](const std::vector<fs::path> &files, std::vector<SourceFile> &dst, bool allowTests) {
         for (auto &p : files) {
             std::string src = readFile(p);
             DiagnosticEngine lexDiags;
             Lexer lx(p.string(), src, lexDiags);
             auto toks = lx.lexAll();
-            for (auto &d: lexDiags.all()) diags.error(d.code, d.message, d.loc, d.suggestion);
+            for (auto &d : lexDiags.all()) diags.error(d.code, d.message, d.loc, d.suggestion);
             if (lexDiags.hasErrors()) continue;
             Parser parser(toks, diags, p.string());
             SourceFile sf = parser.parseSourceFile();
             if (!allowTests && !sf.tests.empty()) {
-                diags.error("E0601", "Test blocks are not allowed outside Tests/", p.string().empty()?SourceLocation{}:SourceLocation{p.string(),1,1});
+                diags.error("E0601", "Test blocks are not allowed outside Tests/", {p.string(), 1, 1});
             }
             dst.push_back(std::move(sf));
         }
@@ -122,51 +127,92 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
 
     if (diags.hasErrors()) return false;
 
-    // basic module checks
-    std::set<std::string> seenModules;
-    for (auto &sf : srcFilesAst) {
-        // allow multiple files in same module
-        (void)sf;
+    // accessible modules must have a unique name per package
+    {
+        std::map<std::string, std::set<std::string>> moduleOrigins;
+        std::set<std::string> reported;
+        auto checkFile = [&](const SourceFile &sf) {
+            if (sf.moduleName.empty()) return;
+            std::string origin = fileOrigin.count(sf.path) ? fileOrigin[sf.path] : "__project__";
+            auto &origins = moduleOrigins[sf.moduleName];
+            origins.insert(origin);
+            if (origins.size() > 1 && !reported.count(sf.moduleName)) {
+                reported.insert(sf.moduleName);
+                diags.error("E0338", "Module name conflict: '" + sf.moduleName + "' is declared by multiple packages",
+                            {sf.path, sf.moduleLoc.line, sf.moduleLoc.column});
+            }
+        };
+        for (auto &sf : depFilesAst) checkFile(sf);
+        for (auto &sf : srcFilesAst) checkFile(sf);
+        for (auto &sf : testFilesAst) checkFile(sf);
     }
 
-    // semantic checks
     Sema sema(diags);
-    // register modules (deps + src)
-    std::map<std::string, std::vector<const SourceFile*>> byModule;
-    for (auto &sf : depFilesAst) byModule[sf.moduleName].push_back(&sf);
-    for (auto &sf : srcFilesAst) byModule[sf.moduleName].push_back(&sf);
-    for (auto &sf : testFilesAst) byModule[sf.moduleName].push_back(&sf);
-    // For 0.1: register each file's exports
     for (auto &sf : depFilesAst) sema.registerModule(sf);
     for (auto &sf : srcFilesAst) sema.registerModule(sf);
+    for (auto &sf : testFilesAst) sema.registerModule(sf);
 
-    // Check each file
     for (auto &sf : depFilesAst) sema.check(sf);
     for (auto &sf : srcFilesAst) sema.check(sf);
     for (auto &sf : testFilesAst) sema.check(sf);
 
-    // Console must have Main
     if (m.type == "Console") {
-        bool hasMain=false;
-        for (auto &sf : srcFilesAst) for (auto &fn : sf.functions) if (fn.name=="Main" && sf.moduleName == sf.moduleName) hasMain=true;
-        // also check by entry point file module
-        if (!hasMain) {
-            for (auto &sf : srcFilesAst) for (auto &fn : sf.functions) if (fn.name=="Main") hasMain=true;
+        fs::path entryPath = projectDir / m.entryPoint;
+        bool entryFound = false;
+        bool hasMain = false;
+        for (auto &sf : srcFilesAst) {
+            fs::path sfPath(sf.path);
+            std::error_code ec;
+            if (fs::exists(entryPath) && fs::equivalent(sfPath, entryPath, ec)) entryFound = true;
+            else {
+                std::string p = sf.path;
+                std::string ep = m.entryPoint;
+                if (p.size() >= ep.size() && p.compare(p.size() - ep.size(), ep.size(), ep) == 0) entryFound = true;
+            }
         }
-        if (!hasMain) diags.error("E0602", "Console project must define 'Main' function", { (projectDir/"Package.vl").string(), 1, 1 });
+        for (auto &sf : srcFilesAst) {
+            fs::path sfPath(sf.path);
+            std::error_code ec;
+            bool isEntry = fs::exists(entryPath) && fs::equivalent(sfPath, entryPath, ec);
+            if (!isEntry) {
+                std::string p = sf.path;
+                std::string ep = m.entryPoint;
+                isEntry = (p.size() >= ep.size() && p.compare(p.size() - ep.size(), ep.size(), ep) == 0);
+            }
+            if (isEntry) {
+                for (auto &fn : sf.functions) if (fn.name == "Main") hasMain = true;
+            }
+        }
+        if (!entryFound) {
+            diags.error("E0602", "EntryPoint '" + m.entryPoint + "' not found in Sources/",
+                        {(projectDir / "Package.vl").string(), 1, 1});
+        } else if (!hasMain) {
+            diags.error("E0602", "Console project must define 'Main' in '" + m.entryPoint + "'",
+                        {(projectDir / m.entryPoint).string(), 1, 1});
+        }
     }
     if (m.type == "Library") {
-        // public module must match some module
-        bool found=false; for (auto &sf : srcFilesAst) if (sf.moduleName == m.publicModule) found=true;
-        if (!found) diags.error("E0603", "Library PublicModule '" + m.publicModule + "' not found in Sources", { (projectDir/"Package.vl").string(),1,1});
+        bool found = false;
+        for (auto &sf : srcFilesAst) if (sf.moduleName == m.publicModule) found = true;
+        if (!found) {
+            diags.error("E0603", "Library PublicModule '" + m.publicModule + "' not found in Sources",
+                        {(projectDir / "Package.vl").string(), 1, 1});
+        }
     }
 
-    // move files out
+    if (diags.hasErrors()) return false;
+
+    // valid project: persist dependency resolution
+    if (!writeResolvedDependencies(projectDir.string(), rr, diags)) return false;
+    if (diags.hasErrors()) return false;
+
     outFiles.clear();
     for (auto &sf : depFilesAst) outFiles.push_back(std::move(sf));
     for (auto &sf : srcFilesAst) outFiles.push_back(std::move(sf));
-    // tests not included in build output
-    return !diags.hasErrors();
+    if (forTest) {
+        for (auto &sf : testFilesAst) outFiles.push_back(std::move(sf));
+    }
+    return true;
 }
 
 static int cmdNew(const std::vector<std::string> &args) {
