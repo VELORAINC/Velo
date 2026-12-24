@@ -4,6 +4,15 @@
 > This is in reverse chronological order, so newer entries are added to the top.
 > Entries are written only when a major, minor, or patch version is closed.
 
+## Velo 0.1.3
+
+- Changed
+  - Formatter now preserves line and block comments and refuses to rewrite lexically or syntactically invalid source.
+  - Linter now checks local bindings, including declarations nested in conditionals and loops.
+
+- Fixed
+  - Comments were previously discarded during formatting.
+
 ## Velo 0.1.2
 
 - Added
