@@ -35,6 +35,8 @@ static bool g_test_active = false;
 static bool g_test_failed = false;
 static char g_test_message[1024];
 
+static bool is_valid_utf8(const char *data, size_t len);
+
 static void oom_fatal(void) {
     fprintf(stderr, "error E1099: out of memory\n");
     exit(1);
@@ -70,6 +72,12 @@ static VeloObjHeader* obj_header(void *p) {
 }
 
 void velo_runtime_init(int argc, char **argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (!is_valid_utf8(argv[i], strlen(argv[i]))) {
+            fprintf(stderr, "error E1001: invalid UTF-8 in process argument\n");
+            exit(1);
+        }
+    }
     g_argc = argc;
     g_argv = argv;
 }
@@ -708,13 +716,13 @@ VeloResult* velo_console_read_line(void) {
         buf[len++] = (char)c;
         if (c == '\n') break;
     }
-    if (c == EOF && len == 0) {
-        free(buf);
-        return velo_result_ok(velo_option_none());
-    }
     if (ferror(stdin)) {
         free(buf);
         return make_error_result("IOFailure", "Failed to read from stdin");
+    }
+    if (c == EOF && len == 0) {
+        free(buf);
+        return velo_result_ok(velo_option_none());
     }
     size_t outLen = len;
     if (outLen > 0 && buf[outLen - 1] == '\n') {
@@ -735,11 +743,6 @@ VeloResult* velo_console_read_line(void) {
 VeloList* velo_process_arguments(void) {
     VeloList *l = velo_list_new();
     for (int i = 1; i < g_argc; i++) {
-        if (!is_valid_utf8(g_argv[i], strlen(g_argv[i]))) {
-            fflush(stdout);
-            fprintf(stderr, "error E1001: invalid UTF-8 in process argument\n");
-            exit(1);
-        }
         velo_list_append_inplace(l, (void*)velo_string_from_cstr(g_argv[i]));
     }
     return l;
@@ -809,24 +812,22 @@ VeloResult* velo_string_parse_int(VeloString* s) {
         i++;
         if (i >= len) return make_error_result("InvalidNumber", "Invalid integer");
     }
-    __int128 val = 0;
-    bool any = false;
+    uint64_t val = 0;
+    const uint64_t limit = (uint64_t)INT64_MAX + neg;
+    bool overflow = false;
     for (; i < len; i++) {
         char c = s->data[i];
         if (c < '0' || c > '9') return make_error_result("InvalidNumber", "Invalid integer");
-        any = true;
-        val = val * 10 + (c - '0');
-        if (val > (__int128)9223372036854775807ULL + (neg ? 1 : 0))
-            return make_error_result("OutOfRange", "Integer out of range");
+        unsigned digit = (unsigned)(c - '0');
+        if (val > (limit - digit) / 10) overflow = true;
+        if (!overflow) val = val * 10 + digit;
     }
-    if (!any) return make_error_result("InvalidNumber", "Invalid integer");
+    if (overflow) return make_error_result("OutOfRange", "Integer out of range");
     if (neg) {
-        if (val == (__int128)9223372036854775807ULL + 1)
+        if (val == limit)
             return velo_result_ok(velo_box_int(INT64_MIN));
         return velo_result_ok(velo_box_int(-(int64_t)val));
     }
-    if (val > (__int128)9223372036854775807ULL)
-        return make_error_result("OutOfRange", "Integer out of range");
     return velo_result_ok(velo_box_int((int64_t)val));
 }
 
@@ -860,10 +861,11 @@ VeloResult* velo_string_parse_float(VeloString* s) {
     char *end = NULL;
     errno = 0;
     double v = strtod(tmp, &end);
+    bool underflow = errno == ERANGE && v == 0.0;
     bool consumedAll = (end == tmp + len);
     free(tmp);
     if (!consumedAll) return make_error_result("InvalidNumber", "Invalid float");
-    if (isnan(v) || isinf(v)) return make_error_result("OutOfRange", "Float out of range");
+    if (!isfinite(v) || underflow) return make_error_result("OutOfRange", "Float out of range");
     return velo_result_ok(velo_box_float(v));
 }
 
@@ -887,6 +889,10 @@ static VeloResult* io_error(int e) {
     return make_error_result(io_error_code(e), strerror(e));
 }
 
+static bool valid_path(const VeloString *path) {
+    return path && path->len > 0 && !memchr(path->data, '\0', (size_t)path->len);
+}
+
 static char* path_to_cstr(VeloString *path) {
     size_t len = path ? (size_t)path->len : 0;
     char *p = (char*)malloc(len + 1);
@@ -897,9 +903,9 @@ static char* path_to_cstr(VeloString *path) {
 }
 
 VeloResult* velo_fs_read_text(VeloString* path) {
+    if (!valid_path(path)) return io_error(EINVAL);
     char *p = path_to_cstr(path);
     if (!p) return make_error_result("IOFailure", "Out of memory");
-    if (strlen(p) != (size_t)(path ? path->len : 0)) { free(p); return make_error_result("InvalidPath", "Path contains NUL byte"); }
     FILE *f = fopen(p, "rb");
     if (!f) { int e = errno; free(p); return io_error(e); }
     struct stat st;
@@ -930,9 +936,9 @@ VeloResult* velo_fs_read_text(VeloString* path) {
 }
 
 VeloResult* velo_fs_write_text(VeloString* path, VeloString* text) {
+    if (!valid_path(path)) return io_error(EINVAL);
     char *p = path_to_cstr(path);
     if (!p) return make_error_result("IOFailure", "Out of memory");
-    if (strlen(p) != (size_t)(path ? path->len : 0)) { free(p); return make_error_result("InvalidPath", "Path contains NUL byte"); }
     FILE *f = fopen(p, "wb");
     if (!f) { int e = errno; free(p); return io_error(e); }
     size_t n = text ? fwrite(text->data, 1, (size_t)text->len, f) : 0;
@@ -944,6 +950,7 @@ VeloResult* velo_fs_write_text(VeloString* path, VeloString* text) {
 }
 
 VeloResult* velo_fs_list_directory(VeloString* path) {
+    if (!valid_path(path)) return io_error(EINVAL);
     char *p = path_to_cstr(path);
     if (!p) return make_error_result("IOFailure", "Out of memory");
     DIR *d = opendir(p);
@@ -951,10 +958,24 @@ VeloResult* velo_fs_list_directory(VeloString* path) {
     size_t cap = 16, len = 0;
     VeloString **items = (VeloString**)malloc(sizeof(VeloString*) * cap);
     if (!items) { closedir(d); free(p); return make_error_result("IOFailure", "Out of memory"); }
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(d);
+        if (!de) {
+            int error = errno;
+            closedir(d);
+            free(p);
+            if (error) { free(items); return io_error(error); }
+            break;
+        }
         const char *n = de->d_name;
         if (strcmp(n, ".") == 0 || strcmp(n, "..") == 0) continue;
+        if (!is_valid_utf8(n, strlen(n))) {
+            closedir(d);
+            free(items);
+            free(p);
+            return make_error_result("InvalidEncoding", "Directory entry is not valid UTF-8");
+        }
         if (len == cap) {
             cap *= 2;
             VeloString **ni = (VeloString**)realloc(items, sizeof(VeloString*) * cap);
@@ -963,8 +984,6 @@ VeloResult* velo_fs_list_directory(VeloString* path) {
         }
         items[len++] = velo_string_from_cstr(n);
     }
-    closedir(d);
-    free(p);
     for (size_t i = 1; i < len; i++) {
         VeloString *key = items[i];
         size_t j = i;
@@ -986,6 +1005,7 @@ VeloResult* velo_fs_list_directory(VeloString* path) {
 }
 
 VeloResult* velo_fs_create_directory(VeloString* path) {
+    if (!valid_path(path)) return io_error(EINVAL);
     char *p = path_to_cstr(path);
     if (!p) return make_error_result("IOFailure", "Out of memory");
     if (mkdir(p, 0755) != 0) { int e = errno; free(p); return io_error(e); }
