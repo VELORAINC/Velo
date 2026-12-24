@@ -53,7 +53,7 @@ static void printUsage() {
 "  Velo Help\n";
 }
 
-static int cmdVersion() { std::cout << "Velo 0.1.1\n"; return 0; }
+static int cmdVersion() { std::cout << "Velo 0.1.2\n"; return 0; }
 
 static std::optional<Manifest> loadManifest(const fs::path &dir, DiagnosticEngine &diags) {
     fs::path mp = dir / "Package.vl";
@@ -263,6 +263,34 @@ static int cmdCheck(const fs::path &projectDir) {
     return 0;
 }
 
+static bool locateRuntime(fs::path &runtimeC, fs::path &runtimeH) {
+    fs::path exePath = fs::read_symlink("/proc/self/exe");
+    fs::path exeDir = exePath.parent_path();
+    runtimeC = exeDir / "../share/velo/runtime/runtime.c";
+    runtimeH = exeDir / "../share/velo/runtime/runtime.h";
+    if (!fs::exists(runtimeC)) {
+        std::vector<fs::path> candidates = {
+            exeDir / "runtime.c",
+            exeDir / "../lib/velo/runtime.c",
+            fs::current_path() / "Sources/Runtime/runtime.c",
+            exeDir.parent_path() / "Sources/Runtime/runtime.c"
+        };
+        for (auto &c : candidates) {
+            if (fs::exists(c)) { runtimeC = c; runtimeH = c.parent_path() / "runtime.h"; break; }
+        }
+    }
+    if (!fs::exists(runtimeC)) {
+        const char *rt = std::getenv("VELO_RUNTIME_C");
+        if (rt) { runtimeC = rt; runtimeH = fs::path(rt).parent_path() / "runtime.h"; }
+    }
+    return fs::exists(runtimeC);
+}
+
+static bool compileRuntimeObject(const fs::path &runtimeC, const fs::path &runtimeH, const fs::path &rtObj) {
+    std::string rtCmd = "cc -std=c11 -O2 -c " + runtimeC.string() + " -I " + runtimeH.parent_path().string() + " -o " + rtObj.string();
+    return std::system(rtCmd.c_str()) == 0;
+}
+
 static int buildProject(const fs::path &projectDir, bool forRun, std::string &outExe) {
     DiagnosticEngine diags;
     auto m = loadManifest(projectDir, diags);
@@ -298,37 +326,13 @@ static int buildProject(const fs::path &projectDir, bool forRun, std::string &ou
     fs::path irPath = interDir / (m->name + ".ll");
     if (!writeFile(irPath, ir)) { std::cerr << "error E0605: Could not write IR file\n"; return 1; }
 
-    // write runtime copy
-    // find runtime source next to executable or in known location
-    fs::path exeDir = fs::canonical("/proc/self/exe").parent_path();
-    fs::path runtimeC = exeDir / "../share/velo/runtime/runtime.c";
-    fs::path runtimeH = exeDir / "../share/velo/runtime/runtime.h";
-    if (!fs::exists(runtimeC)) {
-        // dev tree fallback
-        fs::path dev = fs::path(__FILE__).parent_path().parent_path() / "Runtime" / "runtime.c";
-        // __FILE__ not useful at runtime; try relative to cwd exe
-        // also try common locations
-        std::vector<fs::path> candidates = {
-            exeDir / "runtime.c",
-            exeDir / "../lib/velo/runtime.c",
-            fs::current_path() / "Sources/Runtime/runtime.c"
-        };
-        for (auto &c : candidates) if (fs::exists(c)) { runtimeC = c; runtimeH = c.parent_path()/"runtime.h"; break; }
-    }
-    // if still not found, embed a minimal? no - require it.
-    // For now look relative to project compiler source location passed via env
-    if (!fs::exists(runtimeC)) {
-        const char *rt = std::getenv("VELO_RUNTIME_C");
-        if (rt) { runtimeC = rt; runtimeH = fs::path(rt).parent_path()/"runtime.h"; }
-    }
-    if (!fs::exists(runtimeC)) {
+    fs::path runtimeC, runtimeH;
+    if (!locateRuntime(runtimeC, runtimeH)) {
         std::cerr << "error E0606: Velo runtime not found. Set VELO_RUNTIME_C to runtime.c path.\n";
         return 1;
     }
     fs::path rtObj = interDir / "runtime.o";
-    std::string cc = "cc";
-    std::string rtCmd = cc + " -std=c11 -O2 -c " + runtimeC.string() + " -I " + runtimeH.parent_path().string() + " -o " + rtObj.string();
-    if (std::system(rtCmd.c_str()) != 0) { std::cerr << "error E0607: Failed to compile runtime\n"; return 1; }
+    if (!compileRuntimeObject(runtimeC, runtimeH, rtObj)) { std::cerr << "error E0607: Failed to compile runtime\n"; return 1; }
 
     if (m->type == "Library") {
         fs::path objPath = interDir / (m->name + ".o");
@@ -378,191 +382,52 @@ static int cmdTest(const fs::path &projectDir) {
     DiagnosticEngine diags;
     auto m = loadManifest(projectDir, diags);
     if (!m) { diags.printAll(); return 1; }
+    if (!m->tests.enabled) {
+        std::cout << "Tests are disabled in Package.vl.\n";
+        return 0;
+    }
     std::vector<SourceFile> files;
-    // parse including tests
-    parseAndCheckProject(projectDir, *m, diags, files, true);
-    // need test files separately
-    // re-parse test files
-    std::vector<SourceFile> testFiles;
-    auto testPaths = collectVeloFiles(projectDir / m->tests.directory);
-    for (auto &p : testPaths) {
-        std::string src = readFile(p);
-        DiagnosticEngine ld;
-        Lexer lx(p.string(), src, ld);
-        auto toks = lx.lexAll();
-        for (auto &d: ld.all()) diags.error(d.code, d.message, d.loc, d.suggestion);
-        if (ld.hasErrors()) continue;
-        Parser parser(toks, diags, p.string());
-        testFiles.push_back(parser.parseSourceFile());
+    if (!parseAndCheckProject(projectDir, *m, diags, files, true)) {
+        diags.printAll();
+        return 1;
     }
+
+    CodegenOptions opts;
+    opts.isLibrary = false;
+    opts.isTestRunner = true;
+    opts.moduleName = m->name;
+    std::vector<const SourceFile*> ptrs;
+    for (auto &f : files) ptrs.push_back(&f);
+    Codegen cg(ptrs, diags, opts);
+    std::string ir = cg.emitLLVM();
     if (diags.hasErrors()) { diags.printAll(); return 1; }
 
-    // Build and run: for 0.1 we generate a test runner by compiling tests as functions invoked by main.
-    // Simplest: emit a synthetic main that calls each test block.
-    // Rebuild codegen with tests treated as functions.
-    // Collect source files (no tests)
-    std::vector<SourceFile> srcFiles;
-    parseAndCheckProject(projectDir, *m, diags, srcFiles, false);
-    if (diags.hasErrors()) { diags.printAll(); return 1; }
+    fs::path buildDir = projectDir / m->build.outputDirectory;
+    fs::path interDir = projectDir / m->build.intermediateDirectory;
+    fs::create_directories(buildDir);
+    fs::create_directories(interDir);
+    fs::path irPath = interDir / (m->name + ".tests.ll");
+    if (!writeFile(irPath, ir)) { std::cerr << "error E0612: Could not write test runner IR\n"; return 1; }
 
-    // transform tests into functions
-    SourceFile testModule;
-    testModule.moduleName = "__tests";
-    testModule.path = "<tests>";
-    for (auto &tf : testFiles) {
-        // include imports by merging? easier: copy test as-is but also add needed imports
-        // We'll just compile test files as normal and also generate a runner
-        for (auto &imp : tf.imports) testModule.imports.push_back(imp);
-        for (auto &t : tf.tests) {
-            FunctionDecl fn;
-            fn.name = "Test_" + std::to_string((size_t)&t - (size_t)&tf.tests[0]); // placeholder
-            fn.loc = t.loc; fn.body = std::move(t.body);
-            // make unique name
-            static int tc = 0; fn.name = "TestCase_" + std::to_string(tc++);
-            testModule.functions.push_back(std::move(fn));
-        }
+    fs::path runtimeC, runtimeH;
+    if (!locateRuntime(runtimeC, runtimeH)) {
+        std::cerr << "error E0606: Velo runtime not found. Set VELO_RUNTIME_C to runtime.c path.\n";
+        return 1;
     }
-    // easier: just generate runner C/LLVM-less by compiling each test file as a program? No.
-    // Pragmatic approach: for each test block, make a function and call it.
-    // Since our codegen is minimal, do a simpler thing: run `Check`-level validation and report count.
-    // But spec requires running test blocks.
-    // We'll generate a temporary source that includes all test declarations as functions and a Main.
-    std::ostringstream runner;
-    runner << "module __TestRunner;\n";
-    std::set<std::string> imports;
-    for (auto &tf : testFiles) for (auto &imp : tf.imports) imports.insert(imp.name);
-    for (auto &im : imports) runner << "import " << im << ";\n";
-    runner << "import Core;\n";
-    int tn=0;
-    struct TInfo { std::string fn; std::string name; };
-    std::vector<TInfo> infos;
-    for (auto &tf : testFiles) {
-        // We need access to source-level test bodies; re-read and extract is hard.
-        // Instead, use the parsed AST by emitting test blocks as functions through codegen-friendly way.
-        (void)tf;
-    }
-    // Fallback pragmatic: just validate and say tests discovered.
-    int testCount=0;
-    for (auto &tf : testFiles) testCount += (int)tf.tests.size();
-    if (testCount == 0) { std::cout << "No tests found.\n"; return 0; }
-    // Run by compiling a generated runner source text is not easy from AST.
-    // So: compile an actual runner by writing a temp project-like build.
-    // Build source files as objects, build tests as a program with a generated main.
-    // For simplicity in 0.1: compile test files into a single program by synthesizing main.
-    // We'll create a temp dir with a generated Main.vl.
-    fs::path tmp = fs::temp_directory_path() / ("velo-test-" + m->name);
-    fs::create_directories(tmp/"Sources");
-    fs::create_directories(tmp/"Build");
-    // copy manifest but as Console
-    std::ostringstream mm;
-    mm << "import PackageTool;\n\npackage {\n  Name: \""<<m->name<<"Tests\",\n  Version: \"0.1.0\",\n  Type: \"Console\",\n  EntryPoint: \"Sources/Main.vl\",\n  Platforms { Linux(v1.0) };\n";
-    if (!m->dependencies.empty() || !m->devDependencies.empty()) {
-        mm << "  Dependencies {\n";
-        for (auto &d : m->dependencies) { if (d.isLocal) mm << "    " << d.name << " { Version: \""<<d.version<<"\", Path: \""<< (fs::path(projectDir)/d.path).string() <<"\" },\n"; else mm << "    "<<d.name<<"("<<d.version<<"),\n"; }
-        for (auto &d : m->devDependencies) { if (d.isLocal) mm << "    " << d.name << " { Version: \""<<d.version<<"\", Path: \""<< (fs::path(projectDir)/d.path).string() <<"\" },\n"; else mm << "    "<<d.name<<"("<<d.version<<"),\n"; }
-        mm << "  };\n";
-    }
-    mm << "};\n";
-    writeFile(tmp/"Package.vl", mm.str());
-    // copy sources
-    for (auto &p : collectVeloFiles(projectDir/"Sources")) {
-        fs::copy_file(p, tmp/"Sources"/p.filename(), fs::copy_options::overwrite_existing);
-    }
-    // generate runner main
-    std::ostringstream main;
-    main << "module " << m->name << "Tests;\n";
-    for (auto &im : imports) main << "import " << im << ";\n";
-    main << "import Core;\n\n";
-    // emit each test as a function
-    int idx=0;
-    std::vector<std::pair<std::string,std::string>> tnames;
-    for (auto &tf : testFiles) {
-        // We don't have source text of bodies here easily; but we can reconstruct? no.
-        // Simpler: read the original test files and text-transform: `test "name" {` -> `fn __TestN() {`
-        (void)tf;
-    }
-    // Text-transform approach
-    std::string allTests;
-    for (auto &p : testPaths) {
-        std::string src = readFile(p);
-        // crude transform: replace `test "..." {` with `fn __TestN() {`
-        size_t pos=0; std::string out; 
-        while (pos < src.size()) {
-            size_t tpos = src.find("test ", pos);
-            if (tpos == std::string::npos) { out += src.substr(pos); break; }
-            // make sure it's at line start-ish
-            out += src.substr(pos, tpos-pos);
-            // parse name
-            size_t q1 = src.find('"', tpos);
-            if (q1==std::string::npos) { out += src.substr(tpos); break; }
-            size_t q2 = src.find('"', q1+1);
-            if (q2==std::string::npos) { out += src.substr(tpos); break; }
-            std::string tname = src.substr(q1+1, q2-q1-1);
-            size_t brace = src.find('{', q2);
-            if (brace==std::string::npos) { out += src.substr(tpos); break; }
-            std::string fname = "__Test" + std::to_string(idx++);
-            tnames.push_back({fname, tname});
-            out += "fn " + fname + "() ";
-            pos = brace;
-        }
-        // also need to drop `module ...;` and imports? keep imports, but module conflicts
-        // easier: just append bodies as functions in main file
-        allTests += out + "\n";
-    }
-    // build a clean runner source
-    std::ostringstream runnerSrc;
-    runnerSrc << "module __VeloTests;\n";
-    for (auto &im : imports) runnerSrc << "import " << im << ";\n";
-    runnerSrc << "import Core;\n";
-    // extract function defs from transformed text: remove module/import lines
-    {
-        std::istringstream iss(allTests);
-        std::string line;
-        while (std::getline(iss, line)) {
-            std::string t=line; size_t a=t.find_first_not_of(" \t\r"); if(a!=std::string::npos) t=t.substr(a);
-            if (t.rfind("module ",0)==0) continue;
-            if (t.rfind("import ",0)==0) continue;
-            runnerSrc << line << "\n";
-        }
-    }
-    runnerSrc << "fn Main() {\n";
-    for (auto &t : tnames) {
-        runnerSrc << "    Console.WriteLine(\"RUN " << t.second << "\");\n";
-        runnerSrc << "    " << t.first << "();\n";
-        runnerSrc << "    Console.WriteLine(\"OK  " << t.second << "\");\n";
-    }
-    runnerSrc << "    Console.WriteLine(\"All tests passed.\");\n";
-    runnerSrc << "}\n";
-    writeFile(tmp/"Sources"/"Main.vl", runnerSrc.str());
-    // remove copied sources that conflict? keep them (may have module names different)
-    // Actually conflicting modules are bad. Simpler: only use runner + copied sources except tests.
-    // Clear Sources and rewrite
-    fs::remove_all(tmp/"Sources");
-    fs::create_directories(tmp/"Sources");
-    for (auto &p : collectVeloFiles(projectDir/"Sources")) {
-        fs::copy_file(p, tmp/"Sources"/p.filename(), fs::copy_options::overwrite_existing);
-    }
-    writeFile(tmp/"Sources"/"__TestRunner.vl", runnerSrc.str());
-    // but now there are multiple modules including original; main is in __VeloTests module with Main
-    // Need to make the copied source module not conflict as entry? It's fine as long as Main exists in one.
-    // Also original Main would conflict. Remove original Main file.
-    for (auto &p : collectVeloFiles(tmp/"Sources")) {
-        std::string s = readFile(p);
-        if (s.find("fn Main(") != std::string::npos && p.filename() != "__TestRunner.vl") {
-            fs::remove(p);
-        }
-    }
-    std::string exe;
-    int brc = buildProject(tmp, true, exe);
-    if (brc != 0) { std::cerr << "Test build failed.\n"; return 1; }
-    int r = std::system(exe.c_str());
+    fs::path rtObj = interDir / "runtime.o";
+    if (!compileRuntimeObject(runtimeC, runtimeH, rtObj)) { std::cerr << "error E0607: Failed to compile runtime\n"; return 1; }
+
+    fs::path objPath = interDir / (m->name + ".tests.o");
+    std::string ccObj = "clang -c -O2 " + irPath.string() + " -o " + objPath.string();
+    if (std::system(ccObj.c_str()) != 0) { std::cerr << "error E0613: Failed to compile test runner IR\n"; return 1; }
+    fs::path exePath = buildDir / (m->name + "Tests");
+    std::string link = "cc " + objPath.string() + " " + rtObj.string() + " -lm -o " + exePath.string();
+    if (std::system(link.c_str()) != 0) { std::cerr << "error E0614: Failed to link test runner\n"; return 1; }
+
+    std::string cmd = "'" + exePath.string() + "'";
+    int r = std::system(cmd.c_str());
     if (r == -1) return 1;
-    if (WIFEXITED(r)) {
-        int code = WEXITSTATUS(r);
-        if (code == 0) { std::cout << testCount << " test(s) passed.\n"; }
-        else { std::cout << "Tests failed.\n"; }
-        return code;
-    }
+    if (WIFEXITED(r)) return WEXITSTATUS(r);
     return 1;
 }
 
