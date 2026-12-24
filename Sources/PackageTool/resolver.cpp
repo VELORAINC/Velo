@@ -23,7 +23,7 @@ ResolveResult resolveDependencies(const Manifest &m, const std::string &projectD
     walk = [&](const std::string &ctx, const std::vector<ManifestDependency> &deps, std::vector<ResolvedDependency> &out)->bool{
         for (auto &d : deps) {
             if (!d.isLocal && isSdkModule(d.name)) {
-                out.push_back({d.name, d.version, "", false, {}});
+                out.push_back({d.name, d.version, "", false, {}, {}});
                 continue;
             }
             if (!d.isLocal) {
@@ -71,7 +71,7 @@ ResolveResult resolveDependencies(const Manifest &m, const std::string &projectD
             }
             if (resolved.count(key)) continue;
             visiting.insert(key);
-            out.push_back({dm->name, dm->version, depPath.string(), true, dm->publicModule});
+            out.push_back({dm->name, dm->version, depPath.string(), true, dm->publicModule, dm->build.outputDirectory});
             // recurse
             if (!walk(depPath.string(), dm->dependencies, out)) return false;
             visiting.erase(key);

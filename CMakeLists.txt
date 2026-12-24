@@ -29,6 +29,7 @@ add_library(velo_compiler STATIC
   Sources/Compiler/diagnostic.cpp
   Sources/PackageTool/manifest.cpp
   Sources/PackageTool/resolver.cpp
+  Sources/PackageTool/compiled_module.cpp
   Sources/Formatter/formatter.cpp
   Sources/Linter/linter.cpp
   Sources/Testing/testrunner.cpp

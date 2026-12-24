@@ -12,6 +12,7 @@ struct ResolvedDependency {
     std::string path; // resolved absolute/local path
     bool isLocal = false;
     std::string publicModule;
+    std::string outputDirectory;
 };
 
 struct ResolveResult {

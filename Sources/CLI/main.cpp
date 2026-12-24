@@ -5,6 +5,7 @@
 #include "Compiler/diagnostic.hpp"
 #include "PackageTool/manifest.hpp"
 #include "PackageTool/resolver.hpp"
+#include "PackageTool/compiled_module.hpp"
 #include "Formatter/formatter.hpp"
 #include "Linter/linter.hpp"
 #include <filesystem>
@@ -44,7 +45,7 @@ static bool writeFile(const fs::path &p, const std::string &s) {
 
 static void printUsage() {
     std::cout <<
-"Velo 0.1\n"
+"Velo 0.2\n"
 "Usage:\n"
 "  Velo New <Name> -Console|-Library\n"
 "  Velo Check\n"
@@ -60,7 +61,7 @@ static void printUsage() {
 "  Velo Help\n";
 }
 
-static int cmdVersion() { std::cout << "Velo 0.1.4\n"; return 0; }
+static int cmdVersion() { std::cout << "Velo " << compilerVersion << "\n"; return 0; }
 
 static std::optional<Manifest> loadManifest(const fs::path &dir, DiagnosticEngine &diags) {
     fs::path mp = dir / "Package.vl";
@@ -84,7 +85,7 @@ static std::vector<fs::path> collectVeloFiles(const fs::path &dir) {
 
 static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, DiagnosticEngine &diags,
                                  std::vector<SourceFile> &outFiles, bool forTest=false,
-                                 bool persistResolution=true) {
+                                 ResolveResult *resolved=nullptr) {
     // resolve dependencies
     ResolveResult rr = resolveDependencies(m, projectDir.string(), diags, forTest);
     if (!rr.ok) return false;
@@ -95,11 +96,28 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
     if (forTest) testFiles = collectVeloFiles(projectDir / m.tests.directory);
 
     std::vector<fs::path> depSourceFiles;
+    std::vector<SourceFile> depFilesAst;
     std::map<std::string, std::string> fileOrigin;
     for (auto &d : rr.deps) {
         if (!d.isLocal) continue;
         fs::path depSrc = fs::path(d.path) / "Sources";
         auto depFiles = collectVeloFiles(depSrc);
+        if (depFiles.empty()) {
+            fs::path output = fs::path(d.path) / d.outputDirectory;
+            fs::path artifact = output / (d.name + ".vlm");
+            fs::path archive = output / ("lib" + d.name + ".a");
+            size_t previous = depFilesAst.size();
+            if (!readCompiledModule(artifact, d, rr, depFilesAst, diags)) return false;
+            if (!fs::is_regular_file(archive)) {
+                diags.error("E0622", "Compiled module requires its native library '" + archive.string() + "'",
+                            {artifact.string(), 1, 1}, "Rebuild the library and distribute both artifacts.");
+                return false;
+            }
+            for (size_t i = previous; i < depFilesAst.size(); ++i) {
+                fileOrigin[depFilesAst[i].path] = d.path;
+                depFilesAst[i].nativeArchive = archive.string();
+            }
+        }
         for (auto &p : depFiles) {
             depSourceFiles.push_back(p);
             fileOrigin[p.string()] = d.path;
@@ -125,7 +143,6 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
         }
     };
 
-    std::vector<SourceFile> depFilesAst;
     parseFiles(depSourceFiles, depFilesAst, false);
     std::vector<SourceFile> srcFilesAst;
     parseFiles(sourceFiles, srcFilesAst, false);
@@ -183,6 +200,23 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
         for (auto &sf : testFilesAst) checkFile(sf);
     }
 
+    for (auto &sf : depFilesAst) {
+        sf.isDependency = true;
+        for (const auto &dependency : rr.deps) {
+            if (dependency.isLocal && dependency.path == fileOrigin.at(sf.path)) {
+                sf.packageName = dependency.name;
+                sf.packageVersion = dependency.version;
+                break;
+            }
+        }
+    }
+    for (auto *files : {&srcFilesAst, &testFilesAst}) {
+        for (auto &sf : *files) {
+            sf.packageName = m.name;
+            sf.packageVersion = m.version;
+        }
+    }
+
     Sema sema(diags);
     for (auto &sf : depFilesAst) sema.registerModule(sf);
     for (auto &sf : srcFilesAst) sema.registerModule(sf);
@@ -202,6 +236,7 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
                 if (fn.name != "Main") continue;
                 hasMain = true;
                 if (!fn.params.empty()) diags.error("E1006", "'Main' must not declare parameters", fn.loc);
+                if (!fn.typeParameters.empty()) diags.error("E1006", "'Main' must not declare type parameters", fn.loc);
                 if (fn.returnType && !fn.returnType->isVoid() &&
                     !(fn.returnType->name == "Int" && fn.returnType->args.empty())) {
                     diags.error("E1007", "'Main' must return Void or Int", fn.loc);
@@ -227,16 +262,11 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
 
     if (diags.hasErrors()) return false;
 
-    // valid project: persist dependency resolution
-    if (persistResolution && !writeResolvedDependencies(projectDir.string(), rr, diags)) return false;
-    if (diags.hasErrors()) return false;
-
     outFiles.clear();
-    for (auto &sf : depFilesAst) outFiles.push_back(std::move(sf));
-    for (auto &sf : srcFilesAst) outFiles.push_back(std::move(sf));
-    if (forTest) {
-        for (auto &sf : testFilesAst) outFiles.push_back(std::move(sf));
+    for (auto *files : {&depFilesAst, &srcFilesAst, &testFilesAst}) {
+        for (auto &sf : *files) outFiles.push_back(std::move(sf));
     }
+    if (resolved) *resolved = std::move(rr);
     return true;
 }
 
@@ -284,10 +314,18 @@ static int cmdCheck(const fs::path &projectDir) {
     auto m = loadManifest(projectDir, diags);
     if (!m) { diags.printAll(); return 1; }
     std::vector<SourceFile> files;
-    if (!parseAndCheckProject(projectDir, *m, diags, files, false, false)) {
+    if (!parseAndCheckProject(projectDir, *m, diags, files)) {
         diags.printAll();
         return 1;
     }
+    std::vector<const SourceFile *> sources;
+    for (const auto &file : files) sources.push_back(&file);
+    CodegenOptions options;
+    options.isLibrary = m->type == "Library";
+    options.entryPoint = (projectDir / m->entryPoint).string();
+    Codegen generator(sources, diags, options);
+    generator.emitLLVM();
+    if (diags.hasErrors()) { diags.printAll(); return 1; }
     std::cout << "Check passed.\n";
     return 0;
 }
@@ -334,11 +372,24 @@ static bool compileRuntimeObject(const fs::path &runtimeC, const fs::path &runti
                        "-I", runtimeH.parent_path().string(), "-o", rtObj.string()}) == 0;
 }
 
+static bool linkExecutable(const fs::path &object, const fs::path &runtime, const fs::path &output,
+                           const std::vector<SourceFile> &files) {
+    std::vector<std::string> args{"cc", object.string(), runtime.string()};
+    std::set<std::string> seen;
+    args.push_back("-Wl,--start-group");
+    for (const auto &file : files) {
+        if (!file.nativeArchive.empty() && seen.insert(file.nativeArchive).second) args.push_back(file.nativeArchive);
+    }
+    args.push_back("-Wl,--end-group");
+    args.insert(args.end(), {"-lm", "-o", output.string()});
+    return runProcess(std::move(args)) == 0;
+}
+
 static bool hasExecutableTarget(const Manifest &manifest) {
     if (std::ranges::any_of(manifest.platforms, [](const auto &platform) { return platform.name == "Linux"; })) {
         return true;
     }
-    std::cerr << "error E0604: XoraOS target is declarative in 0.1; Linux is required for native builds.\n";
+    std::cerr << "error E0604: XoraOS target is declarative; Linux is required for native builds.\n";
     return false;
 }
 
@@ -354,9 +405,8 @@ static int buildProject(const fs::path &projectDir, bool forRun, std::string &ou
     if (!hasExecutableTarget(*m)) return 1;
 
     std::vector<SourceFile> files;
-    // also parse tests? no, build doesn't run tests
-    // but we need dep files too
-    if (!parseAndCheckProject(projectDir, *m, diags, files)) { diags.printAll(); return 1; }
+    ResolveResult resolution;
+    if (!parseAndCheckProject(projectDir, *m, diags, files, false, &resolution)) { diags.printAll(); return 1; }
 
     // codegen
     CodegenOptions opts;
@@ -367,6 +417,7 @@ static int buildProject(const fs::path &projectDir, bool forRun, std::string &ou
     Codegen cg(ptrs, diags, opts);
     std::string ir = cg.emitLLVM();
     if (diags.hasErrors()) { diags.printAll(); return 1; }
+    if (!writeResolvedDependencies(projectDir.string(), resolution, diags)) { diags.printAll(); return 1; }
 
     fs::path buildDir = projectDir / m->build.outputDirectory;
     fs::path interDir = projectDir / m->build.intermediateDirectory;
@@ -391,8 +442,19 @@ static int buildProject(const fs::path &projectDir, bool forRun, std::string &ou
     }
     if (m->type == "Library") {
         fs::path libPath = buildDir / ("lib" + m->name + ".a");
+        fs::path stagedModule = interDir / (m->name + ".vlm.pending");
+        if (!writeCompiledModule(stagedModule, *m, resolution, files, diags)) {
+            diags.printAll();
+            return 1;
+        }
         if (runProcess({"ar", "rcs", libPath.string(), objPath.string(), rtObj.string()}) != 0) {
             std::cerr << "error E0609: Failed to create static library\n";
+            return 1;
+        }
+        std::error_code installError;
+        fs::rename(stagedModule, buildDir / (m->name + ".vlm"), installError);
+        if (installError) {
+            std::cerr << "error E0620: Could not install compiled module: " << installError.message() << "\n";
             return 1;
         }
         std::cout << "Built library: " << libPath.string() << "\n";
@@ -400,7 +462,7 @@ static int buildProject(const fs::path &projectDir, bool forRun, std::string &ou
         return 0;
     } else {
         fs::path exePath = buildDir / m->name;
-        if (runProcess({"cc", objPath.string(), rtObj.string(), "-lm", "-o", exePath.string()}) != 0) {
+        if (!linkExecutable(objPath, rtObj, exePath, files)) {
             std::cerr << "error E0610: Failed to link executable\n";
             return 1;
         }
@@ -434,7 +496,8 @@ static int cmdTest(const fs::path &projectDir) {
     }
     if (!hasExecutableTarget(*m)) return 1;
     std::vector<SourceFile> files;
-    if (!parseAndCheckProject(projectDir, *m, diags, files, true)) {
+    ResolveResult resolution;
+    if (!parseAndCheckProject(projectDir, *m, diags, files, true, &resolution)) {
         diags.printAll();
         return 1;
     }
@@ -448,6 +511,7 @@ static int cmdTest(const fs::path &projectDir) {
     Codegen cg(ptrs, diags, opts);
     std::string ir = cg.emitLLVM();
     if (diags.hasErrors()) { diags.printAll(); return 1; }
+    if (!writeResolvedDependencies(projectDir.string(), resolution, diags)) { diags.printAll(); return 1; }
 
     fs::path buildDir = projectDir / m->build.outputDirectory;
     fs::path interDir = projectDir / m->build.intermediateDirectory;
@@ -471,7 +535,7 @@ static int cmdTest(const fs::path &projectDir) {
         return 1;
     }
     fs::path exePath = buildDir / (m->name + "Tests");
-    if (runProcess({"cc", objPath.string(), rtObj.string(), "-lm", "-o", exePath.string()}) != 0) {
+    if (!linkExecutable(objPath, rtObj, exePath, files)) {
         std::cerr << "error E0614: Failed to link test runner\n";
         return 1;
     }
@@ -545,7 +609,14 @@ static int cmdLint(const fs::path &projectDir) {
     DiagnosticEngine dependencyDiags;
     auto resolution = resolveDependencies(*m, projectDir.string(), dependencyDiags, m->tests.enabled);
     for (const auto &dependency : resolution.deps) {
-        if (dependency.isLocal) parseFiles(fs::path(dependency.path)/"Sources", dependencyDiags);
+        if (!dependency.isLocal) continue;
+        const auto root = fs::path(dependency.path);
+        if (collectVeloFiles(root / "Sources").empty()) {
+            readCompiledModule(root / dependency.outputDirectory / (dependency.name + ".vlm"),
+                               dependency, resolution, files, dependencyDiags);
+        } else {
+            parseFiles(root / "Sources", dependencyDiags);
+        }
     }
     for (size_t i = 0; i < projectFiles; ++i) lintSourceFile(files[i], files, diags);
     diags.printAll();
