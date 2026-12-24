@@ -86,7 +86,9 @@ def a02(root):
     archive = library / "Build/libTools.a"
     assert archive.read_bytes().startswith(b"!<arch>\n")
     consumer = root / "Consumer"
-    manifest(consumer, extra=f'Dependencies {{ {local("Tools", "../Tools")} }};')
+    generated = (library / "Package.vl").read_text()
+    package_version = re.search(r'\bVersion:\s*"([^"]+)"', generated).group(1)
+    manifest(consumer, extra=f'Dependencies {{ {local("Tools", "../Tools", package_version)} }};')
     source(consumer, """
         var Total: Int = Tools.Get();
         fn Main() {
