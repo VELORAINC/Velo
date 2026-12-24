@@ -184,7 +184,11 @@ struct TestDecl {
     SourceLocation loc;
 };
 
-struct ImportDecl { std::string name; SourceLocation loc; };
+struct ImportDecl {
+    std::string name;
+    SourceLocation loc;
+    std::string target{};
+};
 
 struct SourceFile {
     std::string moduleName;
@@ -200,6 +204,18 @@ struct SourceFile {
     std::string packageVersion;
     std::string nativeArchive;
     bool isDependency = false;
+    bool isTest = false;
+    bool isPublicLibraryModule = false;
+    std::string packageOrigin;
+    std::string moduleKey;
+
+    const std::string &moduleId() const { return moduleKey.empty() ? moduleName : moduleKey; }
+    const std::string &importId(const std::string &name) const {
+        for (const auto &import : imports) {
+            if (import.name == name && !import.target.empty()) return import.target;
+        }
+        return name;
+    }
 };
 
 } // namespace velo

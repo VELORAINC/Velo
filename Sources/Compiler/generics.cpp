@@ -124,13 +124,16 @@ TypeRef Sema::checkGenericCall(ExprCall &call, const Symbol &symbol, const Sourc
         resolved.typeArguments.push_back(binding->second);
     }
     for (size_t i = 0; i < actual.size(); ++i) {
-        auto expected = identifyType(typeFromNode(function.params[i].type, bindings), symbol.module);
+        auto expected = identifyType(typeFromNode(function.params[i].type, bindings), symbol.module,
+                                     sourceByPath_.at(symbol.file));
         if (!contextualTypeCompatible(expected, actual[i])) {
             diags_.error("E0305", "Argument expects '" + expected.str() + "' but got '" + actual[i].str() + "'", call.args[i]->loc);
         }
         resolved.parameters.push_back(std::move(expected));
     }
-    resolved.result = function.returnType ? identifyType(typeFromNode(*function.returnType, bindings), symbol.module) : builtin("Void");
+    resolved.result = function.returnType
+        ? identifyType(typeFromNode(*function.returnType, bindings), symbol.module, sourceByPath_.at(symbol.file))
+        : builtin("Void");
     auto result = resolved.result;
     call.resolved = std::move(resolved);
     return result;

@@ -8,7 +8,7 @@
 namespace fs = std::filesystem;
 namespace velo {
 
-static bool isSdkModule(const std::string &name) {
+bool isSdkModule(const std::string &name) {
     return name=="Core"||name=="CoreText"||name=="CoreCollections"||name=="CoreFileSystem"||name=="CoreMath"||name=="CoreErrors"||name=="CoreTesting";
 }
 
@@ -23,7 +23,7 @@ ResolveResult resolveDependencies(const Manifest &m, const std::string &projectD
     walk = [&](const std::string &ctx, const std::vector<ManifestDependency> &deps, std::vector<ResolvedDependency> &out)->bool{
         for (auto &d : deps) {
             if (!d.isLocal && isSdkModule(d.name)) {
-                out.push_back({d.name, d.version, "", false, {}, {}});
+                out.push_back({d.name, d.version, "", false, {}, {}, {}});
                 continue;
             }
             if (!d.isLocal) {
@@ -69,9 +69,11 @@ ResolveResult resolveDependencies(const Manifest &m, const std::string &projectD
                 diags.error("E0505", "Dependency cycle detected involving '" + d.name + "'", d.loc);
                 r.ok=false; return false;
             }
+            r.libraryImports[ctx].insert(key);
             if (resolved.count(key)) continue;
             visiting.insert(key);
-            out.push_back({dm->name, dm->version, depPath.string(), true, dm->publicModule, dm->build.outputDirectory});
+            out.push_back({dm->name, dm->version, depPath.string(), true, dm->publicModule,
+                           dm->build.outputDirectory, dm->tests.directory});
             // recurse
             if (!walk(depPath.string(), dm->dependencies, out)) return false;
             visiting.erase(key);
@@ -81,8 +83,9 @@ ResolveResult resolveDependencies(const Manifest &m, const std::string &projectD
     };
 
     std::vector<ResolvedDependency> out;
-    walk(projectDir, m.dependencies, out);
-    if (includeDev) walk(projectDir, m.devDependencies, out);
+    if (!walk(projectDir, m.dependencies, out)) return r;
+    r.productionLibraries = resolved;
+    if (includeDev && !walk(projectDir, m.devDependencies, out)) return r;
     // dedupe
     std::vector<ResolvedDependency> uniq;
     std::set<std::string> seen;

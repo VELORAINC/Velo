@@ -45,9 +45,7 @@ public:
     Sema(DiagnosticEngine &diags);
     void check(const SourceFile &sf);
     void registerModule(const SourceFile &sf);
-    // resolve imports across modules
-    void resolveImports(SourceFile &sf);
-
+    void registerSignatures(const SourceFile &sf);
     // for codegen queries
     std::map<std::string, ModuleInfo> modules;
     std::map<std::string, std::map<std::string, StructDecl>> moduleStructs;
@@ -61,6 +59,9 @@ private:
     std::map<std::string, std::map<std::string, const EnumDecl *>> moduleEnums_;
     std::map<std::string, const EnumDecl *> enums_;
     std::map<std::string, std::string> moduleIdentities_;
+    std::set<std::string> moduleNames_;
+    std::map<std::string, std::string> internalLibraryTypes_;
+    std::map<std::string, const SourceFile *> sourceByPath_;
     std::optional<TypeRef> currentReturn_;
     int loopDepth_ = 0;
     std::string currentModule_;
@@ -75,7 +76,7 @@ private:
     Symbol *lookupLocal(const std::string &name);
 
     TypeRef resolveType(const TypeNode &tn);
-    TypeRef identifyType(TypeRef type, const std::string &module);
+    TypeRef identifyType(TypeRef type, const std::string &module, const SourceFile *scope = nullptr);
     TypeRef inferExpr(Expr &e);
     void checkStmt(Stmt &s);
     void checkBlock(Block &b);
@@ -99,6 +100,7 @@ private:
     bool isFloat(const TypeRef &t) const;
     TypeRef builtin(const std::string &n);
     void validateType(const TypeNode &tn);
+    void checkPublicType(const TypeRef &type, const SourceLocation &loc);
     bool checkMutablePath(const Expr &e, const SourceLocation &loc);
     bool isTypeKnown(const std::string &n) const;
 };

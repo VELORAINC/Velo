@@ -296,7 +296,7 @@ std::string Codegen::structKeyFor(const StructDecl *sd) const {
     if (!sd) return "";
     auto it = structModule_.find(sd);
     std::string mod = it == structModule_.end() ? "" : it->second;
-    return sanitizeSym(mod + "_" + sd->name);
+    return sanitizeSym(mod + "$" + sd->name);
 }
 
 static std::string structTypeName(const StructDecl *sd, const std::string &key) {
@@ -312,7 +312,7 @@ const StructDecl* Codegen::findStruct(const std::string &name) {
     }
     if (currentFile_) {
         for (const auto &import : currentFile_->imports) {
-            auto module = moduleStructs_.find(import.name);
+            auto module = moduleStructs_.find(currentFile_->importId(import.name));
             if (module == moduleStructs_.end()) continue;
             auto structure = module->second.find(name);
             if (structure != module->second.end() && structure->second->isExport) return structure->second;
@@ -432,7 +432,7 @@ TypeRef Codegen::inferType(const Expr &e) {
                 if (mod == "CoreMath" && (fnm == "Floor" || fnm == "Ceil" || fnm == "Round")) return TypeRef{"Float", {}};
                 if (mod == "CoreMath" && fnm == "Sqrt") return TypeRef{"Result", {TypeRef{"Float", {}}, TypeRef{"MathError", {}}}};
                 if (mod == "CoreTesting") return TypeRef{"Void", {}};
-                if (const FunctionDecl *fn = findFunction(mod, fnm)) {
+                if (const FunctionDecl *fn = findFunction(currentFile_->importId(mod), fnm)) {
                     if (fn->returnType) return resolveTypeNode(*fn->returnType);
                     return TypeRef{"Void", {}};
                 }
@@ -447,8 +447,8 @@ TypeRef Codegen::inferType(const Expr &e) {
         return TypeRef{"<unknown>", {}};
     }
     if (auto *m = std::get_if<ExprMember>(&e.node)) {
-        if (auto *mn = std::get_if<ExprName>(&m->object->node)) {
-            auto mit = moduleGlobals_.find(mn->name);
+        if (auto *mn = std::get_if<ExprName>(&m->object->node); mn && !lookupVar(mn->name)) {
+            auto mit = moduleGlobals_.find(currentFile_->importId(mn->name));
             if (mit != moduleGlobals_.end()) {
                 auto it = mit->second.find(m->member);
                 if (it != mit->second.end()) return it->second.type;
@@ -879,8 +879,8 @@ Codegen::RVal Codegen::emitExpr(const Expr &e) {
     }
     if (auto *mem = std::get_if<ExprMember>(&e.node)) {
         // module-qualified global binding
-        if (auto *mn = std::get_if<ExprName>(&mem->object->node)) {
-            auto mit = moduleGlobals_.find(mn->name);
+        if (auto *mn = std::get_if<ExprName>(&mem->object->node); mn && !lookupVar(mn->name)) {
+            auto mit = moduleGlobals_.find(currentFile_->importId(mn->name));
             if (mit != moduleGlobals_.end()) {
                 auto it = mit->second.find(mem->member);
                 if (it != mit->second.end()) {
@@ -1273,7 +1273,8 @@ Codegen::RVal Codegen::emitCall(const ExprCall &c, const SourceLocation &loc) {
                 return {"0", TypeRef{"Void", {}}};
             }
 
-            if (const FunctionDecl *fn = findFunction(mod, fnm)) {
+            const auto &target = currentFile_->importId(mod);
+            if (const FunctionDecl *fn = findFunction(target, fnm)) {
                 TypeRef ret = fn->returnType ? resolveTypeNode(*fn->returnType) : TypeRef{"Void", {}};
                 std::vector<RVal> args;
                 for (size_t i = 0; i < c.args.size(); i++) {
@@ -1287,8 +1288,8 @@ Codegen::RVal Codegen::emitCall(const ExprCall &c, const SourceLocation &loc) {
                 }
                 std::string r = newTmp();
                 bool isVoid = isPrim(ret, "Void");
-                if (isVoid) out_ << "  call void @" << funcSymbol(mod, fnm) << "(";
-                else out_ << "  " << r << " = call " << llvmType(ret) << " @" << funcSymbol(mod, fnm) << "(";
+                if (isVoid) out_ << "  call void @" << funcSymbol(target, fnm) << "(";
+                else out_ << "  " << r << " = call " << llvmType(ret) << " @" << funcSymbol(target, fnm) << "(";
                 for (size_t i = 0; i < args.size(); i++) {
                     if (i) out_ << ", ";
                     out_ << llvmType(args[i].type) << " " << args[i].val;
@@ -1375,8 +1376,8 @@ void Codegen::emitAssignment(const Expr &lhs, const std::string &op, const Expr 
         return;
     }
     if (auto *mem = std::get_if<ExprMember>(&lhs.node)) {
-        if (auto *mn = std::get_if<ExprName>(&mem->object->node)) {
-            auto mit = moduleGlobals_.find(mn->name);
+        if (auto *mn = std::get_if<ExprName>(&mem->object->node); mn && !lookupVar(mn->name)) {
+            auto mit = moduleGlobals_.find(currentFile_->importId(mn->name));
             if (mit != moduleGlobals_.end() && mit->second.count(mem->member)) {
                 auto &gi = mit->second[mem->member];
                 std::string val;
@@ -1773,14 +1774,14 @@ void Codegen::emitStructHelpers(const std::string &module, const StructDecl &sd)
 }
 
 void Codegen::emitFunction(const FunctionDecl &fn, const SourceFile &sf, const std::string &symbol, bool specialized) {
-    currentModule_ = sf.moduleName;
+    currentModule_ = sf.moduleId();
     currentFile_ = &sf;
     scopes_.clear();
     pushScope();
     tmp_ = 0; label_ = 0;
     TypeRef ret = fn.returnType ? resolveTypeNode(*fn.returnType) : TypeRef{"Void", {}};
     currentReturn_ = ret;
-    std::string sym = symbol.empty() ? funcSymbol(sf.moduleName, fn.name) : symbol;
+    std::string sym = symbol.empty() ? funcSymbol(sf.moduleId(), fn.name) : symbol;
     out_ << "define " << (specialized ? "linkonce_odr " : "") << llvmType(ret) << " @" << sym << "(";
     for (size_t i = 0; i < fn.params.size(); i++) {
         if (i) out_ << ", ";
@@ -1808,7 +1809,7 @@ void Codegen::emitFunction(const FunctionDecl &fn, const SourceFile &sf, const s
 
 void Codegen::emitTestFunction(const TestDecl &td, const SourceFile &sf, int idx, const std::string &sym) {
     (void)idx;
-    currentModule_ = sf.moduleName;
+    currentModule_ = sf.moduleId();
     currentFile_ = &sf;
     scopes_.clear();
     pushScope();
@@ -1879,7 +1880,9 @@ void Codegen::emitMain() {
         std::vector<const TestDecl*> testDecls;
         std::vector<std::string> testSyms;
         std::vector<const SourceFile*> testFiles;
-        for (auto *sf : files_) {
+        auto orderedTests = files_;
+        std::ranges::sort(orderedTests, [](const SourceFile *a, const SourceFile *b) { return a->path < b->path; });
+        for (auto *sf : orderedTests) {
             for (auto &td : sf->tests) {
                 std::string sym = "test$" + std::to_string(idx);
                 testDecls.push_back(&td);
@@ -1962,7 +1965,7 @@ void Codegen::emitMain() {
             diags_.error("E1006", "'Main' must not declare parameters", mainFn->loc);
         }
         TypeRef ret = mainFn->returnType ? resolveTypeNode(*mainFn->returnType) : TypeRef{"Void", {}};
-        std::string sym = funcSymbol(mainSf->moduleName, "Main");
+        std::string sym = funcSymbol(mainSf->moduleId(), "Main");
         if (isPrim(ret, "Void")) {
             out_ << "  call void @" << sym << "()\n";
         } else if (isPrim(ret, "Int")) {
@@ -1990,68 +1993,41 @@ std::string Codegen::emitLLVM() {
     structs_.clear(); structModule_.clear();
     callables_.clear(); specializations_.clear(); specializationSymbols_.clear(); typeBindings_.clear();
     moduleFuncs_.clear(); moduleStructs_.clear(); moduleGlobals_.clear();
-    filesOrder_.clear(); moduleFiles_.clear(); moduleOrder_.clear();
+    moduleFiles_.clear(); moduleOrder_.clear();
     scopes_.clear(); loopBreakStack_.clear(); loopContStack_.clear();
 
     // collect modules and declarations
     for (auto *sf : files_) {
-        filesOrder_.push_back(sf);
-        if (!moduleFiles_.count(sf->moduleName)) moduleOrder_.push_back(sf->moduleName);
-        moduleFiles_[sf->moduleName].push_back(sf);
+        const auto &module = sf->moduleId();
+        if (!moduleFiles_.count(module)) moduleOrder_.push_back(module);
+        moduleFiles_[module].push_back(sf);
         for (auto &s : sf->structs) {
-            moduleStructs_[sf->moduleName][s.name] = &s;
-            structs_[sanitizeSym(sf->moduleName + "_" + s.name)] = &s;
-            structModule_[&s] = sf->moduleName;
+            moduleStructs_[module][s.name] = &s;
+            structModule_[&s] = module;
+            structs_[structKeyFor(&s)] = &s;
             for (const auto &method : s.methods) {
-                callables_.emplace(std::pair{sf->moduleName, s.name + "$" + method->name},
+                callables_.emplace(std::pair{module, s.name + "$" + method->name},
                                    Callable{method.get(), sf, &s.typeParameters});
             }
         }
         for (auto &fn : sf->functions) {
-            moduleFuncs_[sf->moduleName][fn.name] = &fn;
-            callables_.emplace(std::pair{sf->moduleName, fn.name}, Callable{&fn, sf, &fn.typeParameters});
+            moduleFuncs_[module][fn.name] = &fn;
+            callables_.emplace(std::pair{module, fn.name}, Callable{&fn, sf, &fn.typeParameters});
         }
-    }
-    // topological order of modules by imports so dependency initializers run first
-    {
-        std::vector<std::string> topo;
-        std::set<std::string> visited, visiting;
-        std::function<bool(const std::string&)> visit = [&](const std::string &m) -> bool {
-            if (visited.count(m)) return true;
-            if (visiting.count(m)) {
-                diags_.error("E1008", "Cyclic module import dependency involving '" + m + "'",
-                             moduleFiles_.at(m).front()->moduleLoc);
-                return false;
-            }
-            visiting.insert(m);
-            for (auto *sf : moduleFiles_[m]) {
-                for (auto &imp : sf->imports) {
-                    if (moduleFiles_.count(imp.name)) {
-                        if (!visit(imp.name)) return false;
-                    }
-                }
-            }
-            visiting.erase(m);
-            visited.insert(m);
-            topo.push_back(m);
-            return true;
-        };
-        for (auto &m : moduleOrder_) if (!visit(m)) return {};
-        moduleOrder_ = topo;
     }
     // infer global types in dependency/source order
     for (auto &mod : moduleOrder_) {
         for (auto *sf : moduleFiles_[mod]) {
-            currentModule_ = sf->moduleName;
+            currentModule_ = mod;
             currentFile_ = sf;
             for (auto &b : sf->bindings) {
                 TypeRef t = b.type ? resolveTypeNode(*b.type) : inferType(*b.init);
                 GlobalInfo gi;
-                gi.symbol = globalSymbol(sf->moduleName, b.name);
+                gi.symbol = globalSymbol(mod, b.name);
                 gi.type = t;
                 gi.isConst = b.isConst;
                 gi.isExport = b.isExport;
-                moduleGlobals_[sf->moduleName][b.name] = gi;
+                moduleGlobals_[mod][b.name] = gi;
             }
         }
     }
@@ -2070,7 +2046,7 @@ std::string Codegen::emitLLVM() {
     for (auto *sf : files_) {
         for (auto &sd : sf->structs) {
             if (!sd.typeParameters.empty()) continue;
-            std::string key = sanitizeSym(sf->moduleName + "_" + sd.name);
+            std::string key = structKeyFor(&sd);
             out_ << "%struct." << key << " = type {";
             for (size_t i = 0; i < sd.fields.size(); i++) {
                 if (i) out_ << ", ";
@@ -2084,7 +2060,7 @@ std::string Codegen::emitLLVM() {
     // global declarations
     for (auto *sf : files_) {
         for (auto &b : sf->bindings) {
-            auto &gi = moduleGlobals_[sf->moduleName][b.name];
+            auto &gi = moduleGlobals_[sf->moduleId()][b.name];
             if (externalFile(*sf)) {
                 out_ << gi.symbol << " = external global " << llvmType(gi.type) << "\n";
                 continue;
@@ -2106,7 +2082,7 @@ std::string Codegen::emitLLVM() {
             if (externalFile(*sf)) {
                 out_ << "declare i8* @" << cloneSymbol(&sd) << "(i8*)\n";
                 out_ << "declare i1 @" << equalSymbol(&sd) << "(i8*, i8*)\n";
-            } else emitStructHelpers(sf->moduleName, sd);
+            } else emitStructHelpers(sf->moduleId(), sd);
         }
     }
 
@@ -2115,13 +2091,13 @@ std::string Codegen::emitLLVM() {
         bool external = externalFile(*sf);
         for (auto &fn : sf->functions) {
             if (!fn.typeParameters.empty()) continue;
-            if (external) declareFunction(fn, funcSymbol(sf->moduleName, fn.name));
+            if (external) declareFunction(fn, funcSymbol(sf->moduleId(), fn.name));
             else emitFunction(fn, *sf);
         }
         for (const auto &structure : sf->structs) {
             if (!structure.typeParameters.empty()) continue;
             for (const auto &method : structure.methods) {
-                auto symbol = "method$" + funcSymbol(sf->moduleName, structure.name + "$" + method->name);
+                auto symbol = "method$" + funcSymbol(sf->moduleId(), structure.name + "$" + method->name);
                 if (external) declareFunction(*method, symbol);
                 else emitFunction(*method, *sf, symbol);
             }

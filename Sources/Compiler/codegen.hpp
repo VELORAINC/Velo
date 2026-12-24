@@ -46,7 +46,6 @@ private:
     std::map<std::string, std::map<std::string, const StructDecl*>> moduleStructs_;
     struct GlobalInfo { std::string symbol; TypeRef type; bool isConst=false; bool isExport=false; };
     std::map<std::string, std::map<std::string, GlobalInfo>> moduleGlobals_;
-    std::vector<const SourceFile*> filesOrder_;
     std::map<std::string, std::vector<const SourceFile*>> moduleFiles_;
     std::vector<std::string> moduleOrder_;
     TypeBindings typeBindings_;

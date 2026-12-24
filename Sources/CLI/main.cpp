@@ -6,6 +6,7 @@
 #include "PackageTool/manifest.hpp"
 #include "PackageTool/resolver.hpp"
 #include "PackageTool/compiled_module.hpp"
+#include "PackageTool/project_modules.hpp"
 #include "Formatter/formatter.hpp"
 #include "Linter/linter.hpp"
 #include <filesystem>
@@ -45,7 +46,7 @@ static bool writeFile(const fs::path &p, const std::string &s) {
 
 static void printUsage() {
     std::cout <<
-"Velo 0.2\n"
+"Velo 0.3\n"
 "Usage:\n"
 "  Velo New <Name> -Console|-Library\n"
 "  Velo Check\n"
@@ -83,6 +84,17 @@ static std::vector<fs::path> collectVeloFiles(const fs::path &dir) {
     return out;
 }
 
+static std::vector<fs::path> collectProductionFiles(const fs::path &root, const fs::path &tests) {
+    auto files = collectVeloFiles(root / "Sources");
+    auto testRoot = (root / tests).lexically_normal();
+    if (!testRoot.has_filename()) testRoot = testRoot.parent_path();
+    std::erase_if(files, [&](const fs::path &path) {
+        auto absolute = path.lexically_normal();
+        return std::mismatch(testRoot.begin(), testRoot.end(), absolute.begin(), absolute.end()).first == testRoot.end();
+    });
+    return files;
+}
+
 static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, DiagnosticEngine &diags,
                                  std::vector<SourceFile> &outFiles, bool forTest=false,
                                  ResolveResult *resolved=nullptr,
@@ -92,7 +104,7 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
     if (!rr.ok) return false;
 
     // collect source files and record their package origin for module conflict checks
-    std::vector<fs::path> sourceFiles = collectVeloFiles(projectDir / "Sources");
+    std::vector<fs::path> sourceFiles = collectProductionFiles(projectDir, m.tests.directory);
     std::vector<fs::path> testFiles;
     if (forTest) testFiles = collectVeloFiles(projectDir / m.tests.directory);
 
@@ -103,8 +115,7 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
     std::map<std::string, std::string> fileOrigin;
     for (auto &d : rr.deps) {
         if (!d.isLocal) continue;
-        fs::path depSrc = fs::path(d.path) / "Sources";
-        auto depFiles = collectVeloFiles(depSrc);
+        auto depFiles = collectProductionFiles(d.path, d.testsDirectory);
         if (depFiles.empty()) {
             fs::path output = fs::path(d.path) / d.outputDirectory;
             fs::path artifact = output / (d.name + ".vlm");
@@ -133,8 +144,8 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
             fileOrigin[p.string()] = d.path;
         }
     }
-    for (auto &p : sourceFiles) fileOrigin[p.string()] = "__project__";
-    for (auto &p : testFiles) fileOrigin[p.string()] = "__project__";
+    for (auto &p : sourceFiles) fileOrigin[p.string()] = projectDir.string();
+    for (auto &p : testFiles) fileOrigin[p.string()] = projectDir.string();
 
     auto parseFiles = [&](const std::vector<fs::path> &files, std::vector<SourceFile> &dst, bool allowTests) {
         for (auto &p : files) {
@@ -161,55 +172,6 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
 
     if (diags.hasErrors()) return false;
 
-    std::map<std::string, std::string> internalModules;
-    for (const auto &dep : rr.deps) {
-        if (!dep.isLocal) continue;
-        bool foundPublicModule = false;
-        for (const auto &sf : depFilesAst) {
-            if (fileOrigin.at(sf.path) != dep.path) continue;
-            if (sf.moduleName == dep.publicModule) foundPublicModule = true;
-            else internalModules.emplace(sf.moduleName, dep.path);
-        }
-        if (!foundPublicModule) {
-            diags.error("E0603", "Library PublicModule '" + dep.publicModule + "' not found in Sources",
-                        {(fs::path(dep.path) / "Package.vl").string(), 1, 1});
-        }
-    }
-    auto checkInternalImports = [&](const std::vector<SourceFile> &files) {
-        for (const auto &sf : files) {
-            for (const auto &imp : sf.imports) {
-                auto module = internalModules.find(imp.name);
-                if (module != internalModules.end() && module->second != fileOrigin.at(sf.path)) {
-                    diags.error("E0337", "Module '" + imp.name + "' is private to its package", imp.loc);
-                }
-            }
-        }
-    };
-    checkInternalImports(depFilesAst);
-    checkInternalImports(srcFilesAst);
-    checkInternalImports(testFilesAst);
-    if (diags.hasErrors()) return false;
-
-    // accessible modules must have a unique name per package
-    {
-        std::map<std::string, std::set<std::string>> moduleOrigins;
-        std::set<std::string> reported;
-        auto checkFile = [&](const SourceFile &sf) {
-            if (sf.moduleName.empty()) return;
-            std::string origin = fileOrigin.count(sf.path) ? fileOrigin[sf.path] : "__project__";
-            auto &origins = moduleOrigins[sf.moduleName];
-            origins.insert(origin);
-            if (origins.size() > 1 && !reported.count(sf.moduleName)) {
-                reported.insert(sf.moduleName);
-                diags.error("E0338", "Module name conflict: '" + sf.moduleName + "' is declared by multiple packages",
-                            {sf.path, sf.moduleLoc.line, sf.moduleLoc.column});
-            }
-        };
-        for (auto &sf : depFilesAst) checkFile(sf);
-        for (auto &sf : srcFilesAst) checkFile(sf);
-        for (auto &sf : testFilesAst) checkFile(sf);
-    }
-
     for (auto &sf : depFilesAst) {
         sf.isDependency = true;
         for (const auto &dependency : rr.deps) {
@@ -224,17 +186,25 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
         for (auto &sf : *files) {
             sf.packageName = m.name;
             sf.packageVersion = m.version;
+            sf.isTest = files == &testFilesAst;
         }
     }
 
-    Sema sema(diags);
-    for (auto &sf : depFilesAst) sema.registerModule(sf);
-    for (auto &sf : srcFilesAst) sema.registerModule(sf);
-    for (auto &sf : testFilesAst) sema.registerModule(sf);
+    std::vector<SourceFile *> units;
+    for (auto *files : {&depFilesAst, &srcFilesAst, &testFilesAst}) {
+        for (auto &sf : *files) {
+            sf.packageOrigin = fileOrigin.at(sf.path);
+            units.push_back(&sf);
+        }
+    }
+    auto order = planProjectModules(units, m, projectDir.string(), rr, diags);
+    if (!order) return false;
 
-    for (auto &sf : depFilesAst) sema.check(sf);
-    for (auto &sf : srcFilesAst) sema.check(sf);
-    for (auto &sf : testFilesAst) sema.check(sf);
+    Sema sema(diags);
+    for (const auto *sf : *order) sema.registerModule(*sf);
+    if (diags.hasErrors()) return false;
+    for (const auto *sf : *order) sema.registerSignatures(*sf);
+    for (const auto *sf : *order) sema.check(*sf);
 
     if (m.type == "Console") {
         fs::path entryPath = projectDir / m.entryPoint;
@@ -261,21 +231,11 @@ static bool parseAndCheckProject(const fs::path &projectDir, Manifest &m, Diagno
                         {(projectDir / m.entryPoint).string(), 1, 1});
         }
     }
-    if (m.type == "Library") {
-        bool found = false;
-        for (auto &sf : srcFilesAst) if (sf.moduleName == m.publicModule) found = true;
-        if (!found) {
-            diags.error("E0603", "Library PublicModule '" + m.publicModule + "' not found in Sources",
-                        {(projectDir / "Package.vl").string(), 1, 1});
-        }
-    }
-
     if (diags.hasErrors()) return false;
 
     outFiles.clear();
-    for (auto *files : {&depFilesAst, &srcFilesAst, &testFilesAst}) {
-        for (auto &sf : *files) outFiles.push_back(std::move(sf));
-    }
+    outFiles.reserve(order->size());
+    for (auto *sf : *order) outFiles.push_back(std::move(*sf));
     if (resolved) *resolved = std::move(rr);
     if (linkLocks) *linkLocks = std::move(locks);
     return true;
@@ -300,7 +260,7 @@ static int cmdNew(const std::vector<std::string> &args) {
     std::ostringstream m;
     m << "import PackageTool;\n\npackage {\n";
     m << "    Name: \"" << name << "\",\n";
-    m << "    Version: \"0.1.0\",\n";
+    m << "    Version: \"0.3\",\n";
     m << "    Type: \"" << type << "\",\n";
     if (type == "Console") m << "    EntryPoint: \"Sources/Main.vl\",\n";
     else m << "    PublicModule: \"" << name << "\",\n";
@@ -410,7 +370,7 @@ static int buildProject(const fs::path &projectDir, bool forRun, std::string &ou
     if (!m) { diags.printAll(); return 1; }
     if (forRun && m->type != "Console") {
         std::cerr << "error E0611: 'Velo Run' is only supported for Console projects\n";
-        return 1;
+        return 2;
     }
 
     if (!hasExecutableTarget(*m)) return 1;
@@ -615,8 +575,8 @@ static int cmdLint(const fs::path &projectDir) {
     auto m = loadManifest(projectDir, diags);
     if (!m) { diags.printAll(); return 1; }
     std::vector<SourceFile> files;
-    auto parseFiles = [&](const fs::path &path, DiagnosticEngine &diagnostics) {
-        for (const auto &file : collectVeloFiles(path)) {
+    auto parseFiles = [&](const std::vector<fs::path> &paths, DiagnosticEngine &diagnostics) {
+        for (const auto &file : paths) {
             DiagnosticEngine syntax;
             Lexer lexer(file.string(), readFile(file), syntax);
             auto tokens = lexer.lexAll();
@@ -628,8 +588,8 @@ static int cmdLint(const fs::path &projectDir) {
             for (const auto &d : syntax.all()) diagnostics.error(d.code, d.message, d.loc, d.suggestion);
         }
     };
-    parseFiles(projectDir/"Sources", diags);
-    if (m->tests.enabled) parseFiles(projectDir/m->tests.directory, diags);
+    parseFiles(collectProductionFiles(projectDir, m->tests.directory), diags);
+    if (m->tests.enabled) parseFiles(collectVeloFiles(projectDir / m->tests.directory), diags);
     const size_t projectFiles = files.size();
     // Dependency syntax is handled by Check; here only exported types are needed.
     DiagnosticEngine dependencyDiags;
@@ -637,13 +597,14 @@ static int cmdLint(const fs::path &projectDir) {
     for (const auto &dependency : resolution.deps) {
         if (!dependency.isLocal) continue;
         const auto root = fs::path(dependency.path);
-        if (collectVeloFiles(root / "Sources").empty()) {
+        auto sources = collectProductionFiles(root, dependency.testsDirectory);
+        if (sources.empty()) {
             const auto output = root / dependency.outputDirectory;
             LibraryDirectoryLock lock(output, false);
             if (lock) readCompiledModule(output / (dependency.name + ".vlm"),
                                          dependency, resolution, files, dependencyDiags);
         } else {
-            parseFiles(root / "Sources", dependencyDiags);
+            parseFiles(sources, dependencyDiags);
         }
     }
     for (size_t i = 0; i < projectFiles; ++i) lintSourceFile(files[i], files, diags);

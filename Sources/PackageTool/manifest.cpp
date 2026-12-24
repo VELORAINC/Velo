@@ -261,10 +261,11 @@ bool validateManifest(const Manifest &m, DiagnosticEngine &diags) {
         if (!m.hasPublicModule) err("Library project requires 'PublicModule'");
         if (m.hasEntryPoint) err("Library project must not declare 'EntryPoint'");
     }
-    if (m.type == "Application" || m.type == "Component") {
+    if (m.type == "Application") {
         err("Project type '" + m.type + "' is reserved for a future version");
     }
-    if (m.hasArchitecture && m.architecture != "X86_64") err("Unsupported architecture '" + m.architecture + "' (only X86_64 is supported in 0.1)");
+    if (m.type == "Component") err("Project type 'Component' was removed from Velo; it belongs to Kodiak");
+    if (m.hasArchitecture && m.architecture != "X86_64") err("Unsupported architecture '" + m.architecture + "' (only X86_64 is supported)");
     for (auto &p : m.platforms) {
         if (p.name != "Linux" && p.name != "XoraOS") err("Unknown platform '" + p.name + "'");
     }

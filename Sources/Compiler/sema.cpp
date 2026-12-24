@@ -63,7 +63,12 @@ static TypeRef simpleInferType(const Expr &e) {
         if (v->variant == "Ok") return TypeRef{"Result", {inner, TypeRef{"<unknown>", {}}}};
         if (v->variant == "Err") return TypeRef{"Result", {TypeRef{"<unknown>", {}}, inner}};
     }
-    if (auto *si = std::get_if<ExprStructInit>(&e.node)) return TypeRef{si->name, {}};
+    if (auto *si = std::get_if<ExprStructInit>(&e.node)) return typeFromNode({si->name, si->typeArguments, e.loc});
+    if (auto *tuple = std::get_if<ExprTuple>(&e.node)) {
+        TypeRef type{"<tuple>", {}};
+        for (const auto &element : tuple->elements) type.args.push_back(simpleInferType(*element));
+        return type;
+    }
     if (auto *ll = std::get_if<ExprListLit>(&e.node)) {
         if (ll->elements.empty()) return TypeRef{"List", {TypeRef{"<unknown>", {}}}};
         return TypeRef{"List", {simpleInferType(*ll->elements[0])}};
@@ -122,14 +127,26 @@ TypeRef Sema::resolveType(const TypeNode &tn) {
     return identifyType(typeFromNode(tn, typeBindings_), currentModule_);
 }
 
-TypeRef Sema::identifyType(TypeRef type, const std::string &module) {
-    for (auto &argument : type.args) argument = identifyType(std::move(argument), module);
+TypeRef Sema::identifyType(TypeRef type, const std::string &module, const SourceFile *scope) {
+    for (auto &argument : type.args) argument = identifyType(std::move(argument), module, scope);
     if (!type.identity.empty()) return type;
     auto structures = moduleAllStructs.find(module);
     auto enumerations = moduleEnums_.find(module);
     if ((structures != moduleAllStructs.end() && structures->second.contains(type.name)) ||
         (enumerations != moduleEnums_.end() && enumerations->second.contains(type.name))) {
         type.identity = moduleIdentities_[module];
+        return type;
+    }
+    if (scope) {
+        for (const auto &import : scope->imports) {
+            auto owner = modules.find(scope->importId(import.name));
+            if (owner == modules.end()) continue;
+            auto declaration = owner->second.exports.find(type.name);
+            if (declaration != owner->second.exports.end() && declaration->second.isType) {
+                type.identity = moduleIdentities_.at(owner->first);
+                return type;
+            }
+        }
         return type;
     }
     const auto structure = structs_.find(type.name);
@@ -202,6 +219,15 @@ void Sema::validateType(const TypeNode &tn) {
     }
 }
 
+void Sema::checkPublicType(const TypeRef &type, const SourceLocation &loc) {
+    if (auto internal = internalLibraryTypes_.find(type.identity); internal != internalLibraryTypes_.end()) {
+        diags_.error("E0632", "Public declaration exposes type '" + type.str() +
+                      "' from internal module '" + internal->second + "'", loc,
+                      "Use a public-module type in the interface.");
+    }
+    for (const auto &argument : type.args) checkPublicType(argument, loc);
+}
+
 bool Sema::checkMutablePath(const Expr &e, const SourceLocation &loc) {
     if (auto *n = std::get_if<ExprName>(&e.node)) {
         Symbol *sym = lookup(n->name);
@@ -213,7 +239,8 @@ bool Sema::checkMutablePath(const Expr &e, const SourceLocation &loc) {
     }
     if (auto *m = std::get_if<ExprMember>(&e.node)) {
         if (auto *mn = std::get_if<ExprName>(&m->object->node)) {
-            auto mit = modules.find(mn->name);
+            const auto *symbol = lookup(mn->name);
+            auto mit = symbol && symbol->isModule ? modules.find(currentFile_->importId(mn->name)) : modules.end();
             if (mit != modules.end()) {
                 auto f = mit->second.members.find(m->member);
                 if (f != mit->second.members.end() && f->second.isConst)
@@ -239,59 +266,81 @@ bool Sema::checkMutablePath(const Expr &e, const SourceLocation &loc) {
 }
 
 void Sema::registerModule(const SourceFile &sf) {
-    moduleIdentities_[sf.moduleName] = sf.packageName + '\0' + sf.packageVersion + '\0' + sf.moduleName;
-    ModuleInfo &mi = modules[sf.moduleName];
+    sourceByPath_[sf.path] = &sf;
+    const auto &key = sf.moduleId();
+    moduleNames_.insert(sf.moduleName);
+    auto &identity = moduleIdentities_[key];
+    identity = sf.packageName + '\0' + sf.packageVersion + '\0' + key;
+    if (key.starts_with("$internal$")) internalLibraryTypes_[identity] = sf.moduleName;
+    ModuleInfo &mi = modules[key];
     mi.name = sf.moduleName;
     if (mi.file.empty()) mi.file = sf.path;
+    auto addMember = [&](const Symbol &symbol, const SourceLocation &loc) {
+        if (!mi.members.emplace(symbol.name, symbol).second) {
+            diags_.error("E0300", "Redeclaration of '" + symbol.name + "' in module '" + sf.moduleName + "'", loc);
+            return false;
+        }
+        if (symbol.isExport) mi.exports.emplace(symbol.name, symbol);
+        return true;
+    };
     for (auto &fn : sf.functions) {
-        Symbol s; s.name = fn.name; s.isFunc = true; s.isExport = fn.isExport; s.module = sf.moduleName; s.file = sf.path;
+        Symbol s; s.name = fn.name; s.isFunc = true; s.isExport = fn.isExport; s.module = key; s.file = sf.path;
         s.function = &fn;
-        for (auto &p : fn.params) s.paramTypes.push_back(resolveType(p.type));
-        if (fn.returnType) s.returnType = resolveType(*fn.returnType); else s.returnType = builtin("Void");
-        s.type = s.returnType;
-        mi.members[fn.name] = s;
-        if (fn.isExport) mi.exports[fn.name] = s;
+        addMember(s, fn.loc);
     }
     for (auto &sd : sf.structs) {
-        Symbol s; s.name = sd.name; s.isType = true; s.isExport = sd.isExport; s.module = sf.moduleName; s.file = sf.path; s.type = builtin(sd.name);
-        mi.members[sd.name] = s;
-        moduleAllStructs[sf.moduleName][sd.name] = sd;
-        if (sd.isExport) {
-            mi.exports[sd.name] = s;
-            moduleStructs[sf.moduleName][sd.name] = sd;
+        Symbol s; s.name = sd.name; s.isType = true; s.isExport = sd.isExport; s.module = key; s.file = sf.path; s.type = builtin(sd.name);
+        if (addMember(s, sd.loc)) {
+            moduleAllStructs[key].emplace(sd.name, sd);
+            if (sd.isExport) moduleStructs[key].emplace(sd.name, sd);
         }
     }
     for (const auto &enumeration : sf.enums) {
-        auto &registry = moduleEnums_[sf.moduleName];
-        if (!registry.emplace(enumeration.name, &enumeration).second ||
-            mi.members.contains(enumeration.name) || isBuiltinTypeName(enumeration.name)) {
+        if (isBuiltinTypeName(enumeration.name)) {
             diags_.error("E0300", "Redeclaration of '" + enumeration.name + "'", enumeration.loc);
+            continue;
         }
         Symbol symbol;
         symbol.name = enumeration.name;
         symbol.type = builtin(enumeration.name);
         symbol.isType = true;
         symbol.isExport = enumeration.isExport;
-        symbol.module = sf.moduleName;
+        symbol.module = key;
         symbol.file = sf.path;
-        mi.members.emplace(enumeration.name, symbol);
-        if (enumeration.isExport) mi.exports.emplace(enumeration.name, symbol);
+        if (addMember(symbol, enumeration.loc)) moduleEnums_[key].emplace(enumeration.name, &enumeration);
     }
     for (auto &b : sf.bindings) {
-        Symbol s; s.name = b.name; s.isConst = b.isConst; s.isExport = b.isExport; s.module = sf.moduleName; s.file = sf.path;
-        s.type = b.type ? resolveType(*b.type) : simpleInferType(*b.init);
-        mi.members[b.name] = s;
-        if (b.isExport) mi.exports[b.name] = s;
+        Symbol s; s.name = b.name; s.isConst = b.isConst; s.isExport = b.isExport; s.module = key; s.file = sf.path;
+        addMember(s, b.loc);
     }
 }
 
-void Sema::resolveImports(SourceFile &sf) {
-    // handled during check by preloading imported module exports into scope
+void Sema::registerSignatures(const SourceFile &sf) {
+    const auto &key = sf.moduleId();
+    auto &module = modules.at(key);
+    for (const auto &fn : sf.functions) {
+        auto &symbol = module.members.at(fn.name);
+        if (symbol.function != &fn) continue;
+        const auto parameters = declareTypeParameters(fn.typeParameters, fn.loc, false);
+        for (const auto &parameter : fn.params) {
+            symbol.paramTypes.push_back(identifyType(typeFromNode(parameter.type, parameters), key, &sf));
+        }
+        symbol.returnType = fn.returnType ? identifyType(typeFromNode(*fn.returnType, parameters), key, &sf)
+                                          : builtin("Void");
+        symbol.type = symbol.returnType;
+        if (fn.isExport) module.exports.at(fn.name) = symbol;
+    }
+    for (const auto &binding : sf.bindings) {
+        auto &symbol = module.members.at(binding.name);
+        if (symbol.file != sf.path) continue;
+        symbol.type = identifyType(binding.type ? typeFromNode(*binding.type) : simpleInferType(*binding.init), key, &sf);
+        if (binding.isExport) module.exports.at(binding.name) = symbol;
+    }
 }
 
 void Sema::check(const SourceFile &sf) {
     currentFile_ = &sf;
-    currentModule_ = sf.moduleName;
+    currentModule_ = sf.moduleId();
     importedModules_.clear();
     scopes_.clear();
     structs_.clear();
@@ -341,19 +390,20 @@ void Sema::check(const SourceFile &sf) {
             addModuleSym(imp.name);
             continue;
         }
-        auto it = modules.find(imp.name);
+        const auto &target = sf.importId(imp.name);
+        auto it = modules.find(target);
         if (it == modules.end()) {
             diags_.error("E0333", "Module '" + imp.name + "' not found", imp.loc);
             continue;
         }
         addModuleSym(imp.name);
-        for (const auto &[name, enumeration] : moduleEnums_[imp.name]) {
+        for (const auto &[name, enumeration] : moduleEnums_[target]) {
             if (enumeration->isExport && (structs_.contains(name) || !enums_.emplace(name, enumeration).second)) {
                 diags_.error("E0338", "Ambiguous enumeration type '" + name + "'", imp.loc);
             }
         }
         // make exported struct types available for annotations and initializers
-        auto ms = moduleStructs.find(imp.name);
+        auto ms = moduleStructs.find(target);
         if (ms != moduleStructs.end()) {
             for (auto &kv : ms->second) {
                 if (structs_.count(kv.first) || enums_.contains(kv.first)) {
@@ -391,6 +441,12 @@ void Sema::check(const SourceFile &sf) {
         if (fn.returnType) { validateType(*fn.returnType); s.returnType = resolveType(*fn.returnType); } else s.returnType = builtin("Void");
         s.type = s.returnType;
         declare(s, fn.loc);
+        modules.at(currentModule_).members[fn.name] = s;
+        if (fn.isExport) modules.at(currentModule_).exports[fn.name] = s;
+        if (sf.isPublicLibraryModule && fn.isExport) {
+            for (size_t i = 0; i < s.paramTypes.size(); ++i) checkPublicType(s.paramTypes[i], fn.params[i].type.loc);
+            if (fn.returnType) checkPublicType(s.returnType, fn.returnType->loc);
+        }
         typeBindings_.clear();
     }
 
@@ -404,6 +460,9 @@ void Sema::check(const SourceFile &sf) {
             }
             for (const auto &parameter : variant.parameters) {
                 validateType(parameter);
+                if (sf.isPublicLibraryModule && enumeration.isExport) {
+                    checkPublicType(resolveType(parameter), parameter.loc);
+                }
                 if (parameter.isVoid()) diags_.error("E0341", "Variant payloads must have a value type", parameter.loc);
             }
         }
@@ -444,7 +503,7 @@ void Sema::checkStruct(const StructDecl &sd) {
         if (seen.count(f.name)) diags_.error("E0304", "Duplicate field '" + f.name + "' in struct '" + sd.name + "'", f.loc);
         seen.insert(f.name);
         validateType(f.type);
-        resolveType(f.type);
+        if (currentFile_->isPublicLibraryModule && sd.isExport) checkPublicType(resolveType(f.type), f.type.loc);
     }
     for (const auto &method : sd.methods) {
         if (!seen.insert(method->name).second) {
@@ -459,6 +518,10 @@ void Sema::checkStruct(const StructDecl &sd) {
         if (!method->typeParameters.empty()) diags_.error("E0350", "Methods cannot declare additional type parameters", method->loc);
         for (const auto &parameter : method->params) validateType(parameter.type);
         if (method->returnType) validateType(*method->returnType);
+        if (currentFile_->isPublicLibraryModule && sd.isExport && method->isExport) {
+            for (const auto &parameter : method->params) checkPublicType(resolveType(parameter.type), parameter.type.loc);
+            if (method->returnType) checkPublicType(resolveType(*method->returnType), method->returnType->loc);
+        }
     }
     typeBindings_.clear();
 }
@@ -468,7 +531,7 @@ std::optional<TypeRef> Sema::checkMethodCall(ExprCall &call, ExprMember &member,
         const auto *symbol = lookup(name->name);
         if ((!symbol || symbol->isModule) &&
             (isBuiltinModuleName(name->name) || name->name == "Console" ||
-             name->name == "Process" || modules.contains(name->name))) return std::nullopt;
+             name->name == "Process" || moduleNames_.contains(name->name))) return std::nullopt;
     }
     auto receiver = inferExpr(*member.object);
     auto entry = structs_.find(receiver.name);
@@ -507,7 +570,9 @@ std::optional<TypeRef> Sema::checkMethodCall(ExprCall &call, ExprMember &member,
     resolved.typeArguments = receiver.args;
     const auto bindings = bindTypeArguments(structure->typeParameters, receiver.args);
     for (const auto &parameter : method->params) resolved.parameters.push_back(typeFromNode(parameter.type, bindings));
-    resolved.result = method->returnType ? identifyType(typeFromNode(*method->returnType, bindings), owner) : builtin("Void");
+    const auto *declarationFile = sourceByPath_.at(structure->loc.file);
+    resolved.result = method->returnType ? identifyType(typeFromNode(*method->returnType, bindings), owner, declarationFile)
+                                        : builtin("Void");
     for (size_t i = 0; i < call.args.size(); ++i) {
         auto actual = inferExpr(*call.args[i]);
         if (i + 1 < resolved.parameters.size() && !typesCompatible(resolved.parameters[i + 1], actual) &&
@@ -546,6 +611,7 @@ void Sema::checkBinding(const BindingStmt &b, bool topLevel) {
         declT = initT;
     }
     Symbol s; s.name = b.name; s.type = declT; s.isConst = b.isConst; s.module = currentModule_; s.isExport = b.isExport;
+    s.file = currentFile_->path;
     if (topLevel) {
         // already in module scope; declare if not exists
         if (lookupLocal(b.name) && lookupLocal(b.name)->isFunc) {
@@ -556,7 +622,14 @@ void Sema::checkBinding(const BindingStmt &b, bool topLevel) {
             // but we didn't predeclare bindings; declare now
             // avoid dup
             if (lookupLocal(b.name)) diags_.error("E0300", "Redeclaration of '" + b.name + "'", b.init->loc);
-            else scopes_.back().symbols[b.name] = s;
+            else {
+                scopes_.back().symbols[b.name] = s;
+                modules.at(currentModule_).members[b.name] = s;
+                if (b.isExport) modules.at(currentModule_).exports[b.name] = s;
+            }
+        }
+        if (currentFile_->isPublicLibraryModule && b.isExport) {
+            checkPublicType(declT, b.type ? b.type->loc : b.loc);
         }
     } else {
         declare(s, b.init->loc);
@@ -992,7 +1065,8 @@ TypeRef Sema::inferExpr(Expr &e) {
             if (auto *mn = std::get_if<ExprName>(&mem->object->node)) {
                 std::string mod = mn->name;
                 std::string fnm = mem->member;
-                auto imported = modules.find(mod);
+                const auto &target = currentFile_->importId(mod);
+                auto imported = modules.find(target);
                 if (imported != modules.end() && importedModules_.contains(mod)) {
                     auto function = imported->second.exports.find(fnm);
                     if (function != imported->second.exports.end() && function->second.function &&
@@ -1190,7 +1264,7 @@ TypeRef Sema::inferExpr(Expr &e) {
                 }
 
                 // user module function call? mod could be imported module
-                auto mit = modules.find(mod);
+                auto mit = modules.find(target);
                 if (mit != modules.end()) {
                     auto fit = mit->second.exports.find(fnm);
                     if (fit != mit->second.exports.end() && fit->second.isFunc) {
@@ -1244,7 +1318,8 @@ TypeRef Sema::inferExpr(Expr &e) {
         if (auto *mn = std::get_if<ExprName>(&mem->object->node)) {
             std::string mod = mn->name;
             Symbol *ms = lookup(mod);
-            bool isModulePrefix = (ms && ms->isModule) || isBuiltinModuleName(mod) || mod == "Console" || mod == "Process" || modules.count(mod);
+            bool isModulePrefix = ms ? ms->isModule :
+                isBuiltinModuleName(mod) || mod == "Console" || mod == "Process" || moduleNames_.contains(mod);
             if (isModulePrefix) {
                 if (mod == "Console" || mod == "Process") {
                     if (!importedModules_.count("Core"))
@@ -1256,7 +1331,7 @@ TypeRef Sema::inferExpr(Expr &e) {
                 } else {
                     if (!importedModules_.count(mod))
                         diags_.error("E0335", "Module '" + mod + "' must be imported to use '" + mod + "." + mem->member + "'", e.loc);
-                    auto mit = modules.find(mod);
+                    auto mit = modules.find(currentFile_->importId(mod));
                     if (mit != modules.end()) {
                         auto fit = mit->second.exports.find(mem->member);
                         if (fit != mit->second.exports.end()) return fit->second.type;
