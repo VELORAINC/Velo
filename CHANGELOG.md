@@ -4,6 +4,18 @@
 > This is in reverse chronological order, so newer entries are added to the top.
 > Entries are written only when a major, minor, or patch version is closed.
 
+## Velo 0.3.1
+
+- Fixed
+  - Order global initializers by binding dependencies across files, using path and declaration order to break ties.
+  - Initialize globals before indirect reads and report cycles instead of returning zero-initialized storage.
+
+- Changed
+  - Compiled module format 4 supports individually guarded global initializers. Rebuild and distribute both library artifacts together.
+
+- Added
+  - Regression coverage for file renaming, inferred globals, interleaved initialization, and direct and indirect cycles.
+
 ## Velo 0.3
 
 - Added

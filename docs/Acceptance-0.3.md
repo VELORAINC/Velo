@@ -43,3 +43,17 @@ porque los símbolos nativos de módulos internos se separan por paquete.
 Para actualizar una biblioteca de 0.2.1, recompila desde sus fuentes y
 distribuye juntos los nuevos `.a` y `.vlm`. El consumidor sigue declarando
 la dependencia local del mismo modo.
+
+## Parche 0.3.1
+
+`Tests/acceptance_03.py` añade C11. Dos órdenes de nombres producen `42`,
+incluso con tipos inferidos; los inicializadores se intercalan por
+dependencias sin cambiar el orden de módulos. Las dependencias directas se
+ordenan antes de emitir código, con ruta y aparición como desempate. Las
+lecturas indirectas o condicionales activan el inicializador de la
+declaración antes de acceder al valor. `Check` y `Build` diagnostican ciclos
+directos con `E0633`; si un ciclo depende de una ruta ejecutada, `Run`
+devuelve 1 con `E1010`.
+
+0.3.1 usa el formato **4** para los símbolos de inicialización individual.
+Recompila las bibliotecas de 0.3 y distribuye juntos el `.a` y el `.vlm`.
