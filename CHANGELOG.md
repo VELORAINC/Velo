@@ -4,6 +4,18 @@
 > This is in reverse chronological order, so newer entries are added to the top.
 > Entries are written only when a major, minor, or patch version is closed.
 
+## Velo 0.2.1
+
+- Added
+  - Regression tests for mismatched library artifacts and stress fixtures for generic specialization and nested pattern coverage.
+
+- Changed
+  - Compiled module format 2 records the SHA-256 digest of the matching static archive. Rebuild and distribute the `.a` and `.vlm` together when upgrading from format 1. Library builds and consumers use the system `sha256sum`.
+
+- Fixed
+  - Reject mixed `.a` and `.vlm` files before linking, with a diagnostic that names both files.
+  - Report `E0354` when branching generic specialization grows excessively instead of aborting on memory exhaustion.
+
 ## Velo 0.2
 
 - Added

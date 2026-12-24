@@ -6,7 +6,8 @@ XoraOS declarations are accepted in manifests; native builds target Linux.
 
 ## Build and install
 
-Requires CMake 3.20+, a C++23 compiler, Clang, `cc` and `ar`.
+Requires CMake 3.20+, a C++23 compiler, Clang, `cc`, `ar`, and GNU coreutils'
+`sha256sum` for compiled libraries.
 
 ```sh
 cmake -S . -B build

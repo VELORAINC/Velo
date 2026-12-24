@@ -1,6 +1,7 @@
 # Validación de Velo 0.2
 
-**B01–B15 aprobadas (15/15), incluida la regresión A01–A17 (17/17).**
+**B01–B15 aprobadas (15/15), incluida la regresión A01–A17 (17/17), en
+Velo 0.2 y 0.2.1.**
 Se ejecutaron con la CLI instalada desde una compilación limpia en Linux
 x86-64 (glibc 2.43), Clang 21.1.8, GCC 15.2.0 y GNU `ar` 2.46.
 
@@ -47,12 +48,44 @@ según corresponda. El consumidor usa la misma sintaxis de dependencia local
 que en 0.1. Con `Sources/` presente, el compilador usa las fuentes para
 desarrollo; sin ellas, carga el módulo compilado y enlaza la biblioteca nativa.
 
-El módulo binario, de formato 1, registra compilador, destino, identidad de
-paquete y versiones resueltas. Contiene declaraciones y cuerpos del AST
+Velo 0.2.1 usa el formato 2: el módulo binario registra compilador, destino,
+identidad de paquete, versiones resueltas y el SHA-256 del archivo estático
+final. Contiene declaraciones y cuerpos del AST
 validado; el consumidor vuelve a comprobar la semántica antes de especializar.
 El formato no promete portabilidad entre compiladores. Un archivo que no
 coincide con el formato, compilador, destino o dependencias aceptadas requiere
-recompilar la biblioteca.
+recompilar la biblioteca. Si se conserva un `.vlm` de formato 1 de Velo 0.2,
+hay que reconstruir y distribuir juntos **ambos archivos**, `.a` y `.vlm`;
+los proyectos con fuentes compatibles se pueden recompilar directamente.
+
+Las pruebas de 0.2.1 intercambian primero solo el `.a` y después solo el
+`.vlm` de dos bibliotecas con la misma firma y versión. En ambos casos,
+`Build` devuelve 1 con `E0623` antes de enlazar y no genera un ejecutable
+nuevo. Restaurar la pareja original permite ejecutar el consumidor.
 
 El ejecutable de Velo llama a los inicializadores después de inicializar el
 runtime, también cuando las definiciones están en una biblioteca nativa.
+
+## Pruebas de estrés de 0.2.1
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 Tests/stress_02.py \
+    "$work/install/bin/velo" --work-dir "$work/stress"
+```
+
+Observaciones de una ejecución en el mismo entorno, medidas por GNU `time`.
+Se comprueban los resultados y diagnósticos; los tiempos y la memoria no son
+umbrales de aceptación.
+
+| Caso | Resultado | Tiempo | RSS máximo |
+| --- | --- | --- | --- |
+| Cadena finita de 32 expansiones de tipo | `Run` → 0 | 0,51 s | 77.652 KiB |
+| Expansión que duplica el tipo en cada llamada | `Check` → 1, `E0354` | 0,13 s | 19.184 KiB |
+| Cobertura exhaustiva en una tupla anidada de 48 posiciones | `Run` → 0 | 0,92 s | 95.212 KiB |
+| El mismo patrón sin caso final | `Check` → 1, `E0347` | 0,21 s | 23.952 KiB |
+| El mismo patrón con un brazo ya cubierto | `Check` → 1, `E0346` | 0,24 s | 24.752 KiB |
+
+Antes de la corrección, la expansión que duplicaba el tipo abortó con
+`std::bad_alloc` (código 134) al reproducirla con un límite local de memoria
+virtual de 512 MiB. La versión corregida diagnostica el crecimiento con
+`E0354`. No se necesitó cambiar la cobertura de patrones.
