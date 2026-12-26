@@ -1,0 +1,11 @@
+/Build/
+/build/
+/.cache/
+compile_commands.json
+.DS_Store
+Thumbs.db
+*.o
+*.obj
+*.a
+*.so
+*.dylib
